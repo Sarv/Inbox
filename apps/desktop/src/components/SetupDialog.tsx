@@ -1,6 +1,8 @@
 import { Check, X } from 'lucide-react';
-import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 
+import { useBackdropClose } from '../hooks/useBackdropClose';
+import { useUnsavedText } from '../hooks/useUnsavedText';
 import { trapDialogTab } from '../utils/modal-focus';
 
 import { Tooltip } from './Tooltip';
@@ -19,6 +21,9 @@ export function SetupDialog({ title, steps, activeStep, onClose, closeDisabled =
   const labelId = useId();
   const dialog = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
+  const backdrop = useBackdropClose(() => { if (!closeDisabled) onClose(); }, { keepTyped: true });
+  const [isTyped, setIsTyped] = useState(false);
+  useUnsavedText(isTyped);
 
   useEffect(() => {
     const opener = document.activeElement;
@@ -47,10 +52,15 @@ export function SetupDialog({ title, steps, activeStep, onClose, closeDisabled =
   };
 
   return (
-    <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={labelId}
-      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-background/90 px-4 py-4 backdrop-blur-sm sm:py-6"
+    // Over an open composer (z-50), under the app's questions (z-300). It can
+    // take the focus itself: a click beside its fields would otherwise move the
+    // focus out of the dialog, which then hears neither Escape nor Tab. `!m-0`:
+    // a parent's `space-y-…` would push it down.
+    <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={labelId} tabIndex={-1}
+      className="fixed inset-0 z-[200] !m-0 flex items-center justify-center overflow-y-auto bg-background/90 px-4 py-4 outline-none backdrop-blur-sm sm:py-6"
       onKeyDown={containKeyboard}
-      onClick={(event) => { if (event.target === event.currentTarget && !closeDisabled) onClose(); }}>
+      onInputCapture={() => setIsTyped(true)}
+      {...backdrop}>
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-primary/5 via-transparent to-primary/10" />
       <div className="relative my-auto w-full max-w-2xl">
         <div className="mb-6 flex items-center justify-between gap-3">

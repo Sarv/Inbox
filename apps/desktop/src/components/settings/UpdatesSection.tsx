@@ -1,6 +1,7 @@
 import { Loader2, RefreshCw } from 'lucide-react';
 
 import { useUpdater } from '../../hooks/useUpdater';
+import { dateAndTime } from '../../utils/clock';
 import { describeUpdateStatus } from '../update-dialog-view';
 
 /**
@@ -49,7 +50,7 @@ export function UpdatesSection() {
         {state?.checkedAt ? (
           <span className="block">
             {/* Stored UTC, rendered in the reader's own locale and zone. */}
-            Last checked {new Date(state.checkedAt).toLocaleString()}
+            Last checked {dateAndTime(state.checkedAt)}
           </span>
         ) : null}
       </p>

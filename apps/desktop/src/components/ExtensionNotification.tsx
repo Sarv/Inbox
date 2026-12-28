@@ -26,7 +26,7 @@ import { Tooltip } from './Tooltip';
  *
  * Kept separate from `InAppNotification` — that one mirrors OS notifications
  * about new mail and lives in the top-right; these are extension output, live
- * in the bottom-right, and stay until they expire or are dismissed.
+ * in the bottom-right (CornerNotices), and stay until they expire or are dismissed.
  */
 interface NotificationField {
   label: string;
@@ -45,8 +45,11 @@ interface NotificationCard {
   timeoutMs?: number;
   emailId?: string;
   accountId?: string;
+  /** Raised before the window was there to show it. */
+  held?: boolean;
 }
 
+/** A fourth card pushes the oldest out, which has been seen. A held one has not: it waits for a free place. */
 const MAX_VISIBLE = 3;
 
 type CardAction = 'copy' | 'dismiss' | 'expire' | 'open';
@@ -57,6 +60,7 @@ export function ExtensionNotification() {
   // and a timer per card would keep re-rendering the whole stack anyway.
   const [now, setNow] = useState(() => Date.now());
   const timeouts = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const visible = useMemo(() => cards.slice(0, MAX_VISIBLE), [cards]);
   // Which mailbox is on screen. Read through a ref so that switching accounts
   // does not rebuild `report` and, through it, every card's callbacks.
   const activeAccountId = useEmailStore((state) => state.activeAccountId);
@@ -102,6 +106,21 @@ export function ExtensionNotification() {
     }
   }, []);
 
+  /** Take the card away by itself after `delayMs`, in place of an earlier plan for its id. */
+  const expireIn = useCallback((card: NotificationCard, delayMs: number) => {
+    clearTimeout(timeouts.current.get(card.id));
+    timeouts.current.set(
+      card.id,
+      setTimeout(() => {
+        // 'expire' is distinct from 'dismiss': nobody acted, the value
+        // simply stopped being true. An extension treats the two
+        // differently (a code that went unused is worth re-offering).
+        report(card, 'expire');
+        remove(card.id);
+      }, Math.max(0, delayMs))
+    );
+  }, [remove, report]);
+
   useEffect(() => {
     const api = window.electronAPI?.extensions;
     const show = (card: NotificationCard) => {
@@ -109,40 +128,25 @@ export function ExtensionNotification() {
         // Same id replaces in place rather than stacking a second copy — that
         // is what makes a card updatable (a countdown restarting, a value
         // corrected) instead of a queue of near-identical cards.
-        const without = current.filter((existing) => existing.id !== card.id);
-        return [card, ...without].slice(0, MAX_VISIBLE);
+        const others = current.filter((existing) => existing.id !== card.id);
+        const live = others.filter((existing) => !existing.held);
+        const held = others.filter((existing) => existing.held);
+        return card.held ? [...live, card, ...held] : [...[card, ...live].slice(0, MAX_VISIBLE), ...held];
       });
 
-      // `expiresAt` wins over `timeoutMs`: a card that says when it stops being
-      // true should not disappear earlier for an unrelated reason.
-      const lifetimeMs = card.expiresAt
-        ? card.expiresAt - Date.now()
-        : card.timeoutMs && card.timeoutMs > 0
-          ? card.timeoutMs
-          : null;
-      if (lifetimeMs !== null) {
-        const existing = timeouts.current.get(card.id);
-        if (existing) clearTimeout(existing);
-        timeouts.current.set(
-          card.id,
-          setTimeout(() => {
-            // 'expire' is distinct from 'dismiss': nobody acted, the value
-            // simply stopped being true. An extension treats the two
-            // differently (a code that went unused is worth re-offering).
-            report(card, 'expire');
-            remove(card.id);
-          }, Math.max(0, lifetimeMs))
-        );
-      }
+      // What was planned for the card this one replaces no longer holds.
+      clearTimeout(timeouts.current.get(card.id));
+      timeouts.current.delete(card.id);
+      if (card.expiresAt) expireIn(card, card.expiresAt - Date.now());
     };
     const offNotify = api?.onNotify?.(show);
 
     const offDismiss = api?.onDismiss?.(({ id }: { id: string }) => remove(id));
 
-    // Only now that a card can be shown: an extension that stopped working while
-    // the app was starting told a window that was not listening yet.
+    // Only now that a card can be shown: an extension that stopped working, or warned of
+    // a renewal, while the app was starting told a window that was not listening yet.
     void api?.takeHeldProblems?.().then(
-      (held) => held.forEach((card) => show(card as NotificationCard)),
+      (held) => held.forEach((card) => show({ ...(card as NotificationCard), held: true })),
       () => {
         /* Settings still says what is wrong with it. */
       }
@@ -153,10 +157,19 @@ export function ExtensionNotification() {
       try { offDismiss?.(); } catch { /* listener already gone */ }
     };
     // The extension's own `ui.dismiss` is NOT reported back — it already knows.
-  }, [remove, report]);
+  }, [remove, expireIn]);
+
+  // `timeoutMs` is time on screen: a card that waits behind others has not had any yet.
+  // `expiresAt` wins over it: a card that says when it stops being true should not
+  // disappear earlier for an unrelated reason.
+  useEffect(() => {
+    for (const card of visible) {
+      if (!card.expiresAt && card.timeoutMs && card.timeoutMs > 0 && !timeouts.current.has(card.id)) expireIn(card, card.timeoutMs);
+    }
+  }, [visible, expireIn]);
 
   // Only run the clock while a card is actually counting down.
-  const hasCountdown = useMemo(() => cards.some((card) => !!card.expiresAt), [cards]);
+  const hasCountdown = useMemo(() => visible.some((card) => !!card.expiresAt), [visible]);
   useEffect(() => {
     if (!hasCountdown) return;
     const interval = setInterval(() => setNow(Date.now()), 1_000);
@@ -174,8 +187,8 @@ export function ExtensionNotification() {
   if (cards.length === 0) return null;
 
   return (
-    <div className="fixed bottom-4 right-4 z-[240] flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)]">
-      {cards.map((card) => (
+    <div className="flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)]">
+      {visible.map((card) => (
         <div
           key={card.id}
           className="group bg-card border border-border rounded-lg shadow-2xl overflow-hidden animate-in slide-in-from-bottom-4 fade-in duration-200"

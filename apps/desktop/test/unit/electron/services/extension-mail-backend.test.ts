@@ -143,7 +143,7 @@ describe('applyLabels', () => {
     await createExtensionMailBackend().applyLabels('otp-code', 'e1', { add: ['read'] });
 
     expect(storage.updateEmail).toHaveBeenCalledWith('e1', { tags: expect.stringContaining('read') });
-    expect(h.syncEngine.markAsRead).toHaveBeenCalledWith('INBOX', 42, true);
+    expect(h.syncEngine.markAsRead).toHaveBeenCalledWith('INBOX', 42, true, 'e1');
     expect(h.logs.join('\n')).toContain('otp-code changed e1');
   });
 
@@ -428,6 +428,15 @@ describe('which refusals a panel may be shown', () => {
 });
 
 describe('reads', () => {
+  // Regression: a stored message does not say which mailbox it is in, so an extension that
+  // read one for a card could not name the account, and "Open the message" opened nothing.
+  it('says which account a message is in', async () => {
+    const storage = makeStorage({ e1: makeEmail('e1', { accountId: undefined }) });
+    install(storage, ['e1'], ['email:read']);
+
+    expect(await createExtensionMailBackend().get('reader', 'e1')).toMatchObject({ id: 'e1', accountId: 'account-1' });
+  });
+
   it('returns null for a message it cannot reach, rather than throwing', async () => {
     const storage = makeStorage({ 'e1': makeEmail('e1') });
     install(storage, ['e1'], ['email:read']);

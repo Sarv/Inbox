@@ -14,8 +14,9 @@ import { ELEVEN_AM, email, TEN_AM } from '../components/email-detail/email-fixtu
  * shortcuts answer the newest.
  */
 
-const FIRST = email({ id: 'm1', date: TEN_AM });
-const LATEST = email({ id: 'm9', date: ELEVEN_AM });
+// Loaded messages: a row without its body is fetched first (popup-answer.test.tsx).
+const FIRST = email({ id: 'm1', date: TEN_AM, rawBody: '<p>first</p>' });
+const LATEST = email({ id: 'm9', date: ELEVEN_AM, rawBody: '<p>latest</p>' });
 
 const storeState = {
   selectedEmailId: 'm1' as string | null,
@@ -27,6 +28,7 @@ const storeState = {
   folders: [],
   openCompose: vi.fn(),
   getNavigationThreads: () => [],
+  _accountIdFor: () => undefined,
 };
 vi.mock('../../../../src/store/email-store', () => ({
   useEmailStore: { getState: () => storeState },

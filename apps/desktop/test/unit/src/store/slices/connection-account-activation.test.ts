@@ -111,13 +111,16 @@ describe('selectAccount — a refused switch does not happen', () => {
       imap: { isConnected: vi.fn(async () => ({ success: true, data: true })) },
     };
     const { state } = await loadConnectionSlice({
-      accounts: [account('acct-a'), account('acct-b')], activeAccountId: 'acct-a', ...stubs(),
+      accounts: [account('acct-a'), account('acct-b')], activeAccountId: 'acct-a', viewAccountId: 'acct-a', ...stubs(),
     }, api);
 
     await state.selectAccount('acct-b');
 
     expect(state.activeAccountId).toBe('acct-b');
     expect(state.loadFolders).toHaveBeenCalledOnce();
+    // Breaks: the previous account stays named as "the open email's", and the
+    // next archive or delete goes to that mailbox instead of this one.
+    expect(state.viewAccountId).toBeNull();
   });
 });
 

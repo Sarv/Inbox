@@ -78,7 +78,7 @@ describe('handleFoldersUpdated (live sidebar counts)', () => {
 // then mark 21 of them read in webmail — the rows stay and the counter still
 // says 30." Two separate causes, both regression-tested below:
 //
-//  1. The count surfaces (account badges, unified list, curated Starred /
+//  1. The count surfaces (account badges, All Inboxes, curated Starred /
 //     Important tabs, AI-category chips) were gated on `sawNew`/`sawBackground`
 //     only, so an active-account flag change moved NONE of them.
 //  2. The visible list is a SERVER QUERY carrying the quick-filter, not a
@@ -124,17 +124,15 @@ const loadFlushHarness = async (overrides: Record<string, any> = {}): Promise<Fl
     refreshUnreadSummary: vi.fn(),
     refreshVirtualFolder: vi.fn(),
     loadFolders: vi.fn(async () => {}),
-    loadAllSections: vi.fn(async () => {}),
+    refreshInboxView: vi.fn(async () => {}),
     loadAICategoryEmails: vi.fn(async () => {}),
     mergeNewEmails: vi.fn(async () => {}),
-    mergeNewEmailsVirtualAll: vi.fn(async () => {}),
-    mergeNewEmailsVirtualStarred: vi.fn(async () => {}),
     fetchEmailBody: vi.fn(),
     fetchBodiesForVisibleEmails: vi.fn(),
     noteNewEmailForOpenThread: vi.fn(),
+    // Both removed from the store: kept here as tripwires, so a flush that
+    // calls either again fails the test below.
     processRecentEmailsForSignatures: vi.fn(async () => {}),
-    // Removed from the store: kept here as a tripwire, so a flush that calls
-    // it again (a second background extraction path) fails the test below.
     autoExtractRecentConversations: vi.fn(async () => {}),
     ...overrides,
   };
@@ -227,6 +225,44 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     expect(h.state.loadFolders).toHaveBeenCalledTimes(1); // sidebar badges
   });
 
+  // Breaks: Important, set in another mail app, is not on the row until the list is opened again;
+  // or, in All Inboxes, not on the rows of the accounts that are not active.
+  it.each(['A', 'B'])('has the category pills read again when marks changed on the server (account %s, A is active)', async (accountId) => {
+    const h = await loadFlushHarness();
+    const { clearCategoryBadgeCache } = await import('../../../../../src/components/email-list/CategoryBadges');
+    vi.mocked(clearCategoryBadgeCache).mockClear();
+    h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId, emailId: 'e1', folderPath: 'INBOX' });
+    h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId, emailId: 'e2', folderPath: 'INBOX' });
+    await runFlush();
+    expect(clearCategoryBadgeCache).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: All Inboxes asks the active account for a mail of another one: the
+  // change made on the phone is not shown on its row, or the row loses its account.
+  it('reads a changed row from the account it is of, whichever is active', async () => {
+    const h = await loadFlushHarness({ selectedFolderId: null, selectedVirtualFolder: 'virtual-unified', searchQuery: 'invoice', emails: [],
+      searchResults: [{ id: 'mine', threadId: 't', accountId: 'A' }, { id: 'theirs', threadId: 't', accountId: 'B' }] });
+    h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'mine', folderPath: 'INBOX' });
+    h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'B', emailId: 'theirs', folderPath: 'INBOX' });
+    h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'B', emailId: 'not-on-screen', folderPath: 'INBOX' });
+    await runFlush();
+    expect(h.emailGet.mock.calls).toEqual([['mine', 'A'], ['theirs', 'B']]);
+    expect(h.state.searchResults).toMatchObject([{ id: 'mine', accountId: 'A', isRead: true }, { id: 'theirs', accountId: 'B', isRead: true }]);
+  });
+
+  // Breaks: a reply in a conversation opened from All Inboxes is announced only
+  // when it is the active account's.
+  it('reports new mail of every account to the open conversation, and none that is gone again', async () => {
+    const h = await loadFlushHarness({ pendingThreadEmailIds: [], threadEmails: [] });
+    h.slice.handleRealtimeEvent({ type: 'new', accountId: 'A', emailId: 'mine', folderPath: 'INBOX' });
+    h.slice.handleRealtimeEvent({ type: 'new', accountId: 'B', emailId: 'theirs', folderPath: 'INBOX' });
+    h.slice.handleRealtimeEvent({ type: 'new', accountId: 'B', emailId: 'gone', folderPath: 'INBOX' });
+    h.slice.handleRealtimeEvent({ type: 'deleted', accountId: 'B', emailId: 'gone', folderPath: 'INBOX' });
+    h.slice.handleRealtimeEvent({ type: 'new', accountId: 'B', folderPath: 'INBOX' });
+    await runFlush();
+    expect(h.state.noteNewEmailForOpenThread.mock.calls).toEqual([['mine'], ['theirs', 'B']]);
+  });
+
   // Regression: the rows AND the filtered totals. Re-running the folder's list
   // query is the only thing that drops now-read rows under the Unread filter
   // and pulls up still-unread rows from past the loaded page.
@@ -234,7 +270,7 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     const h = await loadFlushHarness();
     h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'e1', folderPath: 'INBOX' });
     await runFlush();
-    expect(h.state.mergeNewEmails).toHaveBeenCalledWith('f-inbox');
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // Regression: a change to a row beyond the loaded page still moves a FILTERED
@@ -244,7 +280,7 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     const h = await loadFlushHarness({ activeInboxFilter: { isRead: false } });
     h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'off-page', folderPath: 'INBOX' });
     await runFlush();
-    expect(h.state.mergeNewEmails).toHaveBeenCalledWith('f-inbox');
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // The other side of that gate: with NO filter, a change to a row we don't
@@ -254,7 +290,7 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     const h = await loadFlushHarness();
     h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'off-page', folderPath: 'INBOX' });
     await runFlush();
-    expect(h.state.mergeNewEmails).not.toHaveBeenCalled();
+    expect(h.state.refreshInboxView).not.toHaveBeenCalled();
     expect(h.state.refreshUnreadSummary).toHaveBeenCalledTimes(1);
   });
 
@@ -266,12 +302,143 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     expect(h.state.refreshVirtualFolder).toHaveBeenCalledWith('starred');
   });
 
-  // Regression: the unified (all-accounts) list is itself a filtered query.
-  it('refreshes the unified list', async () => {
-    const h = await loadFlushHarness({ selectedVirtualFolder: 'virtual-unified' });
-    h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'e1', folderPath: 'INBOX' });
+  // Breaks: All Inboxes keeps old rows and counts until it is opened again after
+  // mail is read, starred, deleted or arrives in one of the other accounts. One
+  // read per window, whatever the window held.
+  it.each([
+    ['new mail', (h: FlushHarness) => h.slice.handleRealtimeEvent({ type: 'new', accountId: 'B', emailId: 'x1', folderPath: 'INBOX' })],
+    ['a flag change', (h: FlushHarness) => h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'B', emailId: 'x1', folderPath: 'INBOX' })],
+    ['a deletion', (h: FlushHarness) => h.slice.handleRealtimeEvent({ type: 'deleted', accountId: 'B', emailId: 'x1', folderPath: 'INBOX' })],
+    ['an INBOX main reconciled', (h: FlushHarness) => h.slice.handleFoldersUpdated('B', 'INBOX')],
+  ])('re-reads All Inboxes once for %s of a background account', async (_name, happen) => {
+    const h = await loadFlushHarness({ selectedFolderId: null, selectedVirtualFolder: 'virtual-unified', pendingThreadEmailIds: [] });
+    happen(h);
+    happen(h);
     await runFlush();
-    expect(h.state.refreshVirtualFolder).toHaveBeenCalledWith('unified');
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: one of the two inboxes follows a change that the other shows only
+  // after a restart: a reply sent from the phone, mail past the loaded rows that
+  // moved to another section, a deletion whose folder the server did not name.
+  describe.each([
+    ['Inbox', {}],
+    ['All Inboxes', { selectedFolderId: null, selectedVirtualFolder: 'virtual-unified' }],
+  ])('what %s follows of the active account', (_view, open) => {
+    const SECTIONS = { inboxType: 'priority_first', inboxSections: [{ id: 'section-1', filter: 'important_unread' }] };
+    const FOLDERS = [{ id: 'f-inbox', path: 'INBOX' }, { id: 'f-sent', path: 'Gesendet', specialUse: '\\Sent' }, { id: 'f-archive', path: 'Archive' }];
+    it.each<[string, number, Record<string, unknown>, Record<string, any>]>([
+      ['a flag change', 1, {}, { type: 'flagsChanged', emailId: 'e1', folderPath: 'INBOX' }],
+      ['a flag change past the loaded rows, in sections', 1, SECTIONS, { type: 'flagsChanged', emailId: 'off-page', folderPath: 'INBOX' }],
+      ['a flag change past the loaded rows, in one list', 0, {}, { type: 'flagsChanged', emailId: 'off-page', folderPath: 'INBOX' }],
+      ['new mail', 1, {}, { type: 'new', emailId: 'n1', folderPath: 'INBOX' }],
+      ['new mail in Sent', 1, {}, { type: 'new', emailId: 'n1', folderPath: 'Gesendet' }],
+      ['new mail in a folder that is not named', 1, {}, { type: 'new', emailId: 'n1' }],
+      ['new mail in another folder', 0, {}, { type: 'new', emailId: 'n1', folderPath: 'Archive' }],
+      ['a deletion', 1, {}, { type: 'deleted', emailId: 'e1', folderPath: 'INBOX' }],
+      ['a deletion in a folder that is not named', 1, {}, { type: 'deleted', emailId: 'off-page' }],
+      ['an INBOX main reconciled', 1, {}, { updated: 'INBOX' }],
+      ['a Sent folder main downloaded', 1, {}, { updated: 'Gesendet' }],
+      ['another folder main reconciled', 0, {}, { updated: 'Archive' }],
+    ])('%s: %i read', async (_name, reads, type, event) => {
+      const h = await loadFlushHarness({ folders: FOLDERS, pendingThreadEmailIds: [], ...type, ...open });
+      for (let twice = 0; twice < 2; twice++) {
+        if ('updated' in event) h.slice.handleFoldersUpdated('A', event.updated);
+        else h.slice.handleRealtimeEvent({ accountId: 'A', ...event });
+      }
+      await runFlush();
+      expect(h.state.refreshInboxView).toHaveBeenCalledTimes(reads);
+    });
+  });
+
+  // Breaks: every sweep of a background account's Archive or Sent re-reads All
+  // Inboxes, or clears a category the reader has open over it.
+  it('leaves All Inboxes alone for another folder of a background account, and a category open over it', async () => {
+    const h = await loadFlushHarness({ selectedFolderId: null, selectedVirtualFolder: 'virtual-unified' });
+    h.slice.handleFoldersUpdated('B', 'Archive');
+    h.slice.handleFoldersUpdated('B');
+    await runFlush();
+    h.state.viewingAICategory = 'invoice';
+    h.slice.handleRealtimeEvent({ type: 'new', accountId: 'B', emailId: 'x1', folderPath: 'INBOX' });
+    await runFlush();
+    expect(h.state.refreshInboxView).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a mail of another account is filed as spam, or wakes from its snooze, and the
+  // number of All Inboxes and that account's unread mark stay as they were until
+  // something else happens there.
+  it('counts a background account again when main corrected its INBOX, without reading All Inboxes', async () => {
+    const h = await loadFlushHarness({ selectedFolderId: null, selectedVirtualFolder: 'virtual-unified' });
+    h.slice.handleFoldersUpdated('B', undefined, ['Archive']);
+    await runFlush();
+    expect(h.state.refreshUnreadSummary).not.toHaveBeenCalled();
+    h.slice.handleFoldersUpdated('B', undefined, ['Archive', 'INBOX']);
+    await runFlush();
+    expect(h.state.refreshUnreadSummary).toHaveBeenCalledOnce();
+    expect(h.state.refreshInboxView).not.toHaveBeenCalled();
+    expect(h.state.loadFolders).not.toHaveBeenCalled();
+  });
+
+  // Breaks: an ordinary folder stops following its own mail.
+  it('re-runs the query of an ordinary folder that is open', async () => {
+    const h = await loadFlushHarness({ folders: [{ id: 'f-inbox', path: 'INBOX' }, { id: 'f-work', path: 'Work' }], selectedFolderId: 'f-work' });
+    h.slice.handleFoldersUpdated('A', 'Work');
+    await runFlush();
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: "I move a mail into a label/folder with a filter, open it, and the
+  // list says 2 while three are there": a page and the number above it stay as
+  // they were when the list was opened. One read per window, for every list that
+  // is no inbox; another folder's or another account's change reads nothing.
+  describe.each<[string, Record<string, unknown>, boolean]>([
+    ['a folder', { selectedFolderId: 'f-work' }, false],
+    ['All Email', { selectedFolderId: null, selectedVirtualFolder: 'virtual-all' }, true],
+    ['Starred', { selectedFolderId: null, selectedVirtualFolder: 'virtual-starred' }, true],
+    ['Important', { selectedFolderId: null, selectedVirtualFolder: 'virtual-important' }, true],
+    ['a label', { selectedFolderId: null, selectedVirtualFolder: 'label:Bills' }, true],
+    ['Snoozed', { selectedFolderId: null, viewingSnoozed: true }, true],
+  ])('what %s follows', (_view, open, acrossFolders) => {
+    const FOLDERS = [{ id: 'f-inbox', path: 'INBOX' }, { id: 'f-work', path: 'Work' }, { id: 'f-archive', path: 'Archive' }];
+    const reads = (h: FlushHarness) => h.state.refreshInboxView.mock.calls.length + h.state.refreshVirtualFolder.mock.calls.length;
+    it.each<[string, boolean, (h: FlushHarness) => void]>([
+      ['new mail in it', true, (h) => h.slice.handleRealtimeEvent({ type: 'new', accountId: 'A', emailId: 'n1', folderPath: 'Work' })],
+      // A filter files mail by the time the window is over: the event names INBOX.
+      ['new mail a filter can have put in it', true, (h) => h.slice.handleRealtimeEvent({ type: 'new', accountId: 'A', emailId: 'n1', folderPath: 'INBOX' })],
+      ['mail deleted elsewhere', true, (h) => h.slice.handleRealtimeEvent({ type: 'deleted', accountId: 'A', emailId: 'e1', folderPath: 'Work' })],
+      ['a deletion in a folder that is not named', true, (h) => h.slice.handleRealtimeEvent({ type: 'deleted', accountId: 'A', emailId: 'x' })],
+      ['a flag changed on a row it shows', true, (h) => h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'e1', folderPath: 'Work' })],
+      ['the folder main reconciled', true, (h) => h.slice.handleFoldersUpdated('A', 'Work')],
+      ['another folder main reconciled', acrossFolders, (h) => h.slice.handleFoldersUpdated('A', 'Archive')],
+      ['numbers main counted again for it', !acrossFolders, (h) => h.slice.handleFoldersUpdated('A', undefined, ['Work'])],
+      ['numbers main counted again for another folder', false, (h) => h.slice.handleFoldersUpdated('A', undefined, ['Archive'])],
+      ['mail of another account', false, (h) => h.slice.handleFoldersUpdated('B', 'Work')],
+    ])('%s', async (_name, read, happen) => {
+      const h = await loadFlushHarness({ folders: FOLDERS, pendingThreadEmailIds: [], ...open });
+      happen(h);
+      happen(h);
+      await runFlush();
+      expect(reads(h)).toBe(read ? 1 : 0);
+    });
+  });
+
+  // Breaks: main says which folders it counted again and nobody listens to that
+  // part, so the open folder misses what a filter or the spam check put in it.
+  it('hears from main which folders were counted again', async () => {
+    const h = await loadFlushHarness({ folders: [{ id: 'f-work', path: 'Work' }], selectedFolderId: 'f-work' });
+    h.state.handleFoldersUpdated = h.slice.handleFoldersUpdated;
+    let say = (_info: unknown) => { /* set below */ };
+    (window.electronAPI as any).imap = {
+      removeRealtimeEventListener: vi.fn(), onRealtimeEvent: vi.fn(), removeFoldersUpdatedListener: vi.fn(),
+      onFoldersUpdated: (listener: typeof say) => { say = listener; }, startIdle: vi.fn(async () => ({ success: false })),
+    };
+    await h.slice.startIdle('INBOX');
+    say({ accountId: 'A', countedFolders: ['Archive'] });
+    await runFlush();
+    expect(h.state.refreshInboxView).not.toHaveBeenCalled();
+    say({ accountId: 'A', countedFolders: ['Work'] });
+    await runFlush();
+    expect(h.state.refreshInboxView).toHaveBeenCalledOnce();
   });
 
   // Regression: the AI-category chips carry their own counts and went stale.
@@ -284,11 +451,11 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
 
   // Regression: the sectioned inbox renders from `sectionData`, so a plain
   // mergeNewEmails is a no-op there — the section totals are what the user sees.
-  it('reloads sections (not the flat list) for a sectioned inbox', async () => {
-    const h = await loadFlushHarness({ inboxType: 'focused', inboxSections: [{ id: 's1' }] });
+  it('re-reads the inbox (not the flat list) for a sectioned inbox', async () => {
+    const h = await loadFlushHarness({ inboxType: 'important_first', inboxSections: [{ id: 's1' }] });
     h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'e1', folderPath: 'INBOX' });
     await runFlush();
-    expect(h.state.loadAllSections).toHaveBeenCalledWith('INBOX');
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
     expect(h.state.mergeNewEmails).not.toHaveBeenCalled();
   });
 
@@ -299,7 +466,7 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'B', emailId: 'x1', folderPath: 'INBOX' });
     await runFlush();
     expect(h.state.refreshUnreadSummary).toHaveBeenCalledTimes(1);
-    expect(h.state.mergeNewEmails).not.toHaveBeenCalled();
+    expect(h.state.refreshInboxView).not.toHaveBeenCalled();
   });
 
   // Transient failure path: the per-row IPC read fails (connection blip). The
@@ -310,7 +477,7 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     h.emailGet.mockRejectedValue(new Error('IPC blip'));
     h.slice.handleRealtimeEvent({ type: 'flagsChanged', accountId: 'A', emailId: 'e1', folderPath: 'INBOX' });
     await runFlush();
-    expect(h.state.mergeNewEmails).toHaveBeenCalledWith('f-inbox');
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
     expect(h.state.refreshUnreadSummary).toHaveBeenCalledTimes(1);
   });
 
@@ -323,7 +490,7 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     }
     await runFlush();
     expect(h.state.refreshUnreadSummary).toHaveBeenCalledTimes(1);
-    expect(h.state.mergeNewEmails).toHaveBeenCalledTimes(1);
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // Idempotent re-run: a second window with nothing queued must be a no-op —
@@ -345,21 +512,63 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     const h = await loadFlushHarness();
     h.slice.handleFoldersUpdated('A', 'INBOX');
     await runFlush();
-    expect(h.state.mergeNewEmails).toHaveBeenCalledWith('f-inbox');
+    expect(h.state.refreshInboxView).toHaveBeenCalledTimes(1);
     expect(h.state.loadFolders).toHaveBeenCalledTimes(1);
   });
 
   // One background path for the chat view's AI split: main's first-split
   // scheduler nominates threads per account. The flush used to start a second,
   // renderer-side extraction pass on every active-account arrival (whole
-  // threads, active account only) — a new mail now runs the signature pass and
-  // nothing else AI.
-  it('starts no conversation extraction when new mail arrives', async () => {
+  // threads, active account only), and a signature check that sent each new
+  // email's HTML to the AI provider and used nothing of the answer. A flush now
+  // starts no AI work at all.
+  it('starts no conversation extraction and no signature check when new mail arrives', async () => {
     const h = await loadFlushHarness();
     h.slice.handleRealtimeEvent({ type: 'new', accountId: 'A', emailId: 'n1', folderPath: 'INBOX' });
     await runFlush();
-    expect(h.state.processRecentEmailsForSignatures).toHaveBeenCalledTimes(1);
+    expect(h.state.processRecentEmailsForSignatures).not.toHaveBeenCalled();
     expect(h.state.autoExtractRecentConversations).not.toHaveBeenCalled();
+  });
+
+  // Breaks: every sync sends the newest mail to the AI provider again, for a
+  // signature check whose answer nothing used.
+  it('starts no signature check after a sync', async () => {
+    const h = await loadFlushHarness({
+      syncing: false, syncingFolders: new Set(), idleActive: false, _reloadCurrentView: vi.fn(async () => {}), noteSyncOk: vi.fn(), startAutoAICategorization: vi.fn(), startIdle: vi.fn(async () => {}),
+    });
+    const downloadBodies = vi.fn(async () => ({ success: true }));
+    Object.assign((globalThis as any).window.electronAPI, { imap: { sync: vi.fn(async () => ({ success: true })) } });
+    Object.assign((globalThis as any).window.electronAPI.emails, { downloadBodies });
+    await h.slice.syncEmails();
+    // The sync really got past the point where the check used to start.
+    expect(downloadBodies).toHaveBeenCalledTimes(1);
+    expect(h.state.processRecentEmailsForSignatures).not.toHaveBeenCalled();
+  });
+
+  // Breaks (LT-039): the first Inbox of a new account shows no preview line until the user
+  // goes to another folder and back; or the list of an account opened meanwhile is read for
+  // the one that was left, or read again after every sync that brought nothing.
+  it.each([
+    ['texts came', { success: true, data: { downloaded: 12 } }, 'A', 2],
+    ['none came', { success: true, data: { downloaded: 0 } }, 'A', 1],
+    ['it failed', { success: false, error: 'x' }, 'A', 1],
+    ['it threw', null, 'A', 1],
+    ['another account is open by now', { success: true, data: { downloaded: 12 } }, 'B', 1],
+  ])('reads the open list again after the texts of a sync are stored: %s', async (_name, answer, openNow, reads) => {
+    const reload = vi.fn(async () => {});
+    const h = await loadFlushHarness({
+      syncing: false, syncingFolders: new Set(), idleActive: false, _reloadCurrentView: reload, noteSyncOk: vi.fn(), startAutoAICategorization: vi.fn(), startIdle: vi.fn(async () => {}),
+    });
+    let done: () => void = () => {};
+    const stored = new Promise<void>((resolve) => { done = resolve; });
+    Object.assign((globalThis as any).window.electronAPI, { imap: { sync: vi.fn(async () => ({ success: true })) } });
+    Object.assign((globalThis as any).window.electronAPI.emails, { downloadBodies: async () => { await stored; if (!answer) throw new Error('gone'); return answer; } });
+    await h.slice.syncEmails();
+    expect(reload).toHaveBeenCalledTimes(1);
+    h.state.activeAccountId = openNow;
+    done();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(reads);
   });
 
   // The signal is also sent without a folder (pure count change from the
@@ -369,7 +578,7 @@ describe('flushRealtimeBatch — external flag changes (webmail read / star)', (
     h.slice.handleFoldersUpdated('A');
     await runFlush();
     expect(h.state.loadFolders).toHaveBeenCalledTimes(1);
-    expect(h.state.mergeNewEmails).not.toHaveBeenCalled();
+    expect(h.state.refreshInboxView).not.toHaveBeenCalled();
   });
 });
 
@@ -393,22 +602,22 @@ const loadSliceWithSet = async (getState: () => any) => {
   return { slice: mod.createSyncSlice(set, getState, {} as any), set };
 };
 
-/** A flat INBOX view — the refresh lands on mergeNewEmails. */
+/** The inbox on screen — the refresh re-reads it. */
 const flatInboxState = (overrides: Record<string, unknown> = {}) => {
-  const mergeNewEmails = vi.fn().mockResolvedValue(undefined);
+  const refreshInboxView = vi.fn().mockResolvedValue(undefined);
   const state = {
     folders: [{ id: 'f-inbox', path: 'INBOX' }, { id: 'f-sent', path: '[Gmail]/Sent Mail' }],
     selectedFolderId: 'f-inbox',
     inboxType: 'default',
     inboxSections: [],
-    mergeNewEmails,
+    refreshInboxView,
     // The real store always has this; a progress tick past the throttle re-reads
     // the folder list for its counts, so leaving it out would have every test in
     // here exercising the failure path instead of the one it is about.
     loadFolders: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
-  return { state, mergeNewEmails };
+  return { state, refreshInboxView };
 };
 
 describe('handleSyncProgress (progressive fill during a sync)', () => {
@@ -420,83 +629,84 @@ describe('handleSyncProgress (progressive fill during a sync)', () => {
   // THE REGRESSION: the first committed batch must be on screen at once, not
   // after the whole multi-folder sync finishes.
   it('shows the first committed batch immediately', async () => {
-    const { state, mergeNewEmails } = flatInboxState();
+    const { state, refreshInboxView } = flatInboxState();
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 50 } as never);
 
-    expect(mergeNewEmails).toHaveBeenCalledWith('f-inbox');
+    expect(refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // Breaks: ~500 batch ticks on a 25k first sync each re-query and re-render the
   // list — the progressive fill becomes a treadmill on the main thread.
   it('throttles the ticks that follow inside the window', async () => {
-    const { state, mergeNewEmails } = flatInboxState();
+    const { state, refreshInboxView } = flatInboxState();
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 50 } as never);
     vi.advanceTimersByTime(SYNC_PROGRESS_REFRESH_MS - 1);
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 100 } as never);
 
-    expect(mergeNewEmails).toHaveBeenCalledTimes(1);
+    expect(refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // Breaks: only the first batch is ever shown and the list stops filling.
   it('refreshes again once the throttle window has passed', async () => {
-    const { state, mergeNewEmails } = flatInboxState();
+    const { state, refreshInboxView } = flatInboxState();
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 50 } as never);
     vi.advanceTimersByTime(SYNC_PROGRESS_REFRESH_MS);
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 100 } as never);
 
-    expect(mergeNewEmails).toHaveBeenCalledTimes(2);
+    expect(refreshInboxView).toHaveBeenCalledTimes(2);
   });
 
   // Breaks: a flags-only pass or an already-current folder ticks progress
   // without storing a row, and we pay for a reload that returns the same list.
   it('skips a tick that stored nothing', async () => {
-    const { state, mergeNewEmails } = flatInboxState();
+    const { state, refreshInboxView } = flatInboxState();
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 50 } as never);
     vi.advanceTimersByTime(SYNC_PROGRESS_REFRESH_MS * 4);
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 50 } as never);
 
-    expect(mergeNewEmails).toHaveBeenCalledTimes(1);
+    expect(refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // Breaks: a parallel sync moves `currentFolder` between folders, so keying the
   // refresh off it drops every INBOX batch that lands while Sent is the folder
   // being named — the user watches an empty inbox fill nothing.
   it('refreshes the folder ON SCREEN, not the one the engine is reporting', async () => {
-    const loadAllSections = vi.fn().mockResolvedValue(undefined);
-    const { state } = flatInboxState({
-      inboxType: 'important-first',
-      inboxSections: [{ id: 'important' }],
-      loadAllSections,
-    });
+    const mergeNewEmails = vi.fn().mockResolvedValue(undefined);
+    const { state } = flatInboxState({ folders: [{ id: 'f-work', path: 'Work' }], selectedFolderId: 'f-work', mergeNewEmails });
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: '[Gmail]/Sent Mail', messagesProcessed: 50 } as never);
 
-    expect(loadAllSections).toHaveBeenCalledWith('INBOX');
+    expect(mergeNewEmails).toHaveBeenCalledWith('f-work');
+  });
+
+  // Breaks: All Inboxes stays empty through a first sync, next to an Inbox that fills.
+  it('fills All Inboxes too', async () => {
+    const { state, refreshInboxView } = flatInboxState({ selectedFolderId: null, selectedVirtualFolder: 'virtual-unified' });
+    const { slice } = await loadSliceWithSet(() => state);
+
+    slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 50 } as never);
+
+    expect(refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // Breaks: "All Email" / "Starred" have no selected folder, so a folder-keyed
   // refresh silently does nothing and those views never fill during a sync.
   it('fills a virtual view, which has no selected folder', async () => {
-    const mergeNewEmailsVirtualAll = vi.fn().mockResolvedValue(undefined);
-    const { state } = flatInboxState({
-      selectedFolderId: null,
-      selectedVirtualFolder: 'virtual-all',
-      mergeNewEmailsVirtualAll,
-    });
+    const { state, refreshInboxView } = flatInboxState({ selectedFolderId: null, selectedVirtualFolder: 'virtual-all' });
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 50 } as never);
 
-    expect(mergeNewEmailsVirtualAll).toHaveBeenCalled();
+    expect(refreshInboxView).toHaveBeenCalledTimes(1);
   });
 
   // Breaks: the progress bar and the sync-status dot stop moving — the status
@@ -517,12 +727,12 @@ describe('handleSyncProgress (progressive fill during a sync)', () => {
   // tick of a sync reports a cumulative count of 0 — nothing has been stored, so
   // there is nothing to show, and the list must not be re-queried for it.
   it('does not refresh for the opening tick that has stored nothing', async () => {
-    const { state, mergeNewEmails } = flatInboxState();
+    const { state, refreshInboxView } = flatInboxState();
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 0 } as never);
 
-    expect(mergeNewEmails).not.toHaveBeenCalled();
+    expect(refreshInboxView).not.toHaveBeenCalled();
   });
 
   // Breaks: the FIRST batch of every sync after the first. The engine resets its
@@ -531,7 +741,7 @@ describe('handleSyncProgress (progressive fill during a sync)', () => {
   // "no progress" until they exceeded it, and a 40-message second sync behind a
   // 25,000-message first one would never show anything at all.
   it('keeps filling after the count resets for a new sync', async () => {
-    const { state, mergeNewEmails } = flatInboxState();
+    const { state, refreshInboxView } = flatInboxState();
     const { slice } = await loadSliceWithSet(() => state);
 
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 25_000 } as never);
@@ -541,17 +751,17 @@ describe('handleSyncProgress (progressive fill during a sync)', () => {
     slice.handleSyncProgress({ currentFolder: 'INBOX', messagesProcessed: 40 } as never);
 
     // The reset itself stored nothing; the batch behind it did.
-    expect(mergeNewEmails).toHaveBeenCalledTimes(2);
+    expect(refreshInboxView).toHaveBeenCalledTimes(2);
   });
 
   // Breaks: a malformed status from an older main process throws inside the IPC
   // listener, and every later tick — the whole progressive fill — is lost.
   it('survives a status with no progress figure', async () => {
-    const { state, mergeNewEmails } = flatInboxState();
+    const { state, refreshInboxView } = flatInboxState();
     const { slice } = await loadSliceWithSet(() => state);
 
     expect(() => slice.handleSyncProgress({} as never)).not.toThrow();
-    expect(mergeNewEmails).not.toHaveBeenCalled();
+    expect(refreshInboxView).not.toHaveBeenCalled();
   });
 });
 
@@ -860,10 +1070,10 @@ describe('mergeNewEmails (page-window refresh)', () => {
     // every thread — the merge must be a no-op when nothing moved.
     const same = [row('e1', 5), row('e2', 4)];
     const { slice, state } = await mergeHarness(
-      { folders: [{ id: 'f-inbox', path: 'INBOX' }], selectedFolderId: 'f-inbox', emails: same },
+      { folders: [{ id: 'f-work', path: 'Work' }], selectedFolderId: 'f-work', emails: same, emailsTotal: 2, hasMoreEmails: false },
       [row('e1', 5), row('e2', 4)],
     );
-    await slice.mergeNewEmails('f-inbox');
+    await slice.mergeNewEmails('f-work');
     expect(state.emails).toBe(same);
   });
 
@@ -872,22 +1082,23 @@ describe('mergeNewEmails (page-window refresh)', () => {
     // makes the deleted mail flash back until the user switches folders.
     const { slice, state } = await mergeHarness(
       {
-        folders: [{ id: 'f-inbox', path: 'INBOX' }],
-        selectedFolderId: 'f-inbox',
+        folders: [{ id: 'f-work', path: 'Work' }],
+        selectedFolderId: 'f-work',
         emails: [row('e1', 5)],
         pendingDeletes: [{ emailId: 'ghost' }],
       },
       [row('e1', 5), row('ghost', 9)],
     );
-    await slice.mergeNewEmails('f-inbox');
+    await slice.mergeNewEmails('f-work');
     expect(state.emails.map((e: any) => e.id)).toEqual(['e1']);
+    expect(state.emailsTotal).toBe(1); // nor is it counted
   });
 
-  it('does not paint an in-flight Inbox merge into Trash', async () => {
+  it('does not paint an in-flight read of a folder into Trash', async () => {
     const { slice, state, list } = await mergeHarness(
       {
-        folders: [{ id: 'f-inbox', path: 'INBOX' }, { id: 'f-trash', path: '[Gmail]/Trash' }],
-        selectedFolderId: 'f-inbox',
+        folders: [{ id: 'f-work', path: 'Work' }, { id: 'f-trash', path: '[Gmail]/Trash' }],
+        selectedFolderId: 'f-work',
         emails: [row('inbox-old', 5)],
       },
       [],
@@ -895,7 +1106,8 @@ describe('mergeNewEmails (page-window refresh)', () => {
     let resolve!: (value: { success: boolean; data: ReturnType<typeof row>[] }) => void;
     list.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
 
-    const merging = slice.mergeNewEmails('f-inbox');
+    const merging = slice.mergeNewEmails('f-work');
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
     state.selectedFolderId = 'f-trash';
     state.emails = [row('trash', 7)];
     resolve({ success: true, data: [row('inbox-new', 9)] });
@@ -909,93 +1121,12 @@ describe('mergeNewEmails (page-window refresh)', () => {
     (globalThis as any).window = {
       electronAPI: { emails: { list: vi.fn(async () => { throw new Error('ipc down'); }) } },
     };
-    const full: any = { pendingDeletes: [], emailsPage: 0, folders: [], emails: [] };
+    const shown = [row('e1', 5)];
+    const full: any = { pendingDeletes: [], emailsPage: 0, folders: [{ id: 'f-work', path: 'Work' }], selectedFolderId: 'f-work', emails: shown };
     const mod = await import('../../../../../src/store/slices/sync-slice');
-    const slice = mod.createSyncSlice((() => {}) as any, (() => full) as any, {} as any);
-    await expect(slice.mergeNewEmails('f-inbox')).resolves.toBeUndefined();
-  });
-});
-
-describe('mergeNewEmailsVirtualStarred — the window is CONVERSATIONS', () => {
-  it('does not paint an in-flight All Email merge into Trash', async () => {
-    vi.resetModules();
-    let resolve!: (value: unknown) => void;
-    (globalThis as any).window = { electronAPI: { emails: {
-      getAll: vi.fn(() => new Promise((done) => { resolve = done; })),
-    } } };
-    const mod = await import('../../../../../src/store/slices/sync-slice');
-    const state: Record<string, any> = {
-      emails: [], emailsPage: 0, selectedVirtualFolder: 'virtual-all',
-      viewingSection: null, viewingSectionPageSize: 0, viewingAICategory: null,
-      selectedFolderId: null, folders: [],
-    };
-    const set = (patch: Record<string, any>) => { Object.assign(state, patch); };
-    const slice = mod.createSyncSlice(set as never, (() => state) as never, {} as never);
-
-    const merging = slice.mergeNewEmailsVirtualAll();
-    state.selectedVirtualFolder = null;
-    state.selectedFolderId = 'f-trash';
-    state.emails = [{ id: 'trash', threadId: 'trash-thread' }];
-    resolve({ success: true, data: [{ id: 'inbox', threadId: 'inbox-thread' }] });
-    await merging;
-
-    expect(state.emails.map((email: any) => email.id)).toEqual(['trash']);
-  });
-
-  // Breaks: getStarred hands back every message of the page's threads, so a
-  // message-grained cap chops the tail off the last conversation — the row
-  // renders missing its older mail and the next page repeats it.
-  it('keeps pageSize whole conversations, not pageSize messages', async () => {
-    vi.resetModules();
-    const message = (id: string, threadId: string, date: number) =>
-      ({ id, threadId, tags: '|INBOX|starred|', date, subject: id });
-    // 30 conversations x 3 messages, against the 50-per-page Starred tier.
-    const fresh = Array.from({ length: 90 }, (_, i) =>
-      message(`m${i}`, `t${Math.floor(i / 3)}`, 10_000 - i));
-    (globalThis as any).window = {
-      electronAPI: { emails: { getStarred: async () => ({ success: true, data: fresh }) } },
-    };
-    const mod = await import('../../../../../src/store/slices/sync-slice');
-    const state: Record<string, any> = {
-      emails: [], emailsPage: 0, selectedVirtualFolder: 'virtual-starred',
-      viewingSection: null, viewingSectionPageSize: 0, viewingAICategory: null,
-      selectedFolderId: null, folders: [],
-    };
-    const set = (patch: Record<string, any>) => { Object.assign(state, patch); };
-    const slice = mod.createSyncSlice(set as never, (() => state) as never, {} as never);
-
-    await slice.mergeNewEmailsVirtualStarred();
-
-    const byThread = new Set(state.emails.map((e: any) => e.threadId));
-    expect(byThread.size).toBe(30);            // every conversation the page held
-    expect(state.emails).toHaveLength(90);     // with all of their messages
-  });
-
-  // Breaks: the same cap on "All Email", whose 100-per-page window makes a
-  // message-grained truncation both more likely and more visible.
-  it('caps All Email by conversation too, at its own page size', async () => {
-    vi.resetModules();
-    // 60 conversations x 3 messages, against the 100-per-page All Email tier —
-    // 180 messages, so a message-grained cap would stop inside conversation 34.
-    const fresh = Array.from({ length: 180 }, (_, i) =>
-      ({ id: `m${i}`, threadId: `t${Math.floor(i / 3)}`, tags: '|INBOX|', date: 10_000 - i, subject: `m${i}` }));
-    (globalThis as any).window = {
-      electronAPI: { emails: { getAll: async () => ({ success: true, data: fresh }) } },
-    };
-    const mod = await import('../../../../../src/store/slices/sync-slice');
-    const state: Record<string, any> = {
-      emails: [], emailsPage: 0, selectedVirtualFolder: 'virtual-all',
-      viewingSection: null, viewingSectionPageSize: 0, viewingAICategory: null,
-      selectedFolderId: null, folders: [],
-    };
-    const set = (patch: Record<string, any>) => { Object.assign(state, patch); };
-    const slice = mod.createSyncSlice(set as never, (() => state) as never, {} as never);
-
-    await slice.mergeNewEmailsVirtualAll();
-
-    const byThread = new Set(state.emails.map((e: any) => e.threadId));
-    expect(byThread.size).toBe(60);            // all 60 fit inside the 100-thread window
-    expect(state.emails).toHaveLength(180);    // with all of their messages
+    const slice = mod.createSyncSlice(((patch: any) => Object.assign(full, patch)) as any, (() => full) as any, {} as any);
+    await expect(slice.mergeNewEmails('f-work')).resolves.toBeUndefined();
+    expect(full.emails).toBe(shown);
   });
 });
 
@@ -1134,5 +1265,56 @@ describe('syncSingleFolder — the folder in the log', () => {
     for (const line of logs.lines) expect(line).not.toContain('Sentinel');
     expect(logs.lines.some((line) => line.includes(`syncSingleFolder: Starting sync for ${folderLogLabel(PATH)}`))).toBe(true);
     expect(logs.lines.some((line) => line.includes(`Failed to sync ${folderLogLabel(PATH)}:`) && line.includes("name: 'Error'"))).toBe(true);
+  });
+});
+
+// app.log is attached to bug reports. A folder's name is text the user typed (a
+// client, an illness), and an error's text can quote it or the server's reply.
+// What breaks: either is written there again, by every new mail or failed refresh.
+describe('what the live refresh writes to the log', () => {
+  const PATH = 'Clients/Sentinel Acme';
+  const failure = () => { throw Object.assign(new Error(`SELECT "${PATH}" failed`), { code: 'EODD' }); };
+  const logged = async (run: () => Promise<unknown>): Promise<string[]> => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try { await run(); } finally { logs.stop(); }
+    for (const line of logs.lines) expect(line).not.toContain('Sentinel');
+    expect(logs.lines.filter((line) => line.includes('[CONSOLE.ERROR]') || line.includes('[CONSOLE.WARN]'))).toEqual([]);
+    return logs.lines;
+  };
+  const arrival = async (overrides: Record<string, any>) => {
+    const h = await loadFlushHarness({ folders: [{ id: 'f-client', path: PATH }], selectedFolderId: 'f-client', ...overrides });
+    return logged(async () => {
+      h.slice.handleRealtimeEvent({ type: 'new', accountId: 'A', emailId: 'e2', folderPath: PATH });
+      await runFlush();
+    });
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it('names the refreshed folders by their labels', async () => {
+    const { folderLogLabel } = await import('@sarvinbox/core/log-labels');
+    const lines = await arrival({});
+    expect(lines.some((line) => line.includes('realtime flush:') && line.includes(`folders=[${folderLogLabel(PATH)}]`))).toBe(true);
+  });
+
+  it('names a failed refresh by its code', async () => {
+    const lines = await arrival({ loadFolders: vi.fn(async () => failure()), refreshUnreadSummary: vi.fn(failure) });
+    expect(lines.some((line) => line.includes('realtime flush failed: EODD'))).toBe(true);
+  });
+
+  it('names a page that could not be read by its code', async () => {
+    const h = await loadFlushHarness({ folders: [{ id: 'f-client', path: PATH }], selectedFolderId: 'f-client', emails: [], emailsPage: 0, pendingDeletes: [] });
+    (globalThis as any).window.electronAPI = new Proxy({}, { get: () => new Proxy({}, { get: () => failure }) });
+    const lines = await logged(() => h.slice.mergeNewEmails('f-client'));
+    expect(lines.some((line) => line.includes('a page of the list could not be read') && line.includes('EODD'))).toBe(true);
+  });
+
+  it('names a folder list that could not be read mid-sync by its code', async () => {
+    const status = { state: 'syncing', currentFolder: PATH, foldersCompleted: 0, foldersTotal: 3, messagesProcessed: 500, messagesTotal: 900, percentComplete: 55, startTime: 1 };
+    const empty = await loadFlushHarness({ folders: [], loadFolders: vi.fn(async () => failure()) });
+    const adopting = await logged(async () => { empty.slice.handleSyncProgress(status); await vi.advanceTimersByTimeAsync(10); });
+    expect(adopting.some((line) => line.includes('mid-sync folder adoption failed: EODD'))).toBe(true);
+    const listed = await loadFlushHarness({ loadFolders: vi.fn(async () => failure()) });
+    const refreshing = await logged(async () => { listed.slice.handleSyncProgress(status); await vi.advanceTimersByTimeAsync(10); });
+    expect(refreshing.some((line) => line.includes('mid-sync folder count refresh failed: EODD'))).toBe(true);
   });
 });

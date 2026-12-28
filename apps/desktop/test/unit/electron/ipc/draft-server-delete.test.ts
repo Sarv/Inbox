@@ -49,6 +49,7 @@ vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrA
 
 import { deleteDraftUids, registerDraftHandlers, serverDeletableUids } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
+import { agentWrote } from '../../../helpers/agent-drafts';
 
 describe('serverDeletableUids', () => {
   // Breaks: rows whose draft really is on the server are skipped, so nothing is
@@ -90,6 +91,7 @@ describe('drafts:delete — durability of the server removal', () => {
         run: () => ({ changes: rows.length }),
       }),
     },
+    ...agentWrote('<d1@x>'),
     getFolders: async () => [{ id: 'f1', name: 'Drafts', path: 'Drafts', type: 'drafts' }],
   });
 
@@ -128,7 +130,7 @@ describe('drafts:delete — durability of the server removal', () => {
       syncEngine: {
         isConnected: () => true,
         deleteEmail,
-        getClient: () => ({
+        onSpareConnection: (work: any) => work({
           selectFolder: async () => { throw new Error('Connection not available'); },
         }),
       },
@@ -151,7 +153,7 @@ describe('drafts:delete — durability of the server removal', () => {
       syncEngine: {
         isConnected: () => true,
         deleteEmail,
-        getClient: () => ({ selectFolder: async () => {}, deleteAndExpunge }),
+        onSpareConnection: (work: any) => work({ selectFolder: async () => {}, deleteAndExpunge }),
       },
     } as any);
 
@@ -173,7 +175,7 @@ describe('drafts:delete — durability of the server removal', () => {
         isConnected: () => true,
         deleteEmail: vi.fn(),
         // No fetchMessageIdToUidMap — nothing can locate the server copy.
-        getClient: () => ({ selectFolder: async () => {}, search: async () => [] }),
+        onSpareConnection: (work: any) => work({ selectFolder: async () => {}, search: async () => [] }),
       },
     } as any);
 
@@ -193,7 +195,7 @@ describe('drafts:delete — durability of the server removal', () => {
       syncEngine: {
         isConnected: () => true,
         deleteEmail: vi.fn(),
-        getClient: () => ({
+        onSpareConnection: (work: any) => work({
           selectFolder: async () => {},
           fetchMessageIdToUidMap: async () => new Map([['d1@x', 88]]),
           deleteAndExpunge,
@@ -265,9 +267,10 @@ describe('draft server delete never expunges other \\Deleted mail', () => {
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: {
         db: { prepare: (sql: string) => ({ all: () => (/SELECT message_id/.test(sql) ? rows : []), get: () => rows[0], run: () => ({ changes: 1 }) }) },
+        ...agentWrote('<d1@x>'),
         getFolders: async () => [{ id: 'f1', name: 'Drafts', path: 'Drafts', type: 'drafts' }],
       },
-      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn },
+      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), onSpareConnection: (work: any) => work(conn) },
     } as any);
 
     const res = await (h.handlers.get('drafts:delete')!({}, { threadId: 't-1', accountId: 'acct-1' }) as Promise<any>);

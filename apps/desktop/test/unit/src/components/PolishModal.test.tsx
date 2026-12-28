@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { PolishModal } from '../../../../src/components/PolishModal';
 import type { PolishContext } from '../../../../src/services/ai-service';
-import { cleanup, render, settle } from '../../../helpers/render';
+import { act, cleanup, fire, render, settle } from '../../../helpers/render';
 
 /**
  * The Polish dialog shows the user their rewritten draft; the log gets none of it.
@@ -59,5 +59,88 @@ describe('PolishModal logging', () => {
     const lines = consoleLines();
     expect(lines.some((line) => line.includes('polish failed {"name":"Error","status":400}'))).toBe(true);
     for (const line of lines) expect(line).not.toContain(SENTINEL);
+  });
+});
+
+describe('PolishModal with the keyboard', () => {
+  const press = (key: string, init: KeyboardEventInit = {}) => act(() => {
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+  });
+  const open = async (onClose = vi.fn()) => {
+    const mounted = render(<PolishModal originalText="draft" context={context} onAccept={vi.fn()} onClose={onClose} />);
+    await settle();
+    return { mounted, onClose, dialog: mounted.find('[role="dialog"]')! };
+  };
+  const button = (mounted: ReturnType<typeof render>, text: string) => mounted.all('button').find((b) => b.textContent?.includes(text))!;
+
+  // Breaks: after a failed second try the keyboard is with nothing, and Escape leaves the
+  // dialog standing over the draft.
+  it('closes on Escape after a failed Try Again, and keeps the keyboard until then', async () => {
+    h.polishText.mockRejectedValue(new Error('The AI provider did not answer.'));
+    const { mounted, onClose, dialog } = await open();
+    const again = button(mounted, 'Try Again');
+    again.focus();
+    expect(document.activeElement).toBe(again);
+    fire(again, 'click');
+    await settle();
+    expect(h.polishText).toHaveBeenCalledTimes(2);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    press('Escape');
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: Escape in the dialog also reaches what lies under it (the composer, the open
+  // email), which then closes as well.
+  it('keeps Escape for itself', async () => {
+    h.polishText.mockResolvedValue({ subject: '', body: 'better' });
+    const under = vi.fn();
+    document.addEventListener('keydown', under);
+    const { onClose } = await open();
+    press('Escape');
+    document.removeEventListener('keydown', under);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(under).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a screen reader is not told that a dialog opened, or what it and its x are.
+  it('is a named dialog with a named close button', async () => {
+    h.polishText.mockResolvedValue({ subject: '', body: 'better' });
+    const { mounted, onClose, dialog } = await open();
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(document.getElementById(dialog.getAttribute('aria-labelledby')!)?.textContent).toMatch(/Polish/);
+    fire(mounted.byLabel('Close'), 'click');
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: Tab walks out of the dialog into the draft behind it.
+  it('keeps Tab inside', async () => {
+    h.polishText.mockRejectedValue(new Error('no answer'));
+    const { mounted, dialog } = await open();
+    const controls = [...dialog.querySelectorAll('button')].filter((b) => !b.disabled);
+    controls.at(-1)!.focus();
+    press('Tab');
+    expect(document.activeElement).toBe(controls[0]);
+    press('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(controls.at(-1));
+    mounted.unmount();
+  });
+
+  // Breaks: closing the dialog leaves the keyboard with nothing instead of the draft, or
+  // takes the cursor from the editor the accepted text went into.
+  it('gives the keyboard back when it closes, unless something has it by then', async () => {
+    h.polishText.mockResolvedValue({ subject: '', body: 'better' });
+    const editor = document.body.appendChild(document.createElement('textarea'));
+    const other = document.body.appendChild(document.createElement('textarea'));
+    editor.focus();
+    const first = await open();
+    expect(document.activeElement).toBe(first.dialog);
+    first.mounted.unmount();
+    expect(document.activeElement).toBe(editor);
+    const second = await open();
+    other.focus();
+    second.mounted.unmount();
+    expect(document.activeElement).toBe(other);
+    editor.remove();
+    other.remove();
   });
 });

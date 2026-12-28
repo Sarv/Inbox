@@ -1,6 +1,8 @@
 import type { SendFollowUpRequest } from '@sarvinbox/core';
 import { format } from 'date-fns';
 
+import { clockPattern } from './clock';
+
 /**
  * The compose bell's "remind me if nobody replies" choices, and how a chosen
  * one reads back on the button. Pure and clock-injected, like time-presets.
@@ -40,7 +42,7 @@ export function followUpPresets(now: Date = new Date()): FollowUpPreset[] {
 export function describeFollowUp(request: SendFollowUpRequest | null | undefined): string | null {
   if (!request) return null;
   if (typeof request.at === 'number' && request.at > 0) {
-    return `Remind me if no reply by ${format(new Date(request.at * 1000), 'EEE, MMM d, h:mm a')}`;
+    return `Remind me if no reply by ${format(new Date(request.at * 1000), `EEE, MMM d, ${clockPattern()}`)}`;
   }
   if (typeof request.afterSeconds === 'number' && request.afterSeconds > 0) {
     const preset = DELAYS.find(({ days }) => days * DAY_SECONDS === request.afterSeconds);
@@ -58,5 +60,5 @@ export function describeFollowUp(request: SendFollowUpRequest | null | undefined
  */
 export function followUpStatusText(followUp: { status: string; sentAt: number; dueAt: number }): string {
   if (followUp.status === 'due') return `No reply since ${format(new Date(followUp.sentAt * 1000), 'EEE, MMM d')}`;
-  return `Reminder ${format(new Date(followUp.dueAt * 1000), 'EEE, MMM d, h:mm a')}`;
+  return `Reminder ${format(new Date(followUp.dueAt * 1000), `EEE, MMM d, ${clockPattern()}`)}`;
 }

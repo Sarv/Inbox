@@ -47,6 +47,10 @@ export const HEARTBEAT_INTERVAL_MS = 5_000;
 // only trips on a sustained block — never on a brief busy spell — which keeps us
 // from ever force-killing a merely-busy (not wedged) primary.
 export const HEARTBEAT_STALE_MS = 30_000;
+// While a mailbox is upgraded no beat can be written (it holds the main thread), and
+// killing it starts the upgrade over. Longer than any upgrade takes, so that only one
+// that truly hangs is ended.
+export const UPGRADE_STALE_MS = 60 * 60_000;
 
 /** File under userData holding the current primary's {@link InstanceHeartbeat}. */
 const HEARTBEAT_FILE = 'instance-heartbeat.json';
@@ -181,7 +185,7 @@ export function evaluateLockContention(deps: HeartbeatDeps): {
   const holderAlive = deps.isAlive(heartbeat.pid);
   const action = decideLockContention({
     heartbeatPresent: true,
-    heartbeatStale: isHeartbeatStale(heartbeat.ts, deps.now(), HEARTBEAT_STALE_MS),
+    heartbeatStale: isHeartbeatStale(heartbeat.ts, deps.now(), heartbeat.upgrading ? UPGRADE_STALE_MS : HEARTBEAT_STALE_MS),
     holderAlive,
     // Only probe identity when it can matter (alive + otherwise reclaimable).
     holderIsOurApp: holderAlive && deps.isOurApp(heartbeat.pid),
@@ -303,7 +307,7 @@ function readPidRecord(file: string): InstanceHeartbeat | null {
     if (!existsSync(file)) return null;
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<InstanceHeartbeat>;
     if (Number.isInteger(parsed?.pid) && Number.isFinite(parsed?.ts)) {
-      return { pid: parsed.pid as number, ts: parsed.ts as number };
+      return { pid: parsed.pid as number, ts: parsed.ts as number, ...(parsed.upgrading === true ? { upgrading: true } : {}) };
     }
     return null;
   } catch {
@@ -318,7 +322,25 @@ function readPidRecord(file: string): InstanceHeartbeat | null {
  * launch judges).
  */
 export function startHeartbeat(userDataDir: string): () => void {
-  return startPidRecord(join(userDataDir, HEARTBEAT_FILE), HEARTBEAT_INTERVAL_MS);
+  const { write, stop } = startPidRecord(join(userDataDir, HEARTBEAT_FILE), HEARTBEAT_INTERVAL_MS);
+  beatNow = write;
+  return () => {
+    beatNow = null;
+    stop();
+  };
+}
+
+let upgrading = false;
+/** Write the heartbeat at once. Null while this process has none (dev, and before it holds the lock). */
+let beatNow: (() => void) | null = null;
+
+/**
+ * Say in the heartbeat that a mailbox upgrade begins or is over. A second launch
+ * then leaves this process alone, however long it does not answer.
+ */
+export function markUpgrading(on: boolean): void {
+  upgrading = on;
+  beatNow?.();
 }
 
 /**
@@ -333,17 +355,19 @@ export function startHeartbeat(userDataDir: string): () => void {
  * reclaim.
  */
 export function startDevInstanceRecord(userDataDir: string): () => void {
-  return startPidRecord(join(userDataDir, DEV_INSTANCE_FILE), null);
+  return startPidRecord(join(userDataDir, DEV_INSTANCE_FILE), null).stop;
 }
 
 /**
  * Write a {pid, ts} record to `file`, optionally re-stamping every `repeatEveryMs`.
- * Returns a stop function that clears the timer and removes the record.
+ * Returns a function that stamps it now, and one that clears the timer and removes
+ * the record.
  */
-function startPidRecord(file: string, repeatEveryMs: number | null): () => void {
+function startPidRecord(file: string, repeatEveryMs: number | null): { write: () => void; stop: () => void } {
   const write = () => {
     try {
-      writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      const record: InstanceHeartbeat = { pid: process.pid, ts: Date.now(), ...(upgrading ? { upgrading } : {}) };
+      writeFileSync(file, JSON.stringify(record));
     } catch {
       // Non-fatal: a missing record just costs the next launch its reclaim —
       // prod defers to the lock, dev falls back to the ppid watchdog.
@@ -353,9 +377,12 @@ function startPidRecord(file: string, repeatEveryMs: number | null): () => void 
   // `.unref()` so the timer never keeps the process alive.
   const timer = repeatEveryMs === null ? null : setInterval(write, repeatEveryMs);
   timer?.unref?.();
-  return () => {
-    if (timer) clearInterval(timer);
-    removeOwnPidRecord(file);
+  return {
+    write,
+    stop: () => {
+      if (timer) clearInterval(timer);
+      removeOwnPidRecord(file);
+    },
   };
 }
 

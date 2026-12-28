@@ -45,6 +45,8 @@ const h = vi.hoisted(() => ({
   unsubThrows: false,
   unsubCalls: 0,
   bulkCalls: [] as string[],
+  sent: [] as Array<[string, unknown]>,
+  logs: [] as string[],
 }));
 
 vi.mock('../../../../electron/shared', () => ({
@@ -52,9 +54,11 @@ vi.mock('../../../../electron/shared', () => ({
   getSyncEngine: () => h.activeEngine,
   getCurrentAccountId: () => h.activeId,
   getAllAccountRuntimes: () => h.runtimes,
+  sendToWindow: (channel: string, payload: unknown) => { h.sent.push([channel, payload]); },
 }));
 
 vi.mock('@sarvinbox/core', async () => ({
+  ...(await import('../../../helpers/core-log-helpers')),
   // The REAL rule, not a stand-in: what may be collapsed into one mailbox is a
   // data-loss decision, so the scheduler must be tested against the same
   // function sync uses.
@@ -62,7 +66,10 @@ vi.mock('@sarvinbox/core', async () => ({
     await import('../../../../../../packages/core/src/config/folder-mapping')
   ).buildStandardFolderAliasMap,
   createLogger: () => ({
-    info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {},
+    info: (...args: unknown[]) => { h.logs.push(args.join(' ')); },
+    warn: (...args: unknown[]) => { h.logs.push(args.join(' ')); },
+    error: (...args: unknown[]) => { h.logs.push(args.join(' ')); },
+    debug: () => {}, trace: () => {},
   }),
   getEventBus: () => ({
     on: (_event: string, cb: (event: unknown) => void) => {
@@ -108,8 +115,8 @@ const load = async (): Promise<Scheduler> => {
 interface AccountState {
   folders: Folder[];
   connected: boolean;
-  drain: (path: string) => { done?: boolean; remaining?: number } | null;
-  backfill: (path: string) => { done?: boolean } | null;
+  drain: (path: string) => { done?: boolean; remaining?: number; inserted?: number } | null;
+  backfill: (path: string) => { done?: boolean; inserted?: number } | null;
   reconcile: (path: string) => { deleted: number; updated: number };
   repairResult: unknown;
   repairThrows: boolean;
@@ -198,10 +205,62 @@ beforeEach(() => {
   h.unsubThrows = false;
   h.unsubCalls = 0;
   h.bulkCalls = [];
+  h.sent = [];
+  h.logs = [];
   meta.clear(); // a fresh install per test; a launch is a `load()`, not a beforeEach
 });
 
 afterEach(() => { vi.useRealTimers(); });
+
+describe('what it writes to the log', () => {
+  // THE regression: a server that was away for 25 seconds left three lines every
+  // three seconds in the log, one per account, for over a minute.
+  it('says once that it waits for a churning connection, and once that it goes on', async () => {
+    const a = makeAccount([folder('INBOX')]);
+    h.activeStorage = a.storage;
+    h.activeEngine = a.engine;
+    h.activeId = 'acct-asha-acme-example--mail-acme-example';
+    const svc = await load();
+    const { markConnectionUnstable } = await import('../../../../electron/services/connection-health');
+    svc.startBackfillScheduler();
+    await advance(FIRST_DELAY_MS + 60_000); // quiet for a minute: a round every three seconds from here
+    a.state.backfillCalls = [];
+
+    markConnectionUnstable(a.engine);
+    markConnectionUnstable(a.engine);
+    await advance(60_000);
+    expect(a.state.backfillCalls).toEqual([]); // it really held off
+    await advance(60_000);
+    expect(a.state.backfillCalls.length).toBeGreaterThan(0);
+
+    const about = h.logs.filter((line) => line.includes('connection'));
+    expect(about).toEqual([
+      expect.stringMatching(/^\[Backfill\] skipping acct#[0-9a-f]{8} — connection churning/),
+      expect.stringMatching(/^\[Backfill\] acct#[0-9a-f]{8} — connection settled/),
+    ]);
+    svc.stopBackfillScheduler();
+  });
+
+  // Breaks: what a failure quotes (a folder name, a server's reply) reaches app.log.
+  it('names what failed, never the words of the error', async () => {
+    const a = makeAccount([folder('INBOX')]);
+    h.activeStorage = a.storage;
+    h.activeEngine = a.engine;
+    a.state.backfill = () => { throw new Error('cannot open Sentinel-Folder'); };
+    h.busThrows = true;
+    const svc = await load();
+    svc.startBackfillScheduler();
+    await advance(FIRST_DELAY_MS);
+    // Then nothing can be listed at all, and the round as a whole fails.
+    h.runtimes = null as never;
+    await advance(60_000);
+
+    expect(h.logs.join('\n')).not.toMatch(/Sentinel|bus unavailable|iterable/);
+    expect(h.logs.filter((line) => line.includes('account tick failed (isolated): Error')).length).toBeGreaterThan(0);
+    expect(h.logs.filter((line) => line.includes('Tick failed: TypeError')).length).toBeGreaterThan(0);
+    svc.stopBackfillScheduler();
+  });
+});
 
 describe('start / stop', () => {
   it('runs the first tick 30s after start and subscribes to new mail', async () => {
@@ -634,6 +693,33 @@ describe('the missing-message drain', () => {
     svc.stopBackfillScheduler();
   });
 
+  // THE regression: a folder that can never be read was tried every few seconds
+  // for good. A background account watches its Inbox on that one connection, so
+  // its new mail came up to 160 s late.
+  it('leaves a folder alone for longer and longer that cannot be read, and tries again after a reconnect', async () => {
+    const a = makeAccount([folder('INBOX', { backfillComplete: true }), folder('Clients')], {
+      drain: (path) => (path === 'Clients' ? null : { done: true, remaining: 0 }),
+      backfill: () => null,
+    });
+    h.runtimes = [['acct-bg', { storage: a.storage, syncEngine: a.engine, smtpClient: null }]];
+    const svc = await load();
+    svc.startBackfillScheduler();
+    const triesIn = async (ms: number) => {
+      const before = a.state.drainCalls.length + a.state.backfillCalls.length;
+      await advance(ms);
+      return a.state.drainCalls.length + a.state.backfillCalls.length - before;
+    };
+    await advance(FIRST_DELAY_MS + 2 * GENTLE_INTERVAL_MS); // three rounds, three tries of each kind
+    expect(a.state.drainCalls.filter((path) => path === 'Clients')).toHaveLength(3);
+    await advance(20 * 60_000);
+    expect(await triesIn(60 * 60_000)).toBeLessThanOrEqual(2 * 12); // was 1,200 rounds an hour
+    expect(await triesIn(10 * 60_000)).toBeGreaterThan(0); // it is not given up
+
+    svc.kickBackfillScheduler();
+    expect(await triesIn(1_000)).toBe(2);
+    svc.stopBackfillScheduler();
+  });
+
   it('drains INBOX before other folders', async () => {
     const a = makeAccount(
       [folder('Zzz', { backfillComplete: true }), folder('INBOX', { backfillComplete: true })],
@@ -741,6 +827,115 @@ describe('pacing modes', () => {
   });
 });
 
+// A second account used to get its newest mail only; everything older, and every other
+// folder, came up to 30 minutes later, and search said nothing was found.
+describe('an account connected while the loop sleeps', () => {
+  const asleepWithOneAccount = async () => {
+    const first = makeAccount([folder('INBOX', { backfillComplete: true })]);
+    h.activeStorage = first.storage;
+    h.activeEngine = first.engine;
+    const svc = await load();
+    svc.startBackfillScheduler();
+    await advance(FIRST_DELAY_MS); // everything is there: the next look is 30 minutes away
+    return { svc, first };
+  };
+  const openSecond = (over: Partial<AccountState> = {}) => {
+    const second = makeAccount([folder('INBOX'), folder('Archive')], { backfill: () => ({ done: false, inserted: 200 }), ...over });
+    h.runtimes = [['acct-second', { storage: second.storage, syncEngine: second.engine, smtpClient: null }]];
+    return second;
+  };
+
+  // Breaks: the second account's older mail is missing for up to half an hour.
+  it('has its older mail fetched at once', async () => {
+    const { svc } = await asleepWithOneAccount();
+    const second = openSecond();
+    await svc.wakeBackfillIfBehind(second.storage);
+    await advance(1_000);
+    expect(second.state.backfillCalls).toContain('INBOX');
+    svc.stopBackfillScheduler();
+  });
+
+  // Breaks: connected at the very moment the last tick runs, it waits half an hour all the same.
+  it.each(['kickBackfillScheduler', 'wakeBackfillIfBehind'] as const)('keeps a wake-up that comes during a tick (%s)', async (wakeUp) => {
+    let release!: () => void;
+    const first = makeAccount([folder('INBOX', { backfillComplete: true })]);
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    h.activeStorage = { getFolders: async () => { await held; return first.state.folders; } };
+    h.activeEngine = first.engine;
+    const svc = await load();
+    svc.startBackfillScheduler();
+    await advance(FIRST_DELAY_MS); // the tick has listed its accounts and waits
+    const second = openSecond();
+    await svc[wakeUp](second.storage);
+    await advance(5_000);
+    expect(second.state.backfillCalls).toEqual([]); // never two ticks at once
+    release();
+    await advance(1_000);
+    expect(second.state.backfillCalls).toContain('INBOX');
+    svc.stopBackfillScheduler();
+  });
+
+  // Breaks: every sync wakes the download of every account for nothing.
+  it('does nothing when no older mail is missing, however often it is asked', async () => {
+    const { svc, first } = await asleepWithOneAccount();
+    const looks = vi.spyOn(first.storage as { getFolders: () => Promise<unknown> }, 'getFolders');
+    for (let i = 0; i < 5; i += 1) await svc.wakeBackfillIfBehind(first.storage);
+    // Only the bin, junk and folders the user switched off have older mail left on the server.
+    first.state.folders.push(folder('Trash'), folder('Spam'), folder('Off', { subscribed: false }), folder('Off too', { syncEnabled: false }));
+    await svc.wakeBackfillIfBehind(first.storage);
+    expect(looks).toHaveBeenCalledTimes(6); // its own look, and not one tick
+    await advance(60_000);
+    expect(looks).toHaveBeenCalledTimes(6);
+    svc.stopBackfillScheduler();
+  });
+
+  // Breaks: every sync brings the next round forward, so a computer in use downloads at full speed.
+  it('leaves the pace alone while older mail is being fetched anyway', async () => {
+    const a = makeAccount([folder('INBOX')], { backfill: () => ({ done: false, inserted: 200 }) });
+    h.activeStorage = a.storage;
+    h.activeEngine = a.engine;
+    const svc = await load();
+    svc.startBackfillScheduler();
+    await advance(FIRST_DELAY_MS);
+    const calls = a.state.backfillCalls.length;
+    await svc.wakeBackfillIfBehind(a.storage);
+    await advance(2_000);
+    expect(a.state.backfillCalls).toHaveLength(calls);
+    svc.stopBackfillScheduler();
+  });
+
+  // Breaks: a mailbox that cannot be read takes the sync that asked down with it, or counts as complete.
+  it('survives a mailbox that cannot be read, or has gone', async () => {
+    const { svc } = await asleepWithOneAccount();
+    const second = openSecond({ foldersThrows: true });
+    await expect(svc.wakeBackfillIfBehind(second.storage)).resolves.toBeUndefined();
+    await expect(svc.wakeBackfillIfBehind(null)).resolves.toBeUndefined();
+    await expect(svc.wakeBackfillIfBehind({})).resolves.toBeUndefined();
+    expect(h.logs.at(-1)).toContain('Could not read whether older mail is missing');
+    expect(h.logs.join('\n')).not.toContain('db closed');
+    await advance(5_000);
+    expect(second.state.backfillCalls).toEqual([]);
+    second.state.foldersThrows = false; // the next sync asks again
+    await svc.wakeBackfillIfBehind(second.storage);
+    await advance(1_000);
+    expect(second.state.backfillCalls).toContain('INBOX');
+    svc.stopBackfillScheduler();
+  });
+
+  // Breaks: a wake-up after the app began to close, or before it is ready, starts the loop.
+  it('starts nothing before the loop runs or after it was stopped', async () => {
+    const svc = await load();
+    const second = openSecond();
+    await svc.wakeBackfillIfBehind(second.storage);
+    svc.startBackfillScheduler();
+    svc.stopBackfillScheduler();
+    await svc.wakeBackfillIfBehind(second.storage);
+    svc.kickBackfillScheduler();
+    await advance(FIRST_DELAY_MS + 60_000);
+    expect(second.state.backfillCalls).toEqual([]);
+  });
+});
+
 describe('the deferred deletion reconcile', () => {
   it('runs only for LARGE folders', async () => {
     const a = makeAccount([
@@ -825,6 +1020,64 @@ describe('the deferred deletion reconcile', () => {
     await advance(FIRST_DELAY_MS);
     expect(a.state.backfillCalls).toEqual(['INBOX']);
     svc.stopBackfillScheduler();
+  });
+});
+
+describe('the open list is told', () => {
+  /** What the window was sent in the first two ticks over `account`. */
+  const sentByTwoTicks = async (account: ReturnType<typeof makeAccount>): Promise<unknown[]> => {
+    h.activeStorage = account.storage;
+    h.activeEngine = account.engine;
+    const svc = await load();
+    svc.startBackfillScheduler();
+    await advance(FIRST_DELAY_MS + GENTLE_INTERVAL_MS); // gentle: one folder's history a tick
+    svc.stopBackfillScheduler();
+    return h.sent.filter(([channel]) => channel === 'folders:updated').map(([, payload]) => payload);
+  };
+
+  // Breaks: mail is downloaded, the sidebar number moves and the open list stays short.
+  it('names each folder that gained mail, by the drain or the history download', async () => {
+    const account = makeAccount([folder('INBOX'), folder('Projects')], {
+      drain: (path) => ({ done: true, remaining: 0, inserted: path === 'INBOX' ? 4 : 0 }),
+      backfill: (path) => {
+        account.state.folders = account.state.folders.map((f) => (f.path === path ? { ...f, backfillComplete: true } : f));
+        return { done: true, inserted: path === 'Projects' ? 2 : 0 };
+      },
+    });
+    expect(await sentByTwoTicks(account)).toEqual([
+      { accountId: 'acct-active', folderPath: 'INBOX' },
+      { accountId: 'acct-active', folderPath: 'Projects' },
+    ]);
+  });
+
+  // Breaks: mail deleted elsewhere leaves the database and stays in the open list with a wrong count.
+  it.each([
+    ['rows left', { deleted: 2, updated: 0 }, [{ accountId: 'acct-active', folderPath: 'INBOX' }]],
+    ['flags changed', { deleted: 0, updated: 1 }, [{ accountId: 'acct-active', folderPath: 'INBOX' }]],
+    ['nothing changed', { deleted: 0, updated: 0 }, []],
+  ])('counts again and says so after the full reconcile of a large folder when %s', async (_name, result, expected) => {
+    const account = makeAccount([folder('INBOX', { serverMessageCount: 50_000, backfillComplete: true })], { reconcile: () => result });
+    const recounts: unknown[] = [];
+    account.storage.recalculateFolderCounts = async (paths?: string[]) => { recounts.push(paths); };
+    expect(await sentByTwoTicks(account)).toEqual(expected);
+    expect(recounts).toEqual(expected.length > 0 ? [['INBOX']] : []);
+  });
+
+  // Breaks: on Gmail the open Inbox stays short, because its mail came through All Mail.
+  it('names the Inbox as well when mail came through the All-Mail superset, after a full recount', async () => {
+    const account = makeAccount([folder('INBOX'), folder('[Gmail]/All Mail', { allMail: true })], {
+      backfill: () => {
+        account.state.folders = account.state.folders.map((f) => ({ ...f, backfillComplete: true }));
+        return { done: true, inserted: 3 };
+      },
+    });
+    const recounts: unknown[] = [];
+    account.storage.recalculateFolderCounts = async (paths?: string[]) => { recounts.push([paths, h.sent.length]); };
+    expect(await sentByTwoTicks(account)).toEqual([
+      { accountId: 'acct-active', folderPath: '[Gmail]/All Mail' },
+      { accountId: 'acct-active', folderPath: 'INBOX' },
+    ]);
+    expect(recounts).toEqual([[undefined, 0]]); // every folder, and before the window is told
   });
 });
 

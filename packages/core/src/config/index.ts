@@ -26,6 +26,7 @@ export {
   isAllMailSuperset,
   isOwnMailFolder,
   isSentMailFolder,
+  findInboxFolder,
 } from './folder-mapping';
 
 export type { VirtualFolder, FolderConfig, StandardFolderType, ClassifiableFolder } from './folder-mapping';

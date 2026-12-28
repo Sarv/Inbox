@@ -215,9 +215,13 @@ describe('what the verifier did is recorded by reason', () => {
     const diagnostics = saved(await harness.ask(QUESTION));
     expect(diagnostics.answer).toEqual({
       first: { format: 'valid', factsReturned: 5, factsVerified: 1,
-        rejected: { unsupported_number_or_currency: 1, missing_exact_quote: 1, unknown_source: 1, invalid_fact_shape: 1 } },
+        rejected: { unsupported_number_or_currency: 1, missing_exact_quote: 1, unknown_source: 1, invalid_fact_shape: 1 },
+        // Since 2026-12-22 the diagnostics also say which number check refused (an amount, both times).
+        numberChecks: { amount: 1 },
+        // And, since the same day, what was wrong with a quote (here: in none of the shown mail).
+        quoteChecks: { not_found: 1 } },
       repair: { reason: 'rejected_facts', sources: 0, factsRecovered: 1,
-        pass: { format: 'valid', factsReturned: 3, factsVerified: 2, rejected: { unsupported_number_or_currency: 1 } } },
+        pass: { format: 'valid', factsReturned: 3, factsVerified: 2, rejected: { unsupported_number_or_currency: 1 }, numberChecks: { amount: 1 } } },
       factsFinal: 2,
     });
     expect(diagnostics.outcome).toBe('verified');
@@ -476,10 +480,11 @@ describe('the one-line run summary', () => {
 
   // Breaks: the line a developer greps for loses a number, or gains a field that
   // carries content (an account id, a search word).
+  // Since 2026-12-22 the line also counts rows returned and why emails were turned away (rows=, turned_away=).
   it('reports totals across accounts and leaves out every content field', () => {
     const line = inboxAssistantRunSummary('req-1', 'completed', diagnostics, usage);
     expect(line).toBe('run=req-1 status=completed route=search outcome=verified ms=8421 plan=fallback:rate_limit/429 queries=3 followup=1 '
-      + 'accounts=2 unavailable=1 searches=5 matched=20 reviewed=12 evidence=14/30000 ai_calls=3 ai_failed=1 facts=4/8 '
+      + 'accounts=2 unavailable=1 searches=5 matched=20 reviewed=12 rows=0 turned_away=none evidence=14/30000 ai_calls=3 ai_failed=1 facts=4/8 '
       + 'rejected=missing_exact_quote:2,unknown_source:1 repair=rejected_facts recovered=1');
     expect(line).not.toMatch(/SECRET/);
     expect(inboxAssistantDegradedStages(diagnostics, usage)).toEqual([
@@ -501,7 +506,7 @@ describe('the one-line run summary', () => {
       failure: { stage: 'search', error: { name: 'TypeError' } } })).toBe('run=req-5 status=failed route=search outcome=failed ms=9 failed_at=search error=TypeError');
     expect(inboxAssistantRunSummary('req-6', 'completed', { version: 1, route: 'search', outcome: 'no_evidence', durationMs: 3, accounts: [],
       answer: { skipped: 'no_evidence', factsFinal: 0 } })).toBe('run=req-6 status=completed route=search outcome=no_evidence ms=3 '
-      + 'accounts=0 unavailable=0 searches=0 matched=0 reviewed=0 evidence=0/0 answer=skipped:no_evidence');
+      + 'accounts=0 unavailable=0 searches=0 matched=0 reviewed=0 rows=0 turned_away=none evidence=0/0 answer=skipped:no_evidence');
     expect(inboxAssistantDegradedStages({ version: 1 })).toEqual([]);
     // An older record whose unavailable account has no failure recorded.
     expect(inboxAssistantDegradedStages({ version: 1, accounts: [{ ...diagnostics.accounts![1]!, failure: undefined, attachmentFailures: {} }] }))

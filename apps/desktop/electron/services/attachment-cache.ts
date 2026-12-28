@@ -584,10 +584,14 @@ async function renameRetrying(source: string, target: string): Promise<void> {
  */
 export async function cleanupOrphanedAttachmentStores(
   keepAccountIds: string[],
-  { staleAfterMs = 60 * 60 * 1000 }: { staleAfterMs?: number } = {},
+  { staleAfterMs = 60 * 60 * 1000, keepFolders = [] }: {
+    staleAfterMs?: number;
+    /** Folders of accounts the list may have lost (`keptAttachmentFolders`). */
+    keepFolders?: string[];
+  } = {},
 ): Promise<number> {
   if (!keepAccountIds.length) return 0;
-  const keep = new Set(keepAccountIds.map(accountDirName));
+  const keep = new Set([...keepAccountIds.map(accountDirName), ...keepFolders]);
   const root = attachmentCacheRoot();
   let removed = 0;
   for (const name of await fs.promises.readdir(root).catch(() => [] as string[])) {

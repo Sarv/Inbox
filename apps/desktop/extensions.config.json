@@ -1,5 +1,5 @@
 {
-  "_comment": "Which extensions a new profile starts with, and where the app looks for them. Read at build time by scripts/prefetch-default-extensions.mjs and at first run by the desktop app. Marketplace extensions are distributed through https://github.com/Sarv/SarvInbox-extensions. The optional ClamAV extension is bundled from extensions/clamav-scan and installed only when the user connects antivirus during onboarding, or installs it manually.",
+  "_comment": "Which extensions a new profile starts with, and where the app looks for them. Read at build time by scripts/prefetch-default-extensions.mjs and at first run by the desktop app. Marketplace extensions are distributed through https://github.com/Sarv/SarvInbox-extensions. The ClamAV extension is bundled from extensions/clamav-scan and installed and switched on once per profile by the desktop app (installDefaultAntivirusExtension), not through this list, so a user who removes it does not get it back. It scans nothing until the user signs in under Security → Antivirus.",
   "registries": [
     "https://raw.githubusercontent.com/Sarv/SarvInbox-extensions/main/registry/index.json"
   ],

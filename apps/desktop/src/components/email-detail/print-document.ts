@@ -1,8 +1,12 @@
 import { escapeHtml } from '@sarvinbox/core/html-escape';
+import { plainTextToHtml } from '@sarvinbox/core/plain-text-html';
 
+import { dateAndTime } from '../../utils/clock';
 import { withLeadingCsp } from '../../utils/email-frame-csp';
 import { stripActiveContent } from '../../utils/email-strip';
 import { remoteImageFactsOf, shouldAutoLoadRemoteImages } from '../../utils/remote-images';
+
+import { hasNoText, htmlBodyOf, NO_TEXT_NOTICE } from './utils';
 
 /** The fields of an email the print view shows. */
 export interface PrintableEmail {
@@ -15,6 +19,15 @@ export interface PrintableEmail {
   date: number;
   rawBody?: string | null;
   cleanBody?: string | null;
+  contentType?: string | null;
+  bodyEmpty?: boolean | null;
+}
+
+/** What is printed below the header: the message as it was sent, its lines kept. */
+function printedBody(email: PrintableEmail): string {
+  if (hasNoText(email)) return `<p><em>${NO_TEXT_NOTICE}</em></p>`;
+  const html = htmlBodyOf(email);
+  return html ? stripActiveContent(html) : plainTextToHtml(email.rawBody || email.cleanBody || '(no content)');
 }
 
 /**
@@ -27,14 +40,13 @@ export interface PrintableEmail {
  * and the body loses its scripts, links and nested frames (stripActiveContent),
  * because a DNS-prefetch hint is outside any CSP; its styles print as sent.
  * And let anything but that body become markup: subject, names, addresses and
- * the plain-text fallback (a body not loaded yet) are sender-controlled text
- * and are escaped.
+ * a body that is text are sender-controlled text and are escaped.
  */
 export function buildPrintDocument(email: PrintableEmail, allowRemoteImages: boolean): string {
   const text = (value: string | null | undefined) => escapeHtml(value ?? '');
   const subject = text(email.subject || '(no subject)');
   const from = email.fromName ? `${text(email.fromName)} &lt;${text(email.fromAddress)}&gt;` : text(email.fromAddress);
-  const date = text(new Date(email.date * 1000).toLocaleString());
+  const date = text(dateAndTime(email.date * 1000));
   const html = `<!DOCTYPE html>
       <html>
       <head>
@@ -59,7 +71,7 @@ export function buildPrintDocument(email: PrintableEmail, allowRemoteImages: boo
             <div><strong>Date:</strong> ${date}</div>
           </div>
         </div>
-        <div class="body">${email.rawBody ? stripActiveContent(email.rawBody) : `<div style="white-space: pre-wrap">${text(email.cleanBody || '(no content)')}</div>`}</div>
+        <div class="body">${printedBody(email)}</div>
       </body>
       </html>`;
   return withLeadingCsp(html, allowRemoteImages);

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { INBOX_QUICK_FILTERS, QUICK_SEARCH_SUGGESTIONS } from '../../../../src/config/search-suggestions';
+import { completeLastWord, INBOX_QUICK_FILTERS, QUICK_SEARCH_SUGGESTIONS } from '../../../../src/config/search-suggestions';
 
 describe('QUICK_SEARCH_SUGGESTIONS', () => {
   // The chips shown when the search bar is focused. Each chip's `query` is
@@ -18,7 +18,7 @@ describe('QUICK_SEARCH_SUGGESTIONS', () => {
     expect(new Set(queries).size).toBe(queries.length);
   });
 
-  it('offers the read/unread pair, starred, attachment, from:me, sent and unlabelled', () => {
+  it('offers the read/unread pair, starred, attachment, from:me, sent and what the AI has not sorted', () => {
     expect(QUICK_SEARCH_SUGGESTIONS.map((s) => s.query)).toEqual([
       'is:unread',
       'is:starred',
@@ -26,8 +26,15 @@ describe('QUICK_SEARCH_SUGGESTIONS', () => {
       'from:me',
       'in:sent',
       'is:read',
-      'is:unlabelled',
+      'is:uncategorized',
     ]);
+  });
+
+  // THE regression (SET-D11): the chip was called "Unlabelled" and listed mail
+  // that has labels: it asks for mail without an AI category.
+  it('says what "without an AI category" is, and never calls it unlabelled', () => {
+    expect(QUICK_SEARCH_SUGGESTIONS.at(-1)!.label).toBe('Not sorted by AI');
+    expect(QUICK_SEARCH_SUGGESTIONS.some((s) => /label/i.test(s.label + s.query))).toBe(false);
   });
 });
 
@@ -37,7 +44,8 @@ describe('INBOX_QUICK_FILTERS', () => {
   it('is keyed by a query string that an actual chip produces', () => {
     const chipQueries = new Set(QUICK_SEARCH_SUGGESTIONS.map((s) => s.query));
     for (const key of Object.keys(INBOX_QUICK_FILTERS)) {
-      expect(chipQueries.has(key)).toBe(true);
+      // Its old name, for someone used to typing it.
+      expect(chipQueries.has(key) || key === 'is:unlabelled').toBe(true);
     }
   });
 
@@ -48,15 +56,16 @@ describe('INBOX_QUICK_FILTERS', () => {
     expect(INBOX_QUICK_FILTERS['is:read'].filter).toEqual({ isUnread: false });
   });
 
-  it('maps starred / attachment / unlabelled to their ViewFilter fields', () => {
+  it('maps starred / attachment / not sorted to their ViewFilter fields', () => {
     expect(INBOX_QUICK_FILTERS['is:starred'].filter).toEqual({ isFlagged: true });
     expect(INBOX_QUICK_FILTERS['has:attachment'].filter).toEqual({ hasAttachments: true });
-    expect(INBOX_QUICK_FILTERS['is:unlabelled'].filter).toEqual({ noCategory: true });
+    expect(INBOX_QUICK_FILTERS['is:uncategorized'].filter).toEqual({ noCategory: true });
+    expect(INBOX_QUICK_FILTERS['is:unlabelled']).toEqual(INBOX_QUICK_FILTERS['is:uncategorized']);
   });
 
   it('carries the chip label so the active-filter pill reads the same as the chip', () => {
     for (const [query, entry] of Object.entries(INBOX_QUICK_FILTERS)) {
-      const chip = QUICK_SEARCH_SUGGESTIONS.find((s) => s.query === query);
+      const chip = QUICK_SEARCH_SUGGESTIONS.find((s) => s.query === (query === 'is:unlabelled' ? 'is:uncategorized' : query));
       expect(entry.label).toBe(chip?.label);
     }
   });
@@ -66,5 +75,16 @@ describe('INBOX_QUICK_FILTERS', () => {
     // sectioned inbox would silently drop the sender/folder constraint.
     expect(INBOX_QUICK_FILTERS['from:me']).toBeUndefined();
     expect(INBOX_QUICK_FILTERS['in:sent']).toBeUndefined();
+  });
+});
+
+// Breaks: a click on a suggestion adds a second word, or eats a finished one.
+describe('completeLastWord', () => {
+  it.each([
+    ['deliv', 'delivery', 'delivery'],
+    ['from:raj  DELIV ', 'delivery', 'from:raj delivery'],
+    ['budget', 'invoice', 'budget invoice'],
+  ])('%s + %s', (text, term, result) => {
+    expect(completeLastWord(text, term)).toBe(result);
   });
 });

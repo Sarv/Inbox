@@ -46,7 +46,7 @@ export function emptyListReason(view: EmptyListView): EmptyListReason {
 /** The wording for every non-spinner reason. 'syncing' renders a spinner instead. */
 export const EMPTY_LIST_MESSAGES: Record<Exclude<EmptyListReason, 'syncing'>, string> = {
   'no-results': 'No results found',
-  'no-snoozed': 'No snoozed emails',
+  'no-snoozed': 'No snoozed emails. To put an email off, choose the clock on it and say when it should come back.',
   'no-category': 'No emails in this category',
   'no-emails': 'No emails in this folder',
 };

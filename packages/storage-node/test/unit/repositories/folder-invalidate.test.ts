@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { FolderRepository } from '../../../src/repositories/folder-repository';
-import { openTestDb } from '../../../src/test-support/test-db';
+import { addMailRow, newMailboxDb } from '../../../src/test-support/test-db';
 
 // Regression: a UIDVALIDITY change must re-key a folder WITHOUT destroying rows
 // that still live in other folders. The old path (deleteEmailsByFolder) ran a
@@ -11,17 +11,9 @@ import { openTestDb } from '../../../src/test-support/test-db';
 // unlink-or-delete: drop only this folder's tag (repoint primary + clear uid) on
 // survivors, and hard-delete only rows in no other folder.
 
-function newDb(): Database.Database {
-  const db = openTestDb();
-  db.exec(`
-    CREATE TABLE folders (id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL);
-    CREATE TABLE emails (id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, uid INTEGER, tags TEXT NOT NULL DEFAULT '||');
-    INSERT INTO folders (id, path) VALUES ('f-inbox','INBOX'), ('f-label','Work'), ('f-trash','Trash');
-  `);
-  return db;
-}
+const newDb = (): Database.Database => newMailboxDb([['f-inbox', 'INBOX'], ['f-label', 'Work'], ['f-trash', 'Trash']]);
 const add = (db: Database.Database, id: string, folderId: string, uid: number | null, tags: string) =>
-  db.prepare('INSERT INTO emails (id, folder_id, uid, tags) VALUES (?,?,?,?)').run(id, folderId, uid, `|${tags}|`);
+  addMailRow(db, id, folderId, uid, `|${tags}|`);
 const row = (db: Database.Database, id: string) =>
   db.prepare('SELECT folder_id AS folderId, uid, tags FROM emails WHERE id = ?').get(id) as
     | { folderId: string; uid: number | null; tags: string } | undefined;

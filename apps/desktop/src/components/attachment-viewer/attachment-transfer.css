@@ -2,7 +2,8 @@
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 190;
+  /* Over the mail, a composer and its dialogs (50), under every open menu (100). */
+  z-index: 90;
   width: 386px;
   max-width: calc(100vw - 32px);
   overflow: hidden;
@@ -54,11 +55,11 @@
 .attachment-transfer__cancel { border: 0; border-radius: 4px; background: transparent; color: hsl(var(--foreground)); font: inherit; cursor: pointer; }
 .attachment-transfer__cancel:hover { text-decoration: underline; text-underline-offset: 3px; }
 .attachment-transfer__cancel:disabled { opacity: .55; cursor: default; }
-.attachment-transfer__error { margin-top: 12px; color: hsl(var(--destructive)); overflow-wrap: anywhere; font-size: 11px; }
+.attachment-transfer__error { margin-top: 12px; color: hsl(var(--destructive-text)); overflow-wrap: anywhere; font-size: 11px; }
 .attachment-transfer__warning { display: flex; align-items: center; gap: 5px; margin-top: 10px; color: #a15c07; font-size: 11px; }
 .attachment-transfer__warning svg { width: 13px; height: 13px; flex-shrink: 0; }
 .dark .attachment-transfer__warning { color: #f5bd6a; }
-.attachment-transfer[data-status="failed"] .attachment-transfer__file-icon { color: hsl(var(--destructive)); }
+.attachment-transfer[data-status="failed"] .attachment-transfer__file-icon { color: hsl(var(--destructive-text)); }
 .attachment-transfer[data-unscanned="true"] .attachment-transfer__file-icon { color: #a15c07; }
 .dark .attachment-transfer[data-unscanned="true"] .attachment-transfer__file-icon { color: #f5bd6a; }
 .attachment-transfer__path { max-height: 62px; overflow: auto; margin-top: 12px; padding: 7px 9px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--muted) / 35%); color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; font-size: 10px; user-select: text; }

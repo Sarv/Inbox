@@ -259,14 +259,18 @@ describe('the sandbox guest', () => {
     port.onmessage?.({ data: { type: 'sandbox-init', files: [] } });
     await settle();
 
-    emit('error', { error: new ReferenceError('process is not defined') });
-    emit('error', { message: 'no error object' });
-    emit('unhandledrejection', { reason: new Error('nobody awaited') });
+    const preventDefault = vi.fn();
+    emit('error', { error: new ReferenceError('process is not defined'), preventDefault });
+    emit('error', { message: 'no error object', preventDefault });
+    emit('unhandledrejection', { reason: new Error('nobody awaited'), preventDefault });
     await settle();
 
     expect(port.posted.find((m) => m.type === 'unsupported-api')).toMatchObject({ api: 'process' });
     const logged = port.posted.filter((m) => m.type === 'log').map((m) => String(m.message));
     expect(logged.join('\n')).toContain('no error object');
     expect(logged.join('\n')).toContain('nobody awaited');
+    // Breaks (LT-054): Chromium says each of them once more, on the console and to the page,
+    // so one throw stands in the log three times.
+    expect(preventDefault).toHaveBeenCalledTimes(3);
   });
 });

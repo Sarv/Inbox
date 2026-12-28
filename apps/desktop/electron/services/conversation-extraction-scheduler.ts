@@ -19,13 +19,16 @@
  * (`skipFirstSplits`) — so it leaves the candidate set instead of being
  * re-read every pass. Without both, the ~100 newest newsletters and
  * notifications in the window filled every slot for ever and an older
- * looped-in forward was never reached.
+ * looped-in forward was never reached. A thread one of the user's filters keeps
+ * from the AI ("Skip AI checks") is retired the same way.
  *
- * Nothing runs unless the renderer has said BOTH that a provider is configured
- * and that the background split is switched on (conversation mode and 'Auto
- * Chat Extract'): with either off the renderer would drop every ref anyway, and
- * a ref sent then would sit out a cool-down it did not need once the user
- * switches it back on.
+ * Nothing runs unless AI Assist is on (`isBackgroundAIAllowed`, the one switch
+ * for all background AI, off when it cannot be read) AND the renderer has said
+ * both that a provider is configured and that the background split is switched on
+ * (conversation mode and 'Auto Chat Extract'): with any of them off the renderer
+ * would drop every ref anyway, and a ref sent then would sit out a cool-down it
+ * did not need once the user switches it back on. A configured provider alone
+ * means nothing here: with AI Assist off the provider stays, for the Inbox Agent.
  *
  * Every ref carries its account id: the same thread id exists in every
  * account's database, and the renderer's IPC for this cache never falls back
@@ -40,11 +43,15 @@ import {
   FIRST_SPLIT_MAX_ATTEMPTS,
   FIRST_SPLIT_VERSION,
   createLogger,
+  failureCause,
   hasReplyPrefix,
 } from '@sarvinbox/core';
 import type { FirstSplitCandidate } from '@sarvinbox/storage-node';
 
 import { getAllAccountRuntimes, getMainWindow } from '../shared';
+
+import { isBackgroundAIAllowed } from './agent-config-store';
+import { storedAiVerdicts } from './filter-ai-skip';
 
 const logger = createLogger('FirstSplitScheduler');
 
@@ -99,7 +106,7 @@ export function hasReplyEvidence(candidate: Pick<FirstSplitCandidate, 'subject' 
 
 /** One pass: nominate each open account's candidates, retire the rest. Never throws. */
 async function nominateCandidates(): Promise<void> {
-  if (!aiProviderConfigured || !backgroundSplitEnabled) return;
+  if (!aiProviderConfigured || !backgroundSplitEnabled || !isBackgroundAIAllowed()) return;
   const mainWindow = getMainWindow();
   if (!mainWindow) return;
 
@@ -121,6 +128,11 @@ async function nominateCandidates(): Promise<void> {
       // Threads the scan meets that can never be nominated (no reply/forward
       // evidence): collected by `accept`, retired below.
       const noEvidence: string[] = [];
+      // Threads the user's filters keep from the AI ("Skip AI checks"), retired
+      // with them: the reader's click still runs the split. Rules that cannot be read
+      // throw, and the account waits for the next pass.
+      const keptFromAi: string[] = [];
+      const verdictOf = await storedAiVerdicts(storage);
       const candidates = storage.listFirstSplitCandidates({
         since: now - CANDIDATE_WINDOW_SECONDS,
         scanLimit: CANDIDATE_SCAN_LIMIT,
@@ -132,7 +144,11 @@ async function nominateCandidates(): Promise<void> {
             noEvidence.push(candidate.threadId);
             return false;
           }
-          return !lastNominated.has(`${accountId}|${candidate.threadId}`);
+          if (lastNominated.has(`${accountId}|${candidate.threadId}`)) return false;
+          const first = storage.firstMemberKeySync(candidate.threadId);
+          const verdict = first ? verdictOf(first.firstEmailId) : 'run';
+          if (verdict === 'skip') keptFromAi.push(candidate.threadId);
+          return verdict === 'run';
         },
       });
       const refs = candidates
@@ -147,9 +163,9 @@ async function nominateCandidates(): Promise<void> {
       // After the send: a retire that fails (locked database) must not cost
       // this pass its nominations. What it did not write is met, and retired,
       // again next pass.
-      if (noEvidence.length > 0) retired += storage.skipFirstSplits(noEvidence, now);
+      if (noEvidence.length + keptFromAi.length > 0) retired += storage.skipFirstSplits([...noEvidence, ...keptFromAi], now);
     } catch (error) {
-      logger.warn(`nominate acct=${accountLogLabel(accountId)} failed: ${(error as Error)?.message ?? error}`);
+      logger.warn(`nominate acct=${accountLogLabel(accountId)} failed: ${failureCause(error)}`);
     }
   }
   // The renderer re-nominates nothing it acted on, but a thread it cannot
@@ -157,7 +173,7 @@ async function nominateCandidates(): Promise<void> {
   // every pass — so this is trace, not info. The renderer's job logs what it
   // actually did (split / skipped / failed).
   if (nominated > 0 || retired > 0) {
-    logger.trace(`nominated ${nominated} thread(s) across ${accounts} account(s), retired ${retired} without reply evidence`);
+    logger.trace(`nominated ${nominated} thread(s) across ${accounts} account(s), retired ${retired} without reply evidence or kept from the AI`);
   }
 }
 

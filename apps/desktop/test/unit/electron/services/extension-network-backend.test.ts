@@ -4,6 +4,7 @@ import type { RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 
+import { isUserFacingError } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -142,6 +143,23 @@ describe('extension network: where it may go', () => {
     });
     await expect(backend.fetch('ext', 'https://x.example/', {})).rejects.toThrow(reason);
     expect(sent).toHaveLength(1);
+  });
+
+  // Breaks (CASA 6.2.1): a refusal repeats the address back (a redirect's
+  // target is the server's text, with whatever token it carries), or the reason
+  // is lost because it is not marked as the app's own sentence.
+  it('says why it refused without repeating the address', async () => {
+    const { backend } = fakeNet({
+      'https://x.example/': { status: 302, headers: { location: 'https://127.0.0.1/?token=SENTINEL' } },
+      'https://big.example/': { headers: { 'content-length': String(MAX_NETWORK_BODY_BYTES + 1) }, hangBody: true },
+    }, { 'x.example': [PUBLIC], 'big.example': [PUBLIC] });
+    const refusal = async (url: string) => {
+      const error = await backend.fetch('ext', url, {}).catch((e: unknown) => e);
+      expect(isUserFacingError(error)).toBe(true);
+      return (error as Error).message;
+    };
+    expect(await refusal('https://x.example/')).toBe('network.fetch refused this address: private-address');
+    expect(await refusal('https://big.example/')).toBe(`network.fetch: the response is over ${MAX_NETWORK_BODY_BYTES} bytes`);
   });
 
   // A network failure stays a failure the extension can see.

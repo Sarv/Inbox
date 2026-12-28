@@ -16,11 +16,11 @@ vi.mock('../../../../src/store/email-store', async () => {
   return { useEmailStore: create(() => ({ accounts: [], activeAccountId: null, viewAccountId: null,
     selectedVirtualFolder: null, imapConfig: null, sendEmail: h.send })) };
 });
-vi.mock('../../../../src/hooks/useDraftAutosave', () => ({ useDraftAutosave: () => ({ markDiscarded: vi.fn(), closeAction: vi.fn() }) }));
+vi.mock('../../../../src/hooks/useDraftAutosave', () => ({ useDraftAutosave: () => ({ composeId: 'composer-1', markDiscarded: vi.fn(), markSent: vi.fn(), closeAction: vi.fn() }) }));
 vi.mock('../../../../src/hooks/useCloseComposePrompt', () => ({ useCloseComposePrompt: () => ({ requestClose: vi.fn(), isAsking: () => false, closePromptDialog: null }) }));
 vi.mock('../../../../src/hooks/useForwardAttachments', () => ({ useForwardAttachments: () => ({ blocked: false, prepareAttachments: async (files: unknown) => files }) }));
 vi.mock('../../../../src/hooks/usePgpCompose', () => ({
-  usePgpCompose: (...args: unknown[]) => { h.pgp(...args); return { state: h.pgpState ?? { encrypt: false, request: args[3], downgrade: false } }; },
+  usePgpCompose: (...args: unknown[]) => { h.pgp(...args); return { state: h.pgpState ?? { encrypt: false, request: args[3], downgrade: false }, settled: async () => true }; },
 }));
 vi.mock('../../../../src/utils/send-failure', () => ({ reportSendFailure: h.failure }));
 vi.mock('../../../../src/services/ai-service', () => ({ getDefaultProvider: () => undefined }));
@@ -58,7 +58,7 @@ beforeEach(() => {
   h.listOwnKeys.mockResolvedValue({ success: true, data: [{ fingerprint: 'A', unlocked: false }] });
   h.signingKeyLocked.mockResolvedValue({ success: true, data: false });
   (window as unknown as { electronAPI: unknown }).electronAPI = { pgp: { listOwnKeys: h.listOwnKeys, unlock: h.unlock, signingKeyLocked: h.signingKeyLocked } };
-  useEmailStore.setState({ accounts: [home], activeAccountId: 'home', viewAccountId: null, imapConfig: { username: home.email }, selectedVirtualFolder: null });
+  useEmailStore.setState({ accounts: [home], activeAccountId: 'home', viewAccountId: null, imapConfig: { username: home.email }, selectedVirtualFolder: null, threadEmails: [] });
 });
 afterEach(cleanup);
 
@@ -103,7 +103,8 @@ describe.each(composers)('%s reopened for a locked signing key', (_name, compose
     fire(view.all('button').find((button) => button.textContent === 'Send') ?? null, 'click');
     await settle();
     expect(h.send).not.toHaveBeenCalled();
-    expect(h.failure).toHaveBeenCalledWith(expect.objectContaining({ message: PGP_FAILURE_MESSAGE }));
+    // With the composer it was written in, so that the notice goes when it is sent again (LT-105).
+    expect(h.failure).toHaveBeenCalledWith(expect.objectContaining({ message: PGP_FAILURE_MESSAGE }), 'composer-1');
   });
 
   // Breaks: the prompt shows on a composer nobody refused.
@@ -111,5 +112,23 @@ describe.each(composers)('%s reopened for a locked signing key', (_name, compose
     const view = render(composer({ to: 'client@example.test', cc: '', htmlContent: '<p>Hi</p>', attachments: [] }));
     expect(prompt(view)).toBeNull();
     expect(h.pgp.mock.lastCall?.[3]).toBeUndefined();
+  });
+});
+
+describe.each(composers)('%s in an encrypted conversation', (_name, composer) => {
+  // Breaks (EXT-P1): the second answer, given to one's own message, starts with
+  // encryption off and goes out readable; or it loses it when the reader moves on.
+  it('starts encrypted when any message of it is, and stays so', async () => {
+    const view = render(composer());
+    expect(h.pgp.mock.lastCall?.[2]).toBe(false);
+    cleanup();
+
+    useEmailStore.setState({ threadEmails: [{ id: 'first', threadId: 'thread', pgpStatus: 'encrypted' }, incoming] as never });
+    const second = render(composer());
+    expect(h.pgp.mock.lastCall?.[2]).toBe(true);
+    act(() => useEmailStore.setState({ threadEmails: [{ id: 'other', threadId: 'elsewhere' }] as never }));
+    await settle();
+    expect(h.pgp.mock.lastCall?.[2]).toBe(true);
+    expect(view).not.toBe(second);
   });
 });

@@ -177,7 +177,7 @@ describe('trusted antivirus setup IPC', () => {
   });
 });
 
-// Breaks: Security → Attachment scanning shows for a turned-off scanner, is reachable from an
+// Breaks: Security → Antivirus shows for a turned-off scanner, is reachable from an
 // extension frame, or a connection test runs for a scanner that is off or lacks its permission.
 describe('Security page scanner IPC', () => {
   it('lists enabled scanners with their last failure only to the main app frame', async () => {

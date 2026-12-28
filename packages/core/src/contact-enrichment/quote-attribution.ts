@@ -32,7 +32,14 @@ const EMAIL_IN_TEXT = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
 export interface AuthoredSegment {
   /** Lowercased address of whoever wrote this segment, or null if unknown. */
   author: string | null;
+  /** What the quote header calls them, when it does. */
+  authorName?: string;
   text: string;
+}
+
+/** The name in front of the address: `On 12 May 2025 at 10:00, Pooja Khatri <` gives "Pooja Khatri". */
+function nameBefore(header: string): string | undefined {
+  return header.replace(/^(?:On|From)\b/i, '').split(/[\d,;:"<>()[\]]/).map((part) => part.trim()).filter((part) => /\p{L}/u.test(part) && !/^mailto$/i.test(part)).pop();
 }
 
 /**
@@ -53,7 +60,7 @@ export function splitByAuthor(plainText: string, fromAddress: string): AuthoredS
   // difference matters: leaving the header attached means the downstream
   // extractor sees a quote marker at position 0 and strips the entire segment,
   // yielding nothing at all.
-  const marks: Array<{ index: number; bodyStart: number; author: string | null }> = [];
+  const marks: Array<{ index: number; bodyStart: number; author: string | null; authorName?: string }> = [];
   for (const rx of ATTRIBUTED_HEADERS) {
     rx.lastIndex = 0;
     for (const m of text.matchAll(rx)) {
@@ -66,6 +73,7 @@ export function splitByAuthor(plainText: string, fromAddress: string): AuthoredS
         index: m.index,
         bodyStart: m.index + m[0].length,
         author: found ? found[0].toLowerCase() : null,
+        authorName: found ? nameBefore(window.slice(0, found.index)) : undefined,
       });
     }
   }
@@ -82,7 +90,7 @@ export function splitByAuthor(plainText: string, fromAddress: string): AuthoredS
     const end = i + 1 < marks.length ? marks[i + 1].index : text.length;
     // Start AFTER the header, so the segment reads as that author's own mail.
     const body = text.slice(marks[i].bodyStart, end).trim();
-    if (body) segments.push({ author: marks[i].author, text: body });
+    if (body) segments.push({ author: marks[i].author, ...(marks[i].authorName ? { authorName: marks[i].authorName } : {}), text: body });
   }
   return segments;
 }

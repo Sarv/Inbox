@@ -291,11 +291,14 @@ the AI requests described above, and your account details under the
 
 ### 4.9 Optional ClamAV attachment scans
 
-The **ClamAV Scan** extension is optional and off by default. Installing it
-does not upload mail. Before enabling scans, you choose a scanner server,
-review its operator, processing region, privacy policy and retention disclosure,
-select the accounts that may use it, and explicitly agree to sharing selected
-attachments. Production connections require HTTPS. A development build can
+The **ClamAV Scan** extension is installed and switched on by default, but it
+sends nothing and changes nothing until you set up scanning under Security →
+Antivirus: until then attachments open as they always have, with no warning,
+and no content leaves your computer. To set it up you sign in with Sarv in your
+browser, review the scanner's operator, processing region, privacy policy and
+retention disclosure, choose the account that may use it, and explicitly agree
+to sharing attachments. You can switch the extension off or remove it in
+Extensions. Production connections require HTTPS. A development build can
 also connect to an explicitly configured scanner on HTTP loopback on your own
 computer.
 
@@ -305,8 +308,8 @@ computer.
   Attachment previews, **Open in system app**, **Download** and **Save all** scan
   selected attachments from your approved accounts before releasing their bytes;
   configured scans require a verified clean result before viewing, opening or
-  saving. If scanner setup or account sharing approval is missing, a trusted
-  in-app warning displays the complete attachment filename and offers Cancel,
+  saving. Once scanning is set up, if an account's sharing approval is
+  missing, a trusted in-app warning displays the complete attachment filename and offers Cancel,
   Set up antivirus or View anyway for a preview, with corresponding controls for
   opening and saving. Continuing sends no content to the scanner and is shown as
   Not scanned. Don't show this message again saves a local preference for that
@@ -358,12 +361,12 @@ computer.
   the app does not scan your mailbox in the background. Choosing an anyway action
   when setup is missing authorizes the requested local action. You can choose
   Don't show this message again to remember the warning choice for that account;
-  it does not approve attachment sharing. Show warnings again in scanner setup
-  clears that account's choice. Saving scanner configuration or
+  it does not approve attachment sharing. Show warnings again in Security →
+  Antivirus clears that account's choice. Saving scanner configuration or
   disabling/uninstalling the scanner clears remembered choices; removing an
   account clears its choice. Virus detections, incomplete scans and
-  configured scanner errors cannot be bypassed through that warning. Disable
-  scanning in the trusted setup dialog, disable/uninstall the extension, or
+  configured scanner errors cannot be bypassed through that warning. Turn off
+  scanning in Security → Antivirus, disable/uninstall the extension, or
   remove an allowed account
   to stop new uploads and request cancellation of pending work. Changing the
   server, privacy terms or scan policy requires renewed setup consent. Scanner

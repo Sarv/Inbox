@@ -78,11 +78,15 @@ vi.mock('../../../../electron/services/conversation-extraction-scheduler', () =>
 vi.mock('../../../../electron/services/pipeline-ai-config-store', () => ({ clearPipelineAIConfig: vi.fn() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({ onCategoryDefinitionUpserted: vi.fn() }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { registerAIHandlers, UNNAMED_MAILBOX_LABEL } from '../../../../electron/ipc/ai-handlers';
 import { ACCOUNT_UNAVAILABLE_MESSAGE } from '../../../../electron/services/account-target';
 import { ensureAccountRuntime } from '../../../../electron/services/accounts-runtime';
 import { setBackgroundSplitEnabled } from '../../../../electron/services/conversation-extraction-scheduler';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 registerAIHandlers();
 
@@ -168,6 +172,29 @@ describe('ai:firstSplit:get / save — routed by account, never by the active on
     await accountA.add(THREAD, email('a0', { date: T0 - 100 }));
     expect((await save('acct-a', okFor(key))).data).toEqual({ applied: false, reason: 'stale' });
     expect(a.getFirstSplitSync(THREAD)).toBeNull();
+  });
+
+  // Breaks: opening a mail the user kept from the AI ("Skip AI checks") sends the whole quoted
+  // conversation to it (LT-029); or one account's filter keeps the other account's mail away.
+  it('marks a first email that a filter of its own account keeps from the AI', async () => {
+    const skip = (value: string) => ({ name: 'Quiet', enabled: true, priority: 0, matchType: 'all' as const, stopProcessing: false,
+      conditions: [{ field: 'from' as const, operator: 'contains' as const, value }], actions: [{ type: 'skipAI' as const }] });
+    expect((await get('acct-a', THREAD)).data!.keptFromAI).toBeUndefined();
+    await a.createFilterRule(skip('someone-else.test'));
+    expect((await get('acct-a', THREAD)).data!.keptFromAI).toBeUndefined();
+    await a.createFilterRule(skip('a1@sender.test'));
+    expect((await get('acct-a', THREAD, true)).data!).toMatchObject({ keptFromAI: true, current: { firstEmailId: 'a1' }, source: { id: 'a1' } });
+    expect((await get('acct-b', THREAD)).data!.keptFromAI).toBeUndefined();
+    // Nothing to split, nothing to keep.
+    expect((await get('acct-a', 'no-such-thread')).data).toEqual({ row: null, current: null });
+  });
+
+  // Breaks: filters that cannot be read count as "no filter", and the mail is sent.
+  it('keeps the email from the AI while the filters cannot be read, and still answers', async () => {
+    vi.spyOn(a, 'getEnabledFilterRules').mockRejectedValue(new Error('SQLITE_BUSY: sentinel'));
+    const answer = await get('acct-a', THREAD);
+    expect(answer).toMatchObject({ success: true, data: { keptFromAI: true, current: { firstEmailId: 'a1' } } });
+    expect(JSON.stringify(answer)).not.toContain('sentinel');
   });
 
   // Breaks: an account that cannot be resolved silently falls back to the

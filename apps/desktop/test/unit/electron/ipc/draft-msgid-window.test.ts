@@ -51,6 +51,7 @@ vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrA
 
 import { registerDraftHandlers, resolveDraftServerUids } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
+import { agentWrote } from '../../../helpers/agent-drafts';
 
 /**
  * A connection whose Message-ID scan answers from `windowed` when a window was
@@ -209,6 +210,7 @@ describe('drafts:delete — the scan it puts on the wire', () => {
         run: () => ({ changes: rows.length }),
       }),
     },
+    ...agentWrote('<d1@x>', '<d2@x>'),
     getFolders: async () => [{ id: 'f1', name: 'Drafts', path: 'Drafts', type: 'drafts' }],
   });
 
@@ -227,7 +229,7 @@ describe('drafts:delete — the scan it puts on the wire', () => {
     const conn = { selectFolder: async () => {}, deleteAndExpunge: vi.fn(async () => {}), ...scannerOver([['d1@x', 88]]) };
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
-      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn },
+      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), onSpareConnection: (work: any) => work(conn) },
     } as any);
 
     const res = await callDelete();
@@ -243,7 +245,7 @@ describe('drafts:delete — the scan it puts on the wire', () => {
     const conn = { selectFolder: async () => {}, deleteAndExpunge: vi.fn(async () => {}), ...scannerOver([], [['d1@x', 12]]) };
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(),
-      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => conn },
+      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), onSpareConnection: (work: any) => work(conn) },
     } as any);
 
     const res = await callDelete();
@@ -263,7 +265,7 @@ describe('drafts:delete — the scan it puts on the wire', () => {
       syncEngine: {
         isConnected: () => true,
         deleteEmail,
-        getClient: () => ({
+        onSpareConnection: (work: any) => work({
           selectFolder: async () => {},
           // A row with a UID plus one without: the scan runs, and dies.
           fetchMessageIdToUidMap: async () => { throw new Error('IMAP FETCH msgid-map timed out'); },

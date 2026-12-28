@@ -73,8 +73,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   h.handlers.clear();
   h.signingKeyFor.mockResolvedValue({});
-  h.smtpClient = { getConfig: () => ({ username: 'me@example.org', from: 'Me <me@example.org>' }) };
-  h.smtpClientFor = { getConfig: () => ({ username: 'sales@example.org' }) };
+  h.smtpClient = { getConfig: () => ({ username: 'me@example.org', from: 'Me <me@example.org>' }), maxMessageBytes: () => null };
+  h.smtpClientFor = { getConfig: () => ({ username: 'sales@example.org' }), maxMessageBytes: () => null };
   registerSmtpHandlers();
 });
 
@@ -97,7 +97,7 @@ describe('a send that must be signed with a locked key', () => {
     await h.handlers.get('smtp:sendWithUndo')!(null, SIGNED, 5000);
     await h.handlers.get('smtp:scheduleSend')!(null, { ...SIGNED, accountId: 'acct-2' }, 1_800_000_000);
     h.smtpClient = null;
-    h.smtpClientFor = { getConfig: () => null };
+    h.smtpClientFor = { getConfig: () => null, maxMessageBytes: () => null };
     await h.handlers.get('smtp:sendWithUndo')!(null, SIGNED, 5000);
     await h.handlers.get('smtp:sendWithUndo')!(null, { ...SIGNED, accountId: 'acct-2' }, 5000);
     expect(h.signingKeyFor.mock.calls).toEqual([
@@ -111,7 +111,7 @@ describe('a send that must be signed with a locked key', () => {
 
   // Breaks: with no SMTP config yet, a locked send is queued (and dead-lettered later) instead of refused.
   it('refuses a locked send before the SMTP client has a config', async () => {
-    h.smtpClient = { getConfig: () => null };
+    h.smtpClient = { getConfig: () => null, maxMessageBytes: () => null };
     h.signingKeyFor.mockRejectedValue(new PgpKeyringError('locked'));
     expect(await h.handlers.get('smtp:sendWithUndo')!(null, SIGNED, 5000)).toEqual(LOCKED);
     expect(h.enqueueHeld).not.toHaveBeenCalled();

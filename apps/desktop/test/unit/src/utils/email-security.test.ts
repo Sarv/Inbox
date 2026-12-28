@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   assessEmailSecurity,
+  filterFindings,
   firstFlaggedEmailId,
   LEVEL_COPY,
   linkRuleKey,
@@ -298,13 +299,75 @@ describe('assessEmailSecurity — DMARC is the authoritative verdict', () => {
     expect(a.level).toBe('danger');
   });
 
-  // Without a DMARC verdict, SPF and DKIM both passing is the next-best proof.
-  it('is authenticated when SPF and DKIM pass with no DMARC verdict', () => {
+  // CHANGED on purpose: this asserted `authenticated`, on the reading that SPF
+  // and DKIM together are the next-best proof. They are not proof of the sender:
+  // each passes for a domain the SENDER picked, and the stored verdict does not
+  // say which. Breaks: anyone with a domain of their own gets the confirmed
+  // shield on mail "from" a firm that publishes no DMARC record.
+  it.each([
+    ['none', '<a href="https://cdn.x.io/a">go</a>'],
+    ['none', '<p>every link stays home</p>'],
+    ['unknown', '<p>hi</p>'],
+  ])('is only unverified when SPF and DKIM pass and DMARC is %s', (dmarc, html) => {
     const a = assessEmailSecurity({
-      fromName: 'Ops', fromAddress: 'ops@example.org',
-      authStatus: auth('pass', 'pass', 'none', 'pass'), html: '<a href="https://cdn.x.io/a">go</a>',
+      fromName: 'Ops', fromAddress: 'accounts@smallfirm.example', authStatus: auth('pass', 'pass', dmarc, 'pass'), html,
     });
-    expect(a.level).toBe('authenticated');
+    expect(a.level).toBe('unverified');
+    const detail = (id: string) => a.checks.find((c) => c.id === id)!.detail;
+    // What did pass is still shown, and says whose word it is.
+    expect(a.checks.filter((c) => c.status === 'pass').map((c) => c.id)).toEqual(expect.arrayContaining(['spf', 'dkim']));
+    expect(detail('spf')).toContain('may not be the one in the sender’s address');
+    expect(detail('dkim')).toContain('may not be the one in the sender’s address');
+    expect(LEVEL_COPY[a.level].summary).not.toMatch(/DMARC|SPF|DKIM/);
+  });
+
+  // Breaks: the cap lets a real warning down to the harmless grey shield.
+  it.each([
+    ['a deceptive link', { html: '<a href="https://evil.example/x">paypal.com</a>' }, 'caution'],
+    ['a borrowed name', { fromName: 'PayPal <service@paypal.com>' }, 'danger'],
+  ])('still warns about %s without a DMARC result', (_case, over, level) => {
+    const a = assessEmailSecurity({ fromAddress: 'x@smallfirm.example', authStatus: auth('pass', 'pass', 'none', 'pass'), html: '<p>hi</p>', ...over });
+    expect(a.level).toBe(level);
+  });
+
+  // Breaks: genuine forwarded mail carries an amber warning on every open, with
+  // nothing the reader can do about it, and they learn to ignore amber.
+  it.each(['softfail', 'neutral'])('takes SPF %s under a DMARC pass as a note', (spf) => {
+    const a = assessEmailSecurity({
+      fromName: 'Bank', fromAddress: 'alerts@bank.example', authStatus: auth(spf, 'pass', 'pass', 'partial'), html: '<p>statement</p>',
+    });
+    expect(a.level).toBe('verified');
+    const row = a.checks.find((c) => c.id === 'spf')!;
+    expect(row.status).toBe('unknown');
+    expect(row.detail).toBe(`SPF returned ${spf}, as it often does for forwarded mail. DMARC still confirmed the sender’s domain`);
+  });
+
+  // Breaks: the note above swallows the warning where nothing else vouches for the mail.
+  it.each([['softfail', 'none'], ['neutral', 'unknown']])('still warns about SPF %s when DMARC is %s', (spf, dmarc) => {
+    const a = assessEmailSecurity({ fromAddress: 'x@example.org', authStatus: auth(spf, 'pass', dmarc, 'partial'), html: '<p>hi</p>' });
+    expect(a.level).toBe('caution');
+    expect(a.checks.find((c) => c.id === 'spf')!.status).toBe('warn');
+  });
+
+  // Breaks: a forgery is waved through because only its SPF was soft.
+  it('is still danger when DMARC failed', () => {
+    expect(assessEmailSecurity({ fromAddress: 'x@bank.example', authStatus: auth('softfail', 'fail', 'fail', 'fail'), html: '<p>hi</p>' }).level).toBe('danger');
+  });
+
+  // Breaks: a shield claims SPF and DKIM passed on mail where one of them did not.
+  it('claims DMARC only, in the levels that need a DMARC pass', () => {
+    for (const level of ['verified', 'authenticated'] as const) {
+      expect(LEVEL_COPY[level].summary).toContain('DMARC');
+      expect(LEVEL_COPY[level].summary).not.toMatch(/SPF|DKIM/);
+    }
+  });
+
+  // Breaks: "this message authenticated" is said of a message nothing vouched for.
+  it('does not say a trusted sender’s message authenticated when it did not', () => {
+    const sender = (authStatus?: string) => assessEmailSecurity({ fromAddress: 'ravi@example.org', html: '<p>hi</p>', trustedSender: true, authStatus })
+      .checks.find((c) => c.id === 'sender')!.detail;
+    expect(sender()).toBe('You trust this address. Nothing proves that this message came from it');
+    expect(sender(PASS)).toBe('You trust this sender, and this message authenticated');
   });
 });
 
@@ -380,7 +443,60 @@ describe('assessEmailSecurity — the spam filter’s stored verdict', () => {
   });
 });
 
+describe('assessEmailSecurity — a message the user marked Not spam', () => {
+  const filed = { fromName: 'Shop', fromAddress: 'news@shop.example', authStatus: PASS, html: '<p>sale</p>', spamScore: 6,
+    spamReasons: JSON.stringify([{ id: 'bulk', points: 6, detail: 'SENTINEL reason' }]) };
+
+  // Breaks: every open of a mail taken out of Spam says the spam filter flagged
+  // it, and the only way to stop that is to trust everything the sender mails.
+  it('stops counting the filter’s score, and says why', () => {
+    expect(assessEmailSecurity(filed).level).toBe('caution');
+    const a = assessEmailSecurity({ ...filed, spamUserVerdict: 'ham' });
+    expect(a.level).toBe('verified');
+    expect(a.checks.find((c) => c.id === 'spam')).toMatchObject({ status: 'pass', detail: 'You marked this Not spam' });
+    expect(a.spam).toEqual({ verdict: null, score: null, reasons: [] });
+  });
+
+  // Breaks: "Not spam", a judgement of the content, also clears a forged sender or a lying link.
+  it.each([
+    ['failed authentication', { authStatus: FAIL }, 'danger'],
+    ['a borrowed name', { fromName: 'PayPal <service@paypal.com>' }, 'danger'],
+    ['a deceptive link', { html: '<a href="https://evil.example/x">paypal.com</a>' }, 'caution'],
+  ])('keeps the warning about %s', (_case, over, level) => {
+    expect(assessEmailSecurity({ ...filed, ...over, spamUserVerdict: 'ham' }).level).toBe(level);
+  });
+
+  // Breaks: "I marked this as spam" clears the filter's warning.
+  it.each(['spam', null, undefined] as const)('changes nothing for the verdict %s', (spamUserVerdict) => {
+    expect(assessEmailSecurity({ ...filed, spamUserVerdict })).toEqual(assessEmailSecurity(filed));
+  });
+
+  // Breaks: the thread's one banner sits on the overruled message instead of the real threat.
+  it('is passed over when the thread’s banner is placed', () => {
+    const overruled = { ...filed, id: 'a', date: 1, rawBody: '<p>sale</p>', spamUserVerdict: 'ham' as const };
+    const spoof = { id: 'b', date: 2, fromName: 'PayPal <service@paypal.com>', fromAddress: 'x@evil.example', rawBody: '<p>hi</p>' };
+    expect(firstFlaggedEmailId([overruled])).toBeNull();
+    expect(firstFlaggedEmailId([overruled, spoof])).toBe('b');
+    expect(firstFlaggedEmailId([{ ...overruled, spamUserVerdict: null }, spoof])).toBe('a');
+  });
+
+  // Breaks: the warning banner, which is handed these two fields, keeps the overruled score.
+  it('gives the banner no findings for it', () => {
+    expect(filterFindings({ ...filed, spamUserVerdict: 'ham' })).toEqual({ spamScore: null, spamReasons: null });
+    expect(filterFindings(filed)).toEqual({ spamScore: 6, spamReasons: filed.spamReasons });
+    expect(filterFindings({})).toEqual({ spamScore: null, spamReasons: null });
+  });
+});
+
 describe('assessEmailSecurity — brand identity (BIMI)', () => {
+  // Breaks: the row blames a DMARC failure nobody recorded.
+  it('does not speak of DMARC when the server recorded none', () => {
+    const brand = (dmarc: string) => assessEmailSecurity({ fromAddress: 'x@shop.example', html: '<p>hi</p>', authStatus: auth('pass', 'pass', dmarc, 'pass'),
+      bimi: { status: 'verified', organization: 'Shop', issuer: 'DigiCert', detail: null } }).checks.find((c) => c.id === 'brand')!;
+    expect(brand('none')).toMatchObject({ status: 'warn', detail: 'The domain publishes a logo. It is not shown, because nothing proves that this message came from the domain' });
+    expect(brand('fail').detail).toContain('did not pass DMARC');
+  });
+
   const verified = { status: 'verified' as const, organization: 'Example Inc', issuer: 'DigiCert Verified Mark RSA4096 SHA256 2021 CA1' };
 
   // The tick's evidence line: who vouched, for which domain.

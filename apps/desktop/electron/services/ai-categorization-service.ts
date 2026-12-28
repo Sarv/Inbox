@@ -7,32 +7,34 @@
  * Runs entirely in the Electron main process for reliability.
  */
 
-import { categoryLogLabel, parseLLMJsonArray, valueShapeForLog, cleanEmailHtmlForLLM, errorDiagnostic, failureCause, isConnectionError, isUpstreamError, describeNetworkError, classifyAIError, createLogger, applySecurityGate, buildSecurityContext, formatSecurityLines, buildCategorizationPrompt, buildAIAuthHeaders, buildAIChatRequestOptions, effectiveAIBaseUrl, aiApiKeyHeaders, existingCategoryClassification, automaticCategorizationDeferred, isSpamProtectedEmail, formatSenderBehaviorFacts, SENDER_BEHAVIOR_UNAVAILABLE } from '@sarvinbox/core';
+import { categoryLogLabel, parseLLMJsonArray, valueShapeForLog, cleanEmailHtmlForLLM, errorDiagnostic, failureCause, isChromiumNetError, isConnectionError, isUpstreamError, classifyAIError, createLogger, applySecurityGate, buildSecurityContext, formatSecurityLines, buildCategorizationPrompt, decideCategorizationAction, buildAIAuthHeaders, buildAIChatRequestOptions, effectiveAIBaseUrl, aiApiKeyHeaders, existingCategoryClassification, automaticCategorizationDeferred, atSameCompany, isSpamProtectedEmail, isAddressedTo, encodeAiVerdict, formatSenderBehaviorFacts, SENDER_BEHAVIOR_UNAVAILABLE } from '@sarvinbox/core';
 import type { EmailRecord , AIErrorInfo, EmailSecurityContext, SenderSignals } from '@sarvinbox/core';
 
 import { getMainWindow, requireStorage } from '../shared';
 
+import { isBackgroundAIAllowed } from './agent-config-store';
 import { ensureBundledAgentPrompts } from './agent-prompt-defaults';
+import { askForWaitingMail, tellProviderAnswered, type AskedProvider } from './ai-pipeline-signals';
+import { queueUnaskedMail } from './ai-unasked-mail';
 import { filterAiVerdict } from './filter-ai-skip';
+import { mailboxIdentity } from './mailbox-identity';
 import { chromiumFetch } from './net-fetch';
 import { readCategorizationSenderHistory } from './sender-history-context';
 
 /** What the AI progress panel says when a realtime run failed (CASA 6.2.1: fixed words). */
 export const REALTIME_RUN_FAILED_MESSAGE = 'These messages could not be sorted by AI.';
+/** Shown on the AI dashboard after a bulk run that failed outside the provider's calls. */
+export const BULK_RUN_FAILED_MESSAGE = 'Your emails could not be sorted. Please try again.';
+/** Shown there when the provider answered, but not with a verdict on these emails. */
+export const unusableAnswerMessage = (count: number): string =>
+  `The AI gave no usable answer for ${count === 1 ? '1 email' : `${count} emails`}. Try again, or choose another model in AI → Providers.`;
 
 const logger = createLogger('ai-categorization-service');
 
 // ========== Helpers ==========
 
-/**
- * Bound a message before it goes to the log. A failed LLM call can carry a
- * multi-KB body (e.g. a proxy's full 502 HTML page); collapse whitespace and
- * cap the length so the log stays readable and one error can't flood it.
- */
-function truncateForLog(msg: string, max = 300): string {
-  const oneLine = msg.replace(/\s+/g, ' ').trim();
-  return oneLine.length > max ? `${oneLine.slice(0, max)}… (truncated)` : oneLine;
-}
+/** The request never got an answer: a socket or DNS failure, in Node's words or in Chromium's (`net::ERR_…`). */
+const isUnreachableError = (error: unknown): boolean => isConnectionError(error) || isChromiumNetError(error);
 
 // ========== Types ==========
 
@@ -87,6 +89,8 @@ interface CategorizationRun {
   config: AIProviderConfig;
   controller: AbortController;
   userEmail: string;
+  userName: string;
+  ownAddresses: readonly string[];
   maxEmails: number;
   skipRead: boolean;
 }
@@ -113,6 +117,8 @@ interface CategorizationResult {
   emailId: string;
   categories: string[];   // slugs like ['important', 'needs_response']
   isSpam: boolean;
+  /** Spam by the security filter's verdict (applySecurityGate), not only in the model's opinion. */
+  spamByFilter?: boolean;
   confidence: number;
   reasoning: string;
 }
@@ -193,6 +199,9 @@ export class AICategorizationService {
   // guards the completion event from clearing a Fix banner we just raised.
   private lastChunkError: unknown = null;
   private lastRunTerminal = false;
+  // Why mail this run took stayed unsorted, in a fixed sentence for the dashboard. A
+  // terminal failure has the Fix banner instead.
+  private lastRunProblem: string | null = null;
   private bulkRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private bulkRestartAttempts = 0;
 
@@ -207,7 +216,7 @@ export class AICategorizationService {
     const promptRepo = run.storage.getRepositories?.()?.prompts;
     ensureBundledAgentPrompts(promptRepo);
     const override = promptRepo?.getContent('categorization_system') || undefined;
-    return buildCategorizationPrompt(categories, userEmail, override);
+    return buildCategorizationPrompt(categories, userEmail, override, run.userName);
   }
 
   /**
@@ -238,18 +247,21 @@ export class AICategorizationService {
     // cancel the timer and reset the per-run terminal flag.
     this.cancelBulkRestart();
     this.lastRunTerminal = false;
+    this.lastRunProblem = null;
 
     this.config = config;
     this.running = true;
     this.abortController = new AbortController();
 
-    this.userEmail = options?.userEmail || ''; // Never carry another mailbox's identity into a fresh job.
+    // This mailbox's own address and name; what the window sent only stands in for an unknown one.
+    const own = mailboxIdentity(storage, { email: options?.userEmail });
+    this.userEmail = own.email;
     if (options?.maxEmails) {
       this.maxEmails = options.maxEmails;
     }
     this.skipRead = options?.skipRead !== false;
 
-    const run: CategorizationRun = { storage, config, controller: this.abortController!, userEmail: this.userEmail,
+    const run: CategorizationRun = { storage, config, controller: this.abortController!, userEmail: this.userEmail, userName: own.name, ownAddresses: own.addresses,
       maxEmails: this.maxEmails, skipRead: this.skipRead };
     this.currentRun = run;
 
@@ -273,6 +285,7 @@ export class AICategorizationService {
         // The renderer logs this message (console.error, forwarded to app.log),
         // so it names the failure by one token, never by the error's text.
         this.emitError(`AI categorization failed (${failureCause(error)})`);
+        if (mode === 'bulk') this.lastRunProblem = BULK_RUN_FAILED_MESSAGE;
       }
     } finally {
       if (this.currentRun === run) {
@@ -331,7 +344,8 @@ export class AICategorizationService {
 
     this.bulkRestartTimer = setTimeout(() => {
       this.bulkRestartTimer = null;
-      if (this.running) return;
+      // The user may have switched AI Assist off while this waited: only they start it again.
+      if (this.running || !isBackgroundAIAllowed()) return;
       void this.startForStorage(run.storage, run.config, 'bulk', {
         userEmail: run.userEmail,
         maxEmails: run.maxEmails,
@@ -354,6 +368,15 @@ export class AICategorizationService {
     this.assertRun(run);
     const storage = run.storage;
     this.lastChunkError = null;
+
+    // Mail closed while AI Assist was off was never asked about: the user asks now.
+    // When it cannot be read, the run goes on with the rest and the next one tries again.
+    const reopened = await queueUnaskedMail(storage, run.maxEmails).catch((error: unknown) => {
+      logger.warn('[AICategorizationService] could not open the mail closed while AI Assist was off:', failureCause(error));
+      return 0;
+    });
+    this.assertRun(run);
+    if (reopened > 0) this.emitLog('info', `${reopened} email(s) closed without the AI are taken along`);
 
     // Get eligible emails directly — no queue needed
     const eligible = storage.getEligibleEmailsForAI(run.maxEmails, run.skipRead);
@@ -385,11 +408,17 @@ export class AICategorizationService {
 
     if (totalEligible === 0) {
       logger.info('[AICategorizationService] No emails to process');
+      // Nothing for this run in this mailbox, but the background pipeline may hold mail
+      // back until the provider works again: it asks the provider now.
+      askForWaitingMail();
       return;
     }
 
     let consecutiveFailures = 0;
     let processed = 0;
+    let answered = 0;
+    let unusable = 0;
+    let stalled = false;
 
     // Process in chunks of CONCURRENCY emails. Each chunk fires
     // CONCURRENCY parallel single-email LLM calls — one email per
@@ -400,22 +429,8 @@ export class AICategorizationService {
     for (let offset = 0; offset < totalEligible && this.running; offset += CONCURRENCY) {
       this.assertRun(run);
       // Circuit breaker — the run has stalled (N chunks failed in a row).
-      // WHY it stalled decides what happens next:
-      //   • terminal (bad key / no credits / other 4xx) → surface a Fix banner
-      //     so the user knows to act; do NOT auto-retry (it can't recover).
-      //   • transient (network / gateway / rate limit) → auto-restart with
-      //     backoff so processing resumes on its own once the provider is back.
       if (consecutiveFailures >= CIRCUIT_BREAKER_THRESHOLD) {
-        const info = classifyAIError(this.lastChunkError);
-        const msg = `AI categorization stopped: ${info.reason}`;
-        logger.error(`[AICategorizationService] Circuit breaker after ${CIRCUIT_BREAKER_THRESHOLD} consecutive failures — ${info.kind} (${info.reason})`);
-        this.progress.lastError = info.reason;
-        this.emitError(msg, info);
-        if (info.terminal) {
-          this.lastRunTerminal = true;
-        } else {
-          this.scheduleBulkRestart(run);
-        }
+        stalled = true;
         break;
       }
 
@@ -470,18 +485,13 @@ export class AICategorizationService {
           // stack-traced errors (a 502 otherwise dumps the full nginx HTML page
           // per email). Both are transient and retried next cycle. Genuine
           // per-email failures still log individually (by status and class).
-          if (isConnectionError(settle.reason) || isUpstreamError(settle.reason)) {
+          if (isUnreachableError(settle.reason) || isUpstreamError(settle.reason)) {
             networkFailuresThisChunk++;
-            const host = (settle.reason as any)?.endpoint;
-            const status = (settle.reason as any)?.status;
-            const hostSuffix = host ? ` [host: ${host}]` : '';
-            // For an HTTP upstream failure, prefer a compact "HTTP 502" label
-            // over the proxy's multi-KB HTML error page. Otherwise unwrap
-            // undici's hidden cause (ENOTFOUND / ECONNREFUSED / cert…) and name
-            // the host so the failure stays diagnosable, not opaque.
-            lastNetworkErrMsg = status
-              ? `HTTP ${status}${hostSuffix}`
-              : `${truncateForLog(describeNetworkError(settle.reason))}${hostSuffix}`;
+            const { status, cause } = (settle.reason ?? {}) as { status?: number; cause?: unknown };
+            // A code only, since this line also goes to the window (CASA
+            // 6.2.1): "HTTP 502", or undici's hidden cause (ENOTFOUND /
+            // ECONNREFUSED / cert…), never the error's text or the host.
+            lastNetworkErrMsg = status ? `HTTP ${status}` : failureCause(cause ?? settle.reason);
           } else {
             // What the failure was, never its message: a provider's error
             // (`API request failed: <status> - <body>`) carries the endpoint's
@@ -494,25 +504,26 @@ export class AICategorizationService {
           continue;
         }
 
+        answered++;
         const aiResults = settle.value;
         const found = aiResults.find(r => r.emailId === email.id);
 
         if (found) {
           toSave.push(found);
         } else {
-          // LLM call succeeded but returned no usable result for this
-          // email (empty array, wrong emailId, malformed past salvage).
-          // Save with empty categories — the LLM had its chance and
-          // didn't deliver. The email gets ai_processed_at set so we
-          // don't loop on it forever; user can manually re-categorize
-          // if needed.
-          toSave.push({
-            emailId: email.id,
-            categories: [],
-            isSpam: false,
-            confidence: 0,
-            reasoning: 'LLM returned no usable result',
-          });
+          // The call succeeded without a usable result for this email (empty
+          // array, wrong emailId, malformed past salvage). It is no verdict:
+          // the email waits for another try, as in the background pipeline,
+          // whose strikes these are, and is given up after as many.
+          unusable++;
+          const repos = run.storage.getRepositories?.();
+          const strikes = repos?.ai?.incrementParseFailureCount?.(email.id) ?? 0;
+          if (decideCategorizationAction('parse-failure', strikes, MAX_API_RETRIES).type === 'finalize') {
+            repos?.agent?.markAgentGaveUp?.(email.id, {});
+            processed++;
+          } else {
+            this.progress.failed++;
+          }
         }
       }
 
@@ -545,11 +556,40 @@ export class AICategorizationService {
       }
     }
 
+    // Too short a run for the breaker ends the same way when nothing got through.
+    if (stalled || (answered === 0 && consecutiveFailures > 0)) this.endStalledRun(run);
+    else if (unusable > 0) this.lastRunProblem = unusableAnswerMessage(unusable);
+    else if (this.lastChunkError) this.lastRunProblem = `Some emails could not be sorted. ${classifyAIError(this.lastChunkError).reason}`;
+
+    if (answered > 0 && !stalled) tellProviderAnswered(run.config as AskedProvider);
+
     // Any forward progress means the provider is reachable again — reset the
     // transient auto-restart backoff so a fresh outage starts from the short
     // delay rather than a stale long one.
     if (processed > 0) {
       this.bulkRestartAttempts = 0;
+    }
+  }
+
+  /**
+   * The provider took none of the last requests. WHY decides what happens next:
+   *   • terminal (bad key / no credits / other 4xx) → surface a Fix banner
+   *     so the user knows to act; do NOT auto-retry (it can't recover).
+   *   • transient (network / gateway / rate limit) → auto-restart with
+   *     backoff so processing resumes on its own once the provider is back.
+   */
+  private endStalledRun(run: CategorizationRun): void {
+    const info = classifyAIError(this.lastChunkError);
+    logger.error(`[AICategorizationService] Run stopped, the provider's calls fail — ${info.kind} (${info.reason})`);
+    if (this.progress) this.progress.lastError = info.reason;
+    this.emitError(`AI categorization stopped: ${info.reason}`, info);
+    if (info.terminal) {
+      this.lastRunTerminal = true;
+      // Beside the button as well: the banner says it too, but can be dismissed.
+      this.lastRunProblem = info.reason;
+    } else {
+      this.lastRunProblem = `${info.reason} Sorting is tried again on its own.`;
+      this.scheduleBulkRestart(run);
     }
   }
 
@@ -645,8 +685,6 @@ export class AICategorizationService {
       ? storage.getThreadDepths(threadIds)
       : {};
 
-    const userDomain = run.userEmail ? run.userEmail.split('@')[1]?.toLowerCase() : '';
-
     const emails: EmailForCategorization[] = [];
     for (const email of rawEmails) {
       // Hard per-email gate: even if an upstream query somehow let a read
@@ -669,18 +707,10 @@ export class AICategorizationService {
       const senderDomain = fromAddr.split('@')[1] || '';
 
       // Determine origin
-      let origin = `external (${senderDomain})`;
-      if (userDomain && senderDomain === userDomain) {
-        origin = 'internal (same domain)';
-      }
+      const origin = atSameCompany(fromAddr, run.userEmail) ? 'internal (same domain)' : `external (${senderDomain})`;
 
       // Detect if user is in CC (not direct TO recipient)
-      const toAddrs = (email.toAddress || '').toLowerCase();
-      const ccAddrs = (email.ccAddress || '').toLowerCase();
-      const userLower = run.userEmail?.toLowerCase() || '';
-      const userInCc = userLower
-        ? (!toAddrs.includes(userLower) && ccAddrs.includes(userLower))
-        : false;
+      const userInCc = !isAddressedTo(email.toAddress, run.ownAddresses) && isAddressedTo(email.ccAddress, run.ownAddresses);
 
       // Read status from tags
       const isRead = (email.tags || '').includes('|read|');
@@ -792,7 +822,7 @@ Return format (categories is an array of matching slugs from: ${categorySlugs}):
       // through and every email in the chunk failed on a momentary blip; and
       // 502/504 were omitted here, so a gateway blip skipped the fast in-call
       // backoff and failed the whole chunk until the next 30s cycle.
-      const isNetworkError = isConnectionError(error);
+      const isNetworkError = isUnreachableError(error);
       const isUpstream = isUpstreamError(error);
       const isRetryable = status === 429 || status === 500 || isNetworkError || isUpstream;
 
@@ -826,7 +856,7 @@ Return format (categories is an array of matching slugs from: ${categorySlugs}):
     const baseUrl = effectiveAIBaseUrl(config);
     if (!baseUrl) {
       // Status 400: terminal — retrying cannot supply an address.
-      throw Object.assign(new Error(`No address is configured for the ${config.type} AI provider. Set one in Settings → AI.`), { status: 400 });
+      throw Object.assign(new Error(`No address is configured for the ${config.type} AI provider. Set one in AI → Providers.`), { status: 400 });
     }
     const endpoint = `${baseUrl}/chat/completions`;
     // One HTTP attempt with a resolved bearer. `forceRefresh` forces a fresh
@@ -1051,15 +1081,20 @@ Return format (categories is an array of matching slugs from: ${categorySlugs}):
     const batch = results.map(r => ({
       emailId: r.emailId,
       categories: r.categories.map(slug => ({ slug, confidence: r.confidence })),
-      isSpam: r.isSpam,
+      // Only the security filter's verdict files mail as spam; the model's is an opinion.
+      isSpam: r.spamByFilter === true,
       reasoning: r.reasoning || '',
       processedAt,
       confidence: r.confidence,
     }));
 
     const saved = storage.saveEmailCategoriesBatch(batch);
+    for (const r of results) {
+      // Shown above the email as a hint (PhishingWarningBanner).
+      if (r.isSpam && !r.spamByFilter) storage.getRepositories?.()?.agent?.recordAiCategories?.(r.emailId, encodeAiVerdict(r.categories, true));
+    }
     const categoryCounts = results.reduce((acc, r) => {
-      if (r.isSpam) acc['spam'] = (acc['spam'] || 0) + 1;
+      if (r.spamByFilter) acc['spam'] = (acc['spam'] || 0) + 1;
       for (const c of r.categories) acc[c] = (acc[c] || 0) + 1;
       return acc;
     }, {} as Record<string, number>);
@@ -1070,14 +1105,14 @@ Return format (categories is an array of matching slugs from: ${categorySlugs}):
     // Update progress with category breakdown and recent activity
     if (this.progress) {
       for (const r of results) {
-        if (r.isSpam) {
+        if (r.spamByFilter) {
           this.progress.categorized['spam'] = (this.progress.categorized['spam'] || 0) + 1;
         }
         for (const slug of r.categories) {
           this.progress.categorized[slug] = (this.progress.categorized[slug] || 0) + 1;
         }
 
-        const cats: string[] = r.isSpam ? ['spam'] : [...r.categories];
+        const cats: string[] = r.spamByFilter ? ['spam'] : [...r.categories];
         const original = originalEmails.find(e => e.id === r.emailId);
 
         this.progress.recentActivity.unshift({
@@ -1093,14 +1128,6 @@ Return format (categories is an array of matching slugs from: ${categorySlugs}):
           this.progress.recentActivity.pop();
         }
       }
-    }
-
-    // Handle AI-detected spam — move to spam folder
-    const spamResults = results.filter(r => r.isSpam);
-    if (spamResults.length > 0) {
-      logger.info(`[AICategorizationService] Moving ${spamResults.length} spam emails`);
-      // We can't move emails here directly since moveToSpam requires IMAP.
-      // The renderer will handle this after receiving the progress event.
     }
   }
 
@@ -1157,6 +1184,7 @@ Return format (categories is an array of matching slugs from: ${categorySlugs}):
         win.webContents.send('ai-categorization:complete', {
           progress: this.progress ? { ...this.progress } : null,
           ok,
+          problem: this.lastRunProblem,
         });
       }
     } catch {

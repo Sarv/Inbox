@@ -9,16 +9,20 @@ interface LabelColorPickerProps {
   onChange: (color: string) => void;
   /** Letter previewed inside each swatch (the label's initial), Gmail-style. */
   initial?: string;
+  /** What the color is of, for a screen reader. */
+  name?: string;
+  /** Leave out the custom color, which reports every step of a drag: for a caller that saves each change. */
+  presetsOnly?: boolean;
 }
 
 /**
  * Shared Gmail-style label color picker used everywhere a label color is chosen
- * (new-label dialog, settings edit). The trigger is a color circle showing the
+ * (new-label dialog, settings edit), and for an account's color. The trigger is a color circle showing the
  * label's initial; the dropdown is a compact grid of color circles plus a
  * custom-color swatch (native OS picker). Rendered in a portal so it never clips
  * inside a modal or a scroll container.
  */
-export function LabelColorPicker({ value, onChange, initial = '' }: LabelColorPickerProps) {
+export function LabelColorPicker({ value, onChange, initial = '', name = 'Label color', presetsOnly = false }: LabelColorPickerProps) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -58,7 +62,7 @@ export function LabelColorPicker({ value, onChange, initial = '' }: LabelColorPi
         ref={btnRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
-        aria-label="Label color"
+        aria-label={name}
         className="flex items-center gap-1.5 px-1.5 py-1.5 border border-border rounded-md bg-background hover:bg-muted/50"
       >
         <span
@@ -89,7 +93,7 @@ export function LabelColorPicker({ value, onChange, initial = '' }: LabelColorPi
               </button>
             ))}
             {/* Custom color — opens the OS color picker */}
-            <label
+            {!presetsOnly && <label
               aria-label="Custom color"
               title="Custom color"
               className={`relative h-7 w-7 rounded-full flex items-center justify-center cursor-pointer border border-dashed transition-transform hover:scale-110 ${!isPreset ? 'border-transparent text-white ring-2 ring-offset-2 ring-offset-background ring-foreground/50' : 'border-muted-foreground/50 text-muted-foreground'}`}
@@ -102,7 +106,7 @@ export function LabelColorPicker({ value, onChange, initial = '' }: LabelColorPi
                 onChange={(e) => onChange(e.target.value)}
                 className="sr-only"
               />
-            </label>
+            </label>}
           </div>
         </div>,
         document.body,

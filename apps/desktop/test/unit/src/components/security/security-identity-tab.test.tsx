@@ -106,6 +106,16 @@ afterEach(() => {
 });
 
 describe('Security → Sender identity', () => {
+  // Breaks (LT-135): the page promises initials for a domain without a logo or a favicon, and shows a grey dot.
+  it('shows the initials of a domain that has no picture, and its favicon once there is one', async () => {
+    rows = [row({ domain: 'harbour.example' }), row({ domain: 'quay.example', favicon: 'data:image/png;base64,AAAA' })];
+    await mountIdentityTab();
+    const [without, withIcon] = [mounted.all('tbody tr')[0]!, mounted.all('tbody tr')[1]!];
+    expect(without.querySelector('td span')!.textContent).toBe('HA');
+    expect(without.querySelector('img')).toBeNull();
+    expect(withIcon.querySelector('img')!.getAttribute('src')).toBe('data:image/png;base64,AAAA');
+  });
+
   it('keeps the reason out of the cell and behind the record icon', async () => {
     // THE layout bug: a sentence in the Brand cell starves every other column.
     // The cell may say the standing and nothing longer.

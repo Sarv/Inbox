@@ -24,10 +24,16 @@ describe('resolveFollowUpDueAt', () => {
     expect(resolveFollowUpDueAt({ at: SENT + 2 * DAY + 0.7, afterSeconds: DAY }, SENT)).toBe(SENT + 2 * DAY);
   });
 
+  // Breaks (W24): the bell says 11:22 PM and Follow-ups says 12:19 AM.
+  it('keeps a time soon after the send as it was chosen', () => {
+    expect(resolveFollowUpDueAt({ at: SENT + 60 }, SENT)).toBe(SENT + 60);
+    expect(resolveFollowUpDueAt({ afterSeconds: 60 }, SENT)).toBe(SENT + 60);
+  });
+
   // A date in the past (or a send held past it) must not notify on send.
-  it('never falls due sooner than the minimum delay after sending', () => {
-    expect(resolveFollowUpDueAt({ at: SENT - DAY }, SENT)).toBe(SENT + MIN_FOLLOW_UP_DELAY_SECONDS);
-    expect(resolveFollowUpDueAt({ afterSeconds: 60 }, SENT)).toBe(SENT + MIN_FOLLOW_UP_DELAY_SECONDS);
+  it('waits an hour when its time was past before the message left', () => {
+    for (const at of [SENT - DAY, SENT]) expect(resolveFollowUpDueAt({ at }, SENT)).toBe(SENT + MIN_FOLLOW_UP_DELAY_SECONDS);
+    expect(resolveFollowUpDueAt({ afterSeconds: 0.5 }, SENT)).toBe(SENT + MIN_FOLLOW_UP_DELAY_SECONDS);
   });
 
   // No request, or garbage from a stale outbox payload, records no reminder.

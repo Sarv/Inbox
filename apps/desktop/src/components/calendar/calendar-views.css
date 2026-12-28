@@ -27,13 +27,22 @@
 .calendar-canvas-month-day:hover .calendar-canvas-month-create, .calendar-canvas-month-create:focus-visible { opacity: 1; }
 .calendar-canvas-month-create:hover { background: var(--canvas-hover); }
 .calendar-canvas-month-events { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.calendar-canvas-event-strip { display: flex !important; align-items: center; gap: 4px; width: 100%; height: 22px; min-height: 22px; min-width: 0; padding: 1px 4px; border-radius: 3px; overflow: hidden; font-size: 12px !important; line-height: 20px !important; }
+.calendar-canvas-event-strip { display: flex !important; align-items: flex-start; gap: 4px; width: 100%; min-height: 22px; min-width: 0; padding: 1px 4px; border-radius: 3px; overflow: hidden; font-size: 12px !important; line-height: 20px !important; }
 .calendar-canvas-event-strip:hover { background: var(--canvas-hover); }
 .calendar-canvas-event-strip.is-all-day { background: color-mix(in srgb, var(--event-color) 13%, var(--canvas-bg)); border-left: 2px solid var(--event-color); font-weight: 500; }
 .calendar-canvas-event-strip.is-all-day:hover { background: color-mix(in srgb, var(--event-color) 22%, var(--canvas-bg)); }
-.calendar-canvas-event-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--event-color); flex: none; }
+.calendar-canvas-event-dot { margin-top: 8px; width: 5px; height: 5px; border-radius: 50%; background: var(--event-color); flex: none; }
+.calendar-canvas-event-strip > svg.calendar-canvas-changed { margin-top: 4px; }
 .calendar-canvas-event-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; flex: 1; }
-.calendar-canvas-event-time { flex: none; font-size: 11px; color: var(--canvas-muted); }
+/* As many lines as the cell has room for, then an ellipsis. */
+.is-wrapped > .calendar-canvas-event-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--event-lines); line-clamp: var(--event-lines); white-space: normal; overflow-wrap: anywhere; }
+.calendar-canvas-tooltip-target { display: block; min-width: 0; }
+.calendar-canvas-tooltip { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.calendar-canvas-tooltip > span { font-weight: 400; opacity: .85; }
+.calendar-canvas-tooltip > .calendar-canvas-tooltip-place { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+.calendar-canvas svg.calendar-canvas-changed, .calendar-canvas-changed svg { display: inline; flex: none; width: 12px; height: 12px; margin: 0 3px 0 0; vertical-align: -2px; }
+.calendar-canvas .calendar-canvas-changed { color: var(--cal-warning, #b45309); }
+.calendar-canvas-event-time { font-size: 11px; white-space: nowrap; color: var(--canvas-muted); }
 .calendar-canvas-more { font-size: 11px !important; color: var(--canvas-muted) !important; border-radius: 3px; padding: 1px 4px; margin-top: 1px; flex: none; line-height: 18px !important; }
 .calendar-canvas-more:hover { background: var(--canvas-hover); color: var(--canvas-text) !important; }
 
@@ -42,7 +51,7 @@
 .calendar-canvas-week .calendar-canvas-time { min-width: 700px; }
 .calendar-canvas-time-heading, .calendar-canvas-all-day, .calendar-canvas-time-body { display: grid; grid-template-columns: 56px repeat(var(--calendar-days), minmax(0, 1fr)); }
 .calendar-canvas-time-heading { position: sticky; top: 0; z-index: 7; background: var(--canvas-bg); height: 65px; border-bottom: 1px solid var(--canvas-line); }
-.calendar-canvas-time-corner { align-self: end; padding: 0 5px 9px; text-align: center; color: var(--canvas-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.calendar-canvas-time-corner { align-self: end; padding: 0 1px 9px; text-align: center; color: var(--canvas-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .calendar-canvas-day-heading { display: flex; justify-content: center; border-left: 1px solid var(--canvas-line); }
 .calendar-canvas-day-heading > button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 12px; }
 .calendar-canvas-day-heading > button > span { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--canvas-muted); }
@@ -64,11 +73,20 @@
 .calendar-canvas-slot { width: 100%; height: 30px; flex: none; border-top: 1px solid var(--canvas-line); }
 .calendar-canvas-slot:nth-child(even) { border-top-style: dotted; border-top-color: color-mix(in srgb, var(--canvas-line) 65%, transparent); }
 .calendar-canvas-slot:hover { background: var(--canvas-hover); }
-.calendar-canvas-timed-event { position: absolute; z-index: 2; border-left: 3px solid var(--event-color); border-radius: 3px; padding: 4px 6px; overflow: hidden; background: color-mix(in srgb, var(--event-color) 13%, var(--canvas-bg)); line-height: 15px !important; }
+/* Says what the highlighted half hour is for: a click makes an event there. */
+.calendar-canvas-slot:hover::after, .calendar-canvas-slot:focus-visible::after { content: attr(data-hint); display: block; padding: 0 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; line-height: 28px; color: var(--canvas-muted); }
+.calendar-canvas-timed-place { position: absolute; }
+.calendar-canvas-timed-place > .calendar-canvas-tooltip-target { height: 100%; }
+.calendar-canvas-timed-event { position: relative; z-index: 2; width: 100%; height: 100%; border-left: 3px solid var(--event-color); border-radius: 3px; padding: 4px 6px; overflow: hidden; background: color-mix(in srgb, var(--event-color) 13%, var(--canvas-bg)); line-height: 15px !important; }
 .calendar-canvas-timed-event:hover { z-index: 4; background: color-mix(in srgb, var(--event-color) 22%, var(--canvas-bg)); }
 .calendar-canvas-timed-event > strong, .calendar-canvas-timed-event > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .calendar-canvas-timed-event > strong { font-size: 12px; font-weight: 600; }
 .calendar-canvas-timed-event > span { font-size: 11px; color: var(--canvas-muted); }
+/* Where both times do not fit, the start alone, whole: half a range says nothing. How much room a range needs goes by its length. */
+.calendar-canvas-timed-event { container-type: inline-size; }
+@container (max-width: 74px) { .calendar-canvas-timed-event > .calendar-canvas-timed-range { font-size: 0; } .calendar-canvas-timed-range::before { content: attr(data-start); font-size: 11px; } }
+@container (max-width: 94px) { .calendar-canvas-timed-event > .calendar-canvas-timed-range.is-medium { font-size: 0; } .calendar-canvas-timed-range.is-medium::before { content: attr(data-start); font-size: 11px; } }
+@container (max-width: 114px) { .calendar-canvas-timed-event > .calendar-canvas-timed-range.is-long { font-size: 0; } .calendar-canvas-timed-range.is-long::before { content: attr(data-start); font-size: 11px; } }
 .calendar-canvas-timed-event svg, .calendar-canvas-list-details svg { display: inline; width: 11px; height: 11px; margin-left: 4px; vertical-align: middle; }
 .calendar-canvas-timed-event.is-short { padding: 1px 4px; }
 .calendar-canvas-timed-event.is-short > strong { min-width: 0; font-size: 12px; line-height: 13px; }

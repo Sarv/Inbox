@@ -6,6 +6,7 @@ import {
   bodyContentHash,
   emailContentHash,
   generateContentHash,
+  generateExactFolderId,
   generateFolderId,
   generateId,
   generateThreadId,
@@ -13,6 +14,9 @@ import {
   isValidId,
   noBodyContentHash,
   normAccountIdPart,
+  originalMessageId,
+  replyHeaders,
+  sharedMessageId,
   synthesizedMessageId,
   SYNTHESIZED_MESSAGE_ID_PREFIX,
 } from '../../../src/utils/id';
@@ -346,6 +350,15 @@ describe('generateFolderId', () => {
   });
 });
 
+describe('generateExactFolderId', () => {
+  // Breaks: "projects" beside "Projects" has no id of its own, or takes the one of a third folder.
+  it('tells capitals apart and is never the usual id of a path', () => {
+    const ids = ['Projects', 'projects', 'exact:Projects'].flatMap((path) => [generateExactFolderId(path), generateFolderId(path)]);
+    expect(new Set(ids).size).toBe(5); // both spellings share the usual one
+    expect(ids.every(isValidId)).toBe(true);
+  });
+});
+
 describe('normAccountIdPart', () => {
   it('lowercases and collapses every run of non-alphanumerics to one dash', () => {
     expect(normAccountIdPart('Advik.D@Sarv.com')).toBe('advik-d-sarv-com');
@@ -436,5 +449,36 @@ describe('getIdTimestamp', () => {
   it('returns null when there is no separator to split on', () => {
     expect(getIdTimestamp('noseparator')).toBeNull();
     expect(getIdTimestamp('')).toBeNull();
+  });
+});
+
+describe('the id of a mail whose Message-ID another mail here has', () => {
+  const mail = { fromAddress: 'monitor@broken.example', internalDate: new Date(Date.UTC(2026, 4, 1)), subject: 'Alarm', toAddress: 'me@x.example', size: 900 };
+  const shared = sharedMessageId(mail, '<same@broken.example>');
+
+  // Breaks: the mail gets another id at every look and is stored again and again, or the look-ups take the id for one the server knows.
+  it('is made from the mail, and is one of ours', () => {
+    expect(sharedMessageId({ ...mail }, '<same@broken.example>')).toBe(shared);
+    expect(sharedMessageId({ ...mail, size: 901 }, '<same@broken.example>')).not.toBe(shared);
+    expect(shared).toMatch(/^<missing-shared-[0-9a-f]{32}-same@broken\.example>$/);
+    expect(shared.startsWith(SYNTHESIZED_MESSAGE_ID_PREFIX)).toBe(true);
+  });
+
+  // Breaks: an answer to it carries an id that exists nowhere, and stands alone in the recipient's mail program.
+  it('says which Message-ID the mail came with', () => {
+    expect(originalMessageId(shared)).toBe('<same@broken.example>');
+    expect(originalMessageId(sharedMessageId(mail, ' same-with-dashes@broken.example '))).toBe('<same-with-dashes@broken.example>');
+    expect(originalMessageId('<a@b.example>')).toBe('<a@b.example>');
+    for (const none of [synthesizedMessageId(mail), sharedMessageId(mail, '<>'), '', null, undefined]) expect(originalMessageId(none)).toBeNull();
+  });
+
+  // Breaks: the same, for the conversation an answer names.
+  it('never gets into the headers of an answer', () => {
+    expect(replyHeaders(shared, ['<root@b.example>', synthesizedMessageId(mail), shared]))
+      .toEqual({ inReplyTo: '<same@broken.example>', references: '<root@b.example> <same@broken.example>' });
+    expect(replyHeaders('<a@b.example>', [])).toEqual({ inReplyTo: '<a@b.example>', references: '<a@b.example>' });
+    expect(replyHeaders(synthesizedMessageId(mail), ['<root@b.example>'])).toEqual({ references: '<root@b.example>' });
+    expect(replyHeaders(synthesizedMessageId(mail), [])).toEqual({});
+    expect(replyHeaders(undefined, [])).toEqual({});
   });
 });

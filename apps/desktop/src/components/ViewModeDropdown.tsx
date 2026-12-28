@@ -1,5 +1,8 @@
 import { LayoutGrid, Columns, Rows } from 'lucide-react';
+import { useRef } from 'react';
 
+import { useClickAway } from '../hooks/useClickAway';
+import { useEscapeToClose } from '../hooks/useEscapeToClose';
 import { useEmailStore } from '../store/email-store';
 
 interface ViewModeDropdownProps {
@@ -10,6 +13,10 @@ interface ViewModeDropdownProps {
 
 export function ViewModeDropdown({ showDropdown, setShowDropdown, buttonClassName }: ViewModeDropdownProps) {
   const { viewMode, setViewMode } = useEmailStore();
+  const boxRef = useRef<HTMLDivElement>(null);
+  useEscapeToClose(showDropdown, () => setShowDropdown(false));
+  // The mail keys rest while it is open, so it must not outlast a click elsewhere.
+  useClickAway(boxRef, showDropdown, () => setShowDropdown(false));
 
   const getViewModeIcon = () => {
     switch (viewMode) {
@@ -25,7 +32,7 @@ export function ViewModeDropdown({ showDropdown, setShowDropdown, buttonClassNam
   };
 
   return (
-    <div className="relative">
+    <div ref={boxRef} className="relative">
       <button
         onClick={() => setShowDropdown(!showDropdown)}
         className={buttonClassName || "p-2 hover:bg-accent rounded-md"}
@@ -36,6 +43,8 @@ export function ViewModeDropdown({ showDropdown, setShowDropdown, buttonClassNam
 
       {showDropdown && (
         <div
+          role="menu"
+          aria-label="View mode"
           className="absolute right-0 top-10 z-50 bg-popover border border-border rounded-lg shadow-lg py-1 w-44"
           onMouseLeave={() => setShowDropdown(false)}
         >

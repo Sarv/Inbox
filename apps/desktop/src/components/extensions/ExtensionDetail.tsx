@@ -45,7 +45,7 @@ export function ExtensionDetail({
   onBack,
   onInstall,
 }: ExtensionDetailProps) {
-  const action = describeInstallAction(item.state, item.incompatibleReason);
+  const action = describeInstallAction(item.state, item.incompatibleReason, item.incomplete);
 
   return (
     <div>

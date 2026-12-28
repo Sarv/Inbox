@@ -37,7 +37,11 @@ vi.mock('electron', () => ({
   },
 }));
 
-vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
+// Like the real one, `setBlob` only logs a write that failed (`writeBlob` throws).
+vi.mock('../../../../electron/services/core-db', async () => {
+  const fake = await import('../../../../electron/services/__testing__/fake-core-db');
+  return { ...fake, setBlob: (key: string, data: Buffer) => { try { fake.setBlob(key, data); } catch { /* logged */ } } };
+});
 
 vi.mock('@sarvinbox/core', async (orig) => {
   const record = (...args: unknown[]) => { h.logs.push(args); };
@@ -176,6 +180,18 @@ describe('legacy ai-secrets.json migration', () => {
     expect(dbState.blobs.get(BLOB_KEY)).toEqual(bytes);
     expect(existsSync(join(h.userData, LEGACY))).toBe(false);
     expect(existsSync(join(h.userData, `${LEGACY}.premigrated`))).toBe(true);
+  });
+
+  // Breaks: a database that could not take the keys loses them: the file they came from is
+  // set aside and cleaned up although nothing else holds them.
+  it('keeps the file, and uses its keys, until the database took them', async () => {
+    writeFileSync(join(h.userData, LEGACY), plainEnvelope({ openai: 'sk-legacy' }));
+    dbState.failBlobWrite = true;
+    await expect(getAllAiSecrets()).resolves.toEqual({ openai: 'sk-legacy' });
+    expect(existsSync(join(h.userData, LEGACY))).toBe(true);
+    dbState.failBlobWrite = false;
+    await expect(getAllAiSecrets()).resolves.toEqual({ openai: 'sk-legacy' });
+    expect(existsSync(join(h.userData, LEGACY))).toBe(false);
   });
 
   it('degrades to empty for undecodable legacy bytes, leaving the file alone', async () => {
@@ -531,6 +547,27 @@ describe('revertAiSecret (undo one write)', () => {
     await revertAiSecret('p1', 999_999);
     await revertAiSecret('', 1);
     await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'k' });
+  });
+});
+
+describe('a store that does not take the key', () => {
+  // Breaks: the window is told the key was saved, deletes its own copy, and the key is
+  // gone at the next launch.
+  it('reports a write that failed, and keeps the keys it had', async () => {
+    await setAiSecret('p1', 'old', OPENAI_URL);
+    dbState.failBlobWrite = true;
+    await expect(setAiSecret('p1', 'new', OPENAI_URL)).rejects.toThrow();
+    dbState.failBlobWrite = false;
+    await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'old' });
+  });
+
+  // Breaks: while the database cannot be read, saving one key replaces all the others.
+  it('refuses to write while the saved keys cannot be read', async () => {
+    await setAiSecret('p1', 'old', OPENAI_URL);
+    dbState.fail.add('blob-read');
+    await expect(setAiSecret('p2', 'new', OPENAI_URL)).rejects.toSatisfy(isUserFacingError);
+    dbState.fail.clear();
+    await expect(getAllAiSecrets()).resolves.toEqual({ p1: 'old' });
   });
 });
 

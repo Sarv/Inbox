@@ -28,6 +28,7 @@ function store(rows: Array<Partial<EmailRecord> & { id: string }>, labels: strin
     getLabels: vi.fn(async () => known.map(label => ({ ...label }))),
     createLabel: vi.fn(async (input: { name: string }) => { known.push({ id: `l${known.length}`, name: input.name }); }),
     deleteLabel: vi.fn(async (id: string) => { known.splice(known.findIndex(label => label.id === id), 1); }),
+    getFilterRules: vi.fn(async (): Promise<Array<{ actions: Array<{ type: 'applyLabel'; value: string }> }>> => []),
     countEmailsWithFolderTag: vi.fn(async (tag: string) => [...emails.values()].filter(row => row.tags.includes(`|${tag}|`)).length),
     snoozeEmail: vi.fn(async (id: string, until: number) => { const row = emails.get(id)!; row.tags = `${row.tags}snoozed|`; row.snoozeUntil = until; }),
     unsnoozeEmail: vi.fn(async (id: string) => { const row = emails.get(id)!; row.tags = row.tags.replace('|snoozed|', '|'); row.snoozeUntil = null; }),
@@ -38,7 +39,7 @@ function store(rows: Array<Partial<EmailRecord> & { id: string }>, labels: strin
   };
   const written: string[] = [];
   const target: AgentMailTarget = { storage: storage as unknown as AgentMailStorage, assertCurrent: vi.fn(async () => {}), onWritten: id => { written.push(id); } };
-  const deps = { storage, queue: { moveToSpam: vi.fn(async () => {}), move: vi.fn(async () => {}) }, report: vi.fn() } as unknown as VerdictDeps;
+  const deps = { storage, ownAddresses: () => new Set(['me@company.test']), queue: { moveToSpam: vi.fn(async () => {}), move: vi.fn(async () => {}) }, report: vi.fn() } as unknown as VerdictDeps;
   return { emails, known, storage, target, written, deps };
 }
 
@@ -70,14 +71,21 @@ describe('labels', () => {
   // Breaks: Undo deletes a label the user had before, or one the user put on another email meanwhile.
   it('creates only a missing label, and drops it only when no email carries it', async () => {
     const box = store([{ id: 'a', tags: '|INBOX|Receipts|' }], ['Clients']);
+    // Breaks: the label stands in no sidebar and on no row until the window is loaded again.
+    const told = vi.fn(); box.target.onLabelsChanged = told;
     expect(await createAgentLabel(box.target, 'clients')).toBe(false);
+    expect(told).not.toHaveBeenCalled();
     expect(await createAgentLabel(box.target, 'Receipts')).toBe(true);
+    expect(told).toHaveBeenCalledOnce();
     expect(box.storage.createLabel).toHaveBeenCalledWith({ name: 'Receipts' }, false);
     await dropAgentLabel(box.target, 'Receipts');
     expect(box.known.map(label => label.name)).toEqual(['Clients', 'Receipts']);
     box.emails.get('a')!.tags = '|INBOX|';
+    expect(told).toHaveBeenCalledOnce();
     await dropAgentLabel(box.target, 'Receipts');
+    expect(told).toHaveBeenCalledTimes(2);
     await dropAgentLabel(box.target, 'Missing');
+    expect(told).toHaveBeenCalledTimes(2);
     expect(box.known.map(label => label.name)).toEqual(['Clients']);
   });
 
@@ -89,6 +97,44 @@ describe('labels', () => {
     expect(await setEmailLabel(box.storage, 'a', 'X', false)).toBe('unchanged');
     expect(await setEmailLabel(box.storage, 'a', 'X', true)).toBe('changed');
   });
+
+  // Breaks (LABEL-HIDES-MAIL): the agent takes a label off mail that lies in the label's folder on the
+  // server, says it is done, and the mail is in no list any more.
+  it('leaves the label on mail in the label\'s own folder, and reports that mail as failed', async () => {
+    const box = store([
+      { id: 'filed', folderId: 'f-akten', tags: '|Akten|' }, { id: 'labelled', tags: '|INBOX|Akten|' },
+      { id: 'member', folderId: 'f-members', tags: '|INBOX.Members|' },
+    ]);
+    box.storage.getLabels.mockResolvedValue([
+      { id: 'l1', name: 'Akten', serverFolders: [{ id: 'f-akten', path: 'Akten' }] },
+      { id: 'l2', name: 'Members', serverFolders: [{ id: 'f-members', path: 'INBOX.Members' }] },
+    ] as never);
+    expect(await labelAgentEmails(box.target, ['filed', 'labelled'], 'akten', false)).toEqual({ appliedIds: ['labelled'], queuedIds: [], failedIds: ['filed'] });
+    expect([box.emails.get('filed')!.tags, box.emails.get('labelled')!.tags]).toEqual(['|Akten|', '|INBOX|']);
+    // In its folder is under the label: nothing to put on, and Undo of that takes nothing off.
+    expect(await setEmailLabel(box.storage, 'member', 'Members', true)).toBe('unchanged');
+    expect(await setEmailLabel(box.storage, 'member', 'Members', false)).toBe('filed');
+    expect(box.emails.get('member')!.tags).toBe('|INBOX.Members|');
+  });
+
+  // Breaks: labels that cannot be read count as none, and the label comes off the mail in its folder.
+  it('changes nothing while the labels cannot be read', async () => {
+    const box = store([{ id: 'filed', folderId: 'f-akten', tags: '|Akten|' }]);
+    box.storage.getLabels.mockRejectedValue(new Error('database is locked'));
+    await expect(setEmailLabel(box.storage, 'filed', 'Akten', false)).rejects.toThrow();
+    expect(box.emails.get('filed')!.tags).toBe('|Akten|');
+  });
+});
+
+// Breaks: undoing one change of the agent takes a label out of a filter the user made with it meanwhile, and switches the filter off.
+it('does not drop a label that a filter applies', async () => {
+  const box = store([], ['Work']);
+  box.storage.getFilterRules.mockResolvedValue([{ actions: [{ type: 'applyLabel', value: 'Work' }] }]);
+  await dropAgentLabel(box.target, 'Work');
+  expect(box.known.map(label => label.name)).toEqual(['Work']);
+  box.storage.getFilterRules.mockResolvedValue([{ actions: [{ type: 'applyLabel', value: 'Work B' }] }]);
+  await dropAgentLabel(box.target, 'Work');
+  expect(box.known).toEqual([]);
 });
 
 describe('snooze', () => {

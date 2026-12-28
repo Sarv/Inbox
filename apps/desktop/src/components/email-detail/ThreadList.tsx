@@ -13,30 +13,38 @@ import { useMemo, useState } from 'react';
 
 import { isSignatureDetectionEnabled } from '../../services/ai-service';
 import { useEmailStore } from '../../store/email-store';
-import { firstFlaggedEmailId } from '../../utils/email-security';
+import { filterFindings, firstFlaggedEmailId } from '../../utils/email-security';
 import { toForwardSource } from '../../utils/forward-quote';
-import { messageAccountOf, paneAccountOf } from '../../utils/pane-account';
+import { messageAccountOf, namedAccountOf, paneAccountOf } from '../../utils/pane-account';
 import { remoteImageFactsOf } from '../../utils/remote-images';
 import { toReplySource } from '../../utils/reply-source';
 import { useLinkRules } from '../../utils/security-rules';
+import { senderName } from '../../utils/thread-utils';
 import { useTrustedSenders } from '../../utils/trusted-senders';
 import { AttachmentChips } from '../attachment-viewer/AttachmentChips';
+import { previewText } from '../email-list/snippet-text';
 import { InlineForward } from '../InlineForward';
 import { InlineReply } from '../InlineReply';
 import { SandboxedEmailBody } from '../SandboxedEmailBody';
 
+import { BodyMissing, NoTextNotice } from './BodyNotices';
+import { CalendarInviteBanner } from './CalendarInviteBanner';
 import { DuplicateCopiesBadge } from './DuplicateCopiesBadge';
 import { buildEmailMenuHandlers, buildReplyHandlers } from './email-menu-handlers';
 import { EmailHeaderDetails } from './EmailHeaderDetails';
 import { EmailMenu } from './EmailMenu';
+import { withoutLoneDelimiter } from './lone-delimiter';
+import { MessageDate } from './MessageDate';
 import { PgpMessageView } from './PgpMessageView';
 import { clearAfterTrust, PhishingWarningBanner } from './PhishingWarningBanner';
+import { PlainTextBody } from './PlainTextBody';
 import { ReplyActionsBar } from './ReplyActionsBar';
 import { SecurityIndicator } from './SecurityIndicator';
 import { SenderAvatar } from './SenderAvatar';
 import type { EmailDetailContext } from './types';
-import { formatRelativeDate, hasLoadedBody, stripQuotedContentOf, stripSignatureFromHtmlOf, parseAttachments } from './utils';
+import { carriesInvitation, hasLoadedBody, hasNoText, NO_TEXT_NOTICE, stripQuotedContentOf, stripSignatureOf, parseAttachments } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
+import './message-head.css';
 
 
 interface ThreadListProps {
@@ -53,9 +61,11 @@ export function ThreadList({ ctx }: ThreadListProps) {
     showSignatures,
     showInlineReply,
     inlineReplyMode,
+    inlineReplyOpenedItself,
     replyingToEmail,
     inlineReplyDraft,
     loadingBodies,
+    failedBodies,
     handleCloseInlineReply,
     showInlineForward,
     forwardingEmail,
@@ -65,7 +75,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
     toggleFullContent,
     toggleSignature,
     markAsStarred,
-    fetchEmailBody,
+    retryBody,
     setInlineReplyMode,
     // The thread transcript for reply polish — built once in useEmailDetail,
     // the same one the card and the chat hand their composers.
@@ -75,6 +85,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
   // the rows): whose trust lists decide each message's shield, warning and
   // remote images, and where "Trust this sender" / "Load images" are saved.
   const paneAccountId = useEmailStore(paneAccountOf);
+  const activeAccountId = useEmailStore((s) => s.activeAccountId);
 
   // Per-reply "Show details" toggle (full From/To/Cc/Date/Subject header).
   const [detailsOpen, setDetailsOpen] = useState<Set<string>>(new Set());
@@ -113,6 +124,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
         .sort(compareConversationOrder)
         .map((email) => {
           const isExpanded = expandedThreads.has(email.id);
+          const ownAccountId = namedAccountOf(email, paneAccountId, activeAccountId);
           const threadAttachments = parseAttachments(email.attachmentNames, email.attachmentSizes)
             .map((a) => ({ name: a.name, size: a.size != null ? prettyBytes(a.size) : 'Unknown' }));
 
@@ -142,11 +154,11 @@ export function ThreadList({ ctx }: ThreadListProps) {
                   />
                 </div>
                 <div
-                  className="flex-1 min-w-0 cursor-pointer"
+                  className="message-head flex-1 min-w-0 cursor-pointer"
                   onClick={() => toggleThread(email.id)}
                 >
-                  <div className="flex items-start justify-between gap-2 mb-1">
-                    <div className="min-w-0">
+                  <div className="message-head-row gap-x-2 mb-1">
+                    <div className="message-head-sender">
                       {/* The shield is PER MESSAGE, on every reply — not only on
                           the anchor card above. A thread is a list of separately
                           authenticated messages: the opener can pass DMARC while
@@ -157,19 +169,23 @@ export function ThreadList({ ctx }: ThreadListProps) {
                           the shield is a level with its evidence on hover, which
                           is why every message gets one. */}
                       <div className="font-semibold text-sm text-foreground flex items-center gap-1.5">
-                        <span className="truncate">{email.fromName || email.fromAddress}</span>
-                        <VerifiedBadge email={email.fromAddress} authStatus={email.authStatus} />
-                        <SecurityIndicator
-                          emailId={email.id}
-                          accountId={messageAccountOf(email, paneAccountId)}
-                          fromName={email.fromName}
-                          fromAddress={email.fromAddress}
-                          authStatus={email.authStatus}
-                          spamScore={email.spamScore}
-                          spamReasons={email.spamReasons}
-                          html={email.rawBody}
-                          bodyLoaded={hasLoadedBody(email)}
-                        />
+                        <span className="truncate">{senderName(email)}</span>
+                        {/* Signs to look at: a click on one does not close the message. */}
+                        <span className="inline-flex flex-shrink-0 items-center gap-1.5 cursor-default" onClick={(e) => e.stopPropagation()}>
+                          <VerifiedBadge email={email.fromAddress} authStatus={email.authStatus} />
+                          <SecurityIndicator
+                            emailId={email.id}
+                            accountId={messageAccountOf(email, paneAccountId)}
+                            fromName={email.fromName}
+                            fromAddress={email.fromAddress}
+                            authStatus={email.authStatus}
+                            spamScore={email.spamScore}
+                            spamReasons={email.spamReasons}
+                            spamUserVerdict={email.spamUserVerdict}
+                            html={email.rawBody}
+                            bodyLoaded={hasLoadedBody(email)}
+                          />
+                        </span>
                       </div>
                       {email.fromName && (
                         <div className="text-sm text-muted-foreground truncate">
@@ -177,12 +193,12 @@ export function ThreadList({ ctx }: ThreadListProps) {
                         </div>
                       )}
                     </div>
-                    <div className="text-xs text-muted-foreground flex-shrink-0 flex items-center gap-2">
+                    <div className="message-head-facts text-xs text-muted-foreground flex items-center gap-2">
                       <DuplicateCopiesBadge duplicates={duplicatesByEmailId.get(email.id) || []} />
                       {email.hasAttachments && (
                         <Paperclip className="h-3.5 w-3.5" />
                       )}
-                      {formatRelativeDate(email.date)}
+                      <MessageDate date={email.date} className="cursor-default" />
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
@@ -198,7 +214,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
                   </div>
                   {!isExpanded && (
                     <div className="text-sm text-muted-foreground truncate">
-                      {email.cleanBody?.substring(0, 100) || '(no content)'}
+                      {previewText(email.cleanBody, 100) || (hasNoText(email) ? NO_TEXT_NOTICE : '(no content)')}
                     </div>
                   )}
                   {isExpanded && (
@@ -246,15 +262,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
                 if (!hasBody) {
                   return (
                     <div className="border-t border-border p-4 bg-background/50">
-                      <div className="text-center py-4 text-muted-foreground text-sm">
-                        <p>No content available</p>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); fetchEmailBody(email.id); }}
-                          className="mt-2 px-2 py-1 text-xs bg-primary/10 hover:bg-primary/20 text-primary rounded transition-colors"
-                        >
-                          Retry loading
-                        </button>
-                      </div>
+                      <BodyMissing compact failed={failedBodies.has(email.id)} onRetry={() => retryBody(email.id)} />
                     </div>
                   );
                 }
@@ -268,11 +276,11 @@ export function ThreadList({ ctx }: ThreadListProps) {
 
                 const signatureEnabled = isSignatureDetectionEnabled();
                 const baseContent = showFull ? fullBody : contentWithoutQuotes;
-                const { newContent: contentWithoutSig, hasSignature } = (signatureEnabled && isHtml)
-                  ? stripSignatureFromHtmlOf(email.id, baseContent || '')
+                const { newContent: contentWithoutSig, hasSignature } = signatureEnabled
+                  ? stripSignatureOf(email.id, baseContent || '', isHtml)
                   : { newContent: baseContent || '', hasSignature: false };
 
-                const displayContent = (hasSignature && !showingSig) ? contentWithoutSig : baseContent;
+                const displayContent = withoutLoneDelimiter((hasSignature && !showingSig) ? contentWithoutSig : baseContent || '', isHtml);
 
                 return (
                   <div className="border-t border-border p-4 bg-background/50">
@@ -284,27 +292,33 @@ export function ThreadList({ ctx }: ThreadListProps) {
                         OFFENDING message that carries it: pinning it to the
                         oldest mail once hid a newly arrived spoof entirely
                         (see firstFlaggedEmailId). */}
-                    {email.id === firstFlaggedId && (
-                      <PhishingWarningBanner
+                    <PhishingWarningBanner
+                      showWarning={email.id === firstFlaggedId}
+                      emailId={email.id}
+                      accountId={messageAccountOf(email, paneAccountId) ?? undefined}
+                      onTrusted={() => clearAfterTrust(ctx, email.id, messageAccountOf(email, paneAccountId) ?? undefined)}
+                      fromName={email.fromName}
+                      fromAddress={email.fromAddress}
+                      authStatus={email.authStatus}
+                      {...filterFindings(email)}
+                      html={email.rawBody}
+                    />
+                    {carriesInvitation(email) && (
+                      <CalendarInviteBanner
                         emailId={email.id}
-                        accountId={messageAccountOf(email, paneAccountId) ?? undefined}
-                        onTrusted={() => clearAfterTrust(ctx, email.id, messageAccountOf(email, paneAccountId) ?? undefined)}
-                        fromName={email.fromName}
-                        fromAddress={email.fromAddress}
-                        authStatus={email.authStatus}
-                        spamScore={email.spamScore}
-                        spamReasons={email.spamReasons}
-                        html={email.rawBody}
+                        accountId={ownAccountId}
+                        calendarIcs={email.calendarIcs}
+                        calendarAdded={email.calendarAdded}
                       />
                     )}
                     <PgpMessageView email={email} paneAccountId={paneAccountId}>
                     <div className="max-w-none">
-                      {isHtml ? (
+                      {hasNoText(email) ? (
+                        <NoTextNotice />
+                      ) : isHtml ? (
                         <SandboxedEmailBody key={`${(displayContent || '').length}:${(displayContent || '').slice(0, 32)}`} html={displayContent || '(no content)'} remoteImagesFrom={remoteImageFactsOf(email, paneAccountId)} />
                       ) : (
-                        <div className="whitespace-pre-wrap font-sans text-foreground leading-relaxed">
-                          {displayContent || '(no content)'}
-                        </div>
+                        <PlainTextBody text={displayContent || '(no content)'} />
                       )}
                     </div>
                     </PgpMessageView>
@@ -334,7 +348,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
                       <div className="mt-4 pt-3 border-t border-border">
                         <AttachmentChips
                           emailId={email.id}
-                          accountId={(email as any).accountId}
+                          accountId={ownAccountId}
                           attachments={threadAttachments}
                           size="sm"
                           stopPropagation
@@ -363,6 +377,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
                   onClose={handleCloseInlineReply}
                   onModeChange={setInlineReplyMode}
                   embedded={true}
+                  openedItself={inlineReplyOpenedItself}
                   draft={inlineReplyDraft}
                   threadContext={polishThreadContext || undefined}
                 />

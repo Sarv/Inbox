@@ -31,6 +31,7 @@ vi.mock('../../../../electron/services/focus-status', () => ({
 }));
 
 import { registerNotificationHandlers } from '../../../../electron/ipc/notification-handlers';
+import { showsInAppNotices } from '../../../../electron/services/in-app-notices';
 
 const test = () => h.handlers.get('notifications:test')!;
 const setConfig = () => h.handlers.get('notifications:setConfig')!;
@@ -43,6 +44,18 @@ beforeEach(() => {
   h.focusDepsHome.length = 0;
   h.logged.length = 0;
   registerNotificationHandlers();
+});
+
+// Breaks: main never learns that the page shows notices, and keeps every in-app reminder for ever.
+it('notifications:inAppListening is noted for the page that said it', () => {
+  const contents = { on: vi.fn(), isLoadingMainFrame: () => false };
+  const window = { isDestroyed: () => false, webContents: contents } as never;
+  const say = (on: unknown) => h.handlers.get('notifications:inAppListening')!({ sender: contents }, on);
+  expect(showsInAppNotices(window)).toBe(false);
+  say(true); expect(showsInAppNotices(window)).toBe(true);
+  say(false); expect(showsInAppNotices(window)).toBe(false);
+  say('yes'); expect(showsInAppNotices(window)).toBe(false);
+  expect(showsInAppNotices(null)).toBe(false);
 });
 
 describe('notifications:test', () => {

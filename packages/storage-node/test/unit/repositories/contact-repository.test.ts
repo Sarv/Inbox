@@ -405,15 +405,13 @@ describe('ContactRepository — listing, filtering and sorting', () => {
     expect(await repo.getCount()).toBe(4);
   });
 
-  it('documents that LIKE metacharacters in a search term still act as wildcards', async () => {
-    // Current behaviour: the term is wrapped in %…% and passed to LIKE with no
-    // ESCAPE clause, so `_` matches any single char. Recorded so a future
-    // escaping fix is a deliberate change, not an accident.
-    const underscore = await repo.getAll({ limit: 50, offset: 0, search: 'z_e@' });
-    expect(underscore.map((c) => c.email)).toEqual(['zoe@corp.io']);
-
-    const everything = await repo.getAll({ limit: 50, offset: 0, search: '%' });
-    expect(everything).toHaveLength(3);
+  // Breaks: "first_last" finds everybody with any letter in that place, and
+  // "50%" finds the whole address book.
+  it('takes _ , % and a backslash in a search as the characters they are', async () => {
+    await repo.upsert({ email: 'a_b@corp.io', name: '100% Cotton \\ Co' });
+    const found = async (search: string) => (await repo.getAll({ limit: 50, offset: 0, search })).map((c) => c.email);
+    expect(await found('z_e@')).toEqual([]);
+    for (const search of ['a_b', '100%', '\\']) expect(await found(search)).toEqual(['a_b@corp.io']);
   });
 
   it('matches NULL-typed contacts when filtering by "unknown" so a fresh address book is not empty', async () => {

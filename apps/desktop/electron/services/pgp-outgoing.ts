@@ -88,9 +88,15 @@ export function pgpOutgoingTransform(keyring: OutgoingKeyring, options: Outgoing
       if (!encrypt) return await signOutgoingMime(withHeaderRaw, signingKeys);
 
       const recipients = parseAddresses(context.recipients.join(', '));
-      const { keys, missing } = await keyring.encryptionKeysFor(from, recipients);
-      if (missing.length > 0) throw new PgpSendRefusal('no-recipient-key');
-      return await encryptOutgoingMime(withHeaderRaw, { encryptionKeys: keys, signingKeys });
+      const inBcc = new Set(parseAddresses((context.hiddenRecipients ?? []).join(', ')));
+      // Bcc people apart: their keys are not named in the message the others get.
+      const shown = await keyring.encryptionKeysFor(from, recipients.filter((address) => !inBcc.has(address)));
+      const hidden = inBcc.size > 0 ? await keyring.encryptionKeysFor(from, [...inBcc]) : { keys: [], missing: [] };
+      if (shown.missing.length + hidden.missing.length > 0) throw new PgpSendRefusal('no-recipient-key');
+      const named = new Set(shown.keys.map((key) => key.getFingerprint()));
+      return await encryptOutgoingMime(withHeaderRaw, {
+        encryptionKeys: shown.keys, hiddenKeys: hidden.keys.filter((key) => !named.has(key.getFingerprint())), signingKeys,
+      });
     } catch (error) {
       // A recipient or sender without a key, an unreadable keyring, an
       // openpgp failure: one sentence for all of them. None clears up by

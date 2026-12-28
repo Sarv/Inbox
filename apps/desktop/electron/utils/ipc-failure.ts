@@ -29,11 +29,12 @@
 import {
   createLogger,
   errorDiagnostic,
-  failureCause,
   isAttachmentSizeLimitError,
   isAuthError,
   isAuthTokenError,
   isCertificateUntrustedError,
+  isChromiumNetError,
+  isConnectTimeoutError,
   isConnectionError,
   isConnectionRefusedError,
   isNetworkTimeoutError,
@@ -90,9 +91,6 @@ function isTokenDestinationRefused(error: unknown): boolean {
   return (oauthTokenErrorOf(error) as { code?: unknown } | undefined)?.code === 'TOKEN_DESTINATION_REFUSED';
 }
 
-/** Chromium's `net::ERR_…` (Electron's `net.fetch`): `failureCause` reads only that token. */
-const isChromiumNetError = (error: unknown): boolean => failureCause(error).startsWith('net::ERR_');
-
 /**
  * The recognised failures, in the order they are tried. The codes are
  * FAILURE_CODES' own strings (the type checks each against FailureCode).
@@ -111,7 +109,8 @@ const CLASSIFIERS: ReadonlyArray<readonly [ClassifiedCode, (error: unknown) => b
   ['AUTH_REFUSED', (error) => isAuthError(error) || (oauthTokenErrorOf(error) === undefined && isAuthTokenError(error))],
   ['ATTACHMENT_SIZE_LIMIT', (error) => isAttachmentSizeLimitError(error)],
   ['RATE_LIMITED', (error) => isRateLimited(error) || isQuotaError(error)],
-  ['NETWORK_TIMEOUT', (error) => isNetworkTimeoutError(error)],
+  // nodemailer says ETIMEDOUT in the code alone ("Greeting never received").
+  ['NETWORK_TIMEOUT', (error) => isNetworkTimeoutError(error) || errorDiagnostic(error).code === 'ETIMEDOUT'],
   ['CONNECTION_REFUSED', (error) => isConnectionRefusedError(error)],
   ['NETWORK_UNREACHABLE', (error) => isConnectionError(error) || isChromiumNetError(error)],
 ];
@@ -185,6 +184,56 @@ export function ipcFailureAnswer<E extends IpcFailureExtra = Record<never, never
 function answerFor<E extends IpcFailureExtra>({ message, code }: PublicFailure, extra?: E): IpcFailureAnswer<E> {
   return { success: false, error: message, ...(code ? { code } : {}), ...extra } as IpcFailureAnswer<E>;
 }
+
+/**
+ * What a connect with settings the user has just typed says when the server
+ * name, the port or the security is what is wrong: "check your internet
+ * connection" (or the password) sent them looking in the wrong place.
+ */
+export const ACCOUNT_FORM_MESSAGES = Object.freeze({
+  nameNotFound: 'No server has this name. Check the server name.',
+  noAnswer: 'Nothing answered on this port. Check the port.',
+  noGreeting: 'The server did not answer on this port. Check the port and the security setting.',
+  notTls: 'This port does not use SSL/TLS. Try STARTTLS or another port.',
+});
+
+/** Which of {@link ACCOUNT_FORM_MESSAGES} says it, or null when none does. */
+function accountFormMessage(error: unknown, offline: boolean): string | null {
+  if (!(error instanceof Error)) return null;
+  // Node's TLS client, given a plain-text greeting (OpenSSL and BoringSSL spell it differently).
+  if (/wrong[ _]version[ _]number/i.test(error.message)) return ACCOUNT_FORM_MESSAGES.notTls;
+  // With no network no name is found and nothing answers: that is not the form's fault.
+  if (offline) return null;
+  if (/\bENOTFOUND\b/.test(error.message)) return ACCOUNT_FORM_MESSAGES.nameNotFound;
+  // The connect phase only (ImapFlow's and nodemailer's own timers): a sign-in
+  // that takes too long was answered on that port.
+  const timer = (error as { timeoutType?: unknown }).timeoutType;
+  if (timer === 'GREETING_TIMEOUT') return ACCOUNT_FORM_MESSAGES.noGreeting;
+  if (timer === 'CONNECT_TIMEOUT') return ACCOUNT_FORM_MESSAGES.noAnswer;
+  if (!isConnectTimeoutError(error) || /upgrade/i.test(error.message)) return null;
+  return /greeting/i.test(error.message) ? ACCOUNT_FORM_MESSAGES.noGreeting : ACCOUNT_FORM_MESSAGES.noAnswer;
+}
+
+/**
+ * {@link ipcFailureAnswer} for a connect made with settings the user typed: the
+ * same codes, with a sentence that names the setting to check. `offline` is
+ * whether this computer has no network at all (`looksOffline`). Not for an
+ * account that has worked with these settings: there the server is down.
+ */
+export function accountFormFailureAnswer<E extends IpcFailureExtra = Record<never, never>>(
+  error: unknown,
+  fallback: string,
+  offline: boolean,
+  extra?: E,
+): IpcFailureAnswer<E> {
+  const failure = publicFailure(error, fallback);
+  // A refusal of our own, a certificate or a wrong password is never a wrong port.
+  const settled = failure.source === 'user-facing' || (failure.source === 'classified' && !NETWORK_CODES.has(failure.code));
+  const message = settled ? null : accountFormMessage(error, offline);
+  return answerFor(message ? { ...failure, message } : failure, extra);
+}
+
+const NETWORK_CODES: ReadonlySet<string | undefined> = new Set<ClassifiedCode>(['NETWORK_TIMEOUT', 'NETWORK_UNREACHABLE']);
 
 /**
  * Log a handler's failure (ONE line: `context` and `errorDiagnostic(error)`,

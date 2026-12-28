@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { stripSignatureFromHtml, stripSignatureFromHtmlOf } from '../../../../../src/components/email-detail/utils';
+import { stripSignatureFromHtml, stripSignatureFromHtmlOf, stripSignatureOf } from '../../../../../src/components/email-detail/utils';
 
 /**
  * `stripSignatureFromHtml` runs while the thread and the email card RENDER, for
@@ -88,5 +88,14 @@ describe('stripSignatureFromHtmlOf — once per message body', () => {
   it('gives exactly what stripSignatureFromHtml gives', () => {
     expect(stripSignatureFromHtmlOf('sig-same', SIGNED)).toEqual(stripSignatureFromHtml(SIGNED));
     expect(stripSignatureFromHtmlOf('sig-same', '<p>plain</p>')).toEqual(stripSignatureFromHtml('<p>plain</p>'));
+  });
+});
+
+describe('stripSignatureOf', () => {
+  // Breaks: a plain-text mail is read as HTML (its "<" and line breaks go), or HTML as plain text.
+  it('reads each body as what it is', () => {
+    expect(stripSignatureOf('text', 'a < b\n-- \nAnn', false)).toEqual({ newContent: 'a < b', hasSignature: true });
+    expect(stripSignatureOf('html', '<p>Hello</p><div class="gmail_signature">Ann</div>', true)).toEqual({ newContent: '<p>Hello</p>', hasSignature: true });
+    expect(stripSignatureOf('none', 'Hello', false)).toEqual({ newContent: 'Hello', hasSignature: false });
   });
 });

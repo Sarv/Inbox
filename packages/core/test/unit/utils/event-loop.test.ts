@@ -5,6 +5,8 @@ import {
   type PacerOptions,
   createLoopYielder,
   createPacer,
+  createTurnQueue,
+  runSteps,
   sleep,
   yieldToEventLoop,
 } from '../../../src/utils/event-loop';
@@ -213,5 +215,73 @@ describe('sleep', () => {
     const start = Date.now();
     await sleep(15);
     expect(Date.now() - start).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe('createTurnQueue', () => {
+  // Breaks: large mails that arrive together are read and stored in one go again, and the
+  // whole app stands still for about a second.
+  it('lets one caller continue per turn, in the order they asked', async () => {
+    const log: string[] = [];
+    const nextTurn = createTurnQueue();
+    const callers = ['a', 'b', 'c'].map((name) => nextTurn().then(() => {
+      log.push(name);
+      setImmediate(() => log.push(`others after ${name}`));
+    }));
+    expect(log).toEqual([]);
+    await Promise.all(callers);
+    expect(log).toEqual(['a', 'others after a', 'b', 'others after b', 'c']);
+  });
+
+  // Breaks: a text that arrives alone, later, is never read.
+  it('gives a turn to a caller who comes when nobody waits', async () => {
+    const yieldFn = vi.fn(async () => {});
+    const nextTurn = createTurnQueue(yieldFn);
+    await nextTurn();
+    await nextTurn();
+    expect(yieldFn).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('runSteps', () => {
+  function* pass(log: string[]): Generator<void, string> {
+    log.push('a');
+    yield;
+    log.push('b');
+    yield;
+    log.push('c');
+    return 'done';
+  }
+
+  // Breaks: a whole-mailbox pass runs in one go, and the app stands still for it.
+  it('gives everything else a turn between two steps, and answers the result', async () => {
+    const log: string[] = [];
+    const running = runSteps(pass(log));
+    expect(log).toEqual(['a']);
+    setImmediate(() => log.push('other work'));
+    expect(await running).toBe('done');
+    expect(log.indexOf('other work')).toBeLessThan(log.indexOf('c'));
+  });
+
+  it('waits for the pause it is given', async () => {
+    const log: string[] = [];
+    await runSteps(pass(log), { pause: async () => { log.push('rest'); } });
+    expect(log).toEqual(['a', 'rest', 'b', 'rest', 'c']);
+  });
+
+  // Breaks: a pass stopped at quit goes on reading a closed database, or is
+  // taken for a finished one.
+  it('ends at the pause where it was stopped, with no result', async () => {
+    const log: string[] = [];
+    let stop = false;
+    const steps = runSteps(pass(log), { pause: async () => { stop = log.includes('b'); }, stopped: () => stop });
+    expect(await steps).toBeUndefined();
+    expect(log).toEqual(['a', 'b']);
+  });
+
+  it('passes on what a step throws', async () => {
+    // eslint-disable-next-line require-yield
+    const broken = (function* (): Generator<void, void> { throw new Error('busy'); })();
+    await expect(runSteps(broken)).rejects.toThrow('busy');
   });
 });

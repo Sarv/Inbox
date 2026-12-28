@@ -107,6 +107,24 @@ describe('resolveThreadId — subject fallback merges branching group threads', 
     expect(r.via).toBe('unchanged'); // shares only the owner → 1 → not strong, not directional
   });
 
+  // Breaks (LT-064): two conversations of the user's own become one, because a message they
+  // sent keeps the names beside the addresses, and both name a person called Singh.
+  it('does NOT merge mail to two people of one surname, written "Singh, Neha"', () => {
+    const sentTo = (person: string, date: number) => ({ subject: 'Re: Monthly Invoice', from: OWNER, to: `"Singh, ${person}" <${person.toLowerCase()}@x.test>`, date });
+    addEmail(db, { thread: 't-neha', ...sentTo('Neha', 100 * DAY) });
+    const self = new Set([OWNER]);
+    const resolve = (person: string, date: number) => {
+      const { to, ...mail } = sentTo(person, date);
+      return resolveThreadId(db, {
+        id: 'new', messageId: '<new>', threadId: 't-own', subject: mail.subject, fromAddress: mail.from,
+        toAddress: to, ccAddress: null, date, inReplyTo: null, references: null,
+      }, { selfAddresses: self });
+    };
+    expect(resolve('Raj', 105 * DAY).via).toBe('unchanged');
+    // The same person is still found behind the name.
+    expect(resolve('Neha', 105 * DAY).threadId).toBe('t-neha');
+  });
+
   it('still merges a 2-party back-and-forth within 48h via directional overlap (unchanged)', () => {
     addEmail(db, { thread: 't-A', subject: 'Project Falcon status', from: 'alice@corp.com', to: OWNER, date: 100 * DAY });
     const r = resolveNew(db, { subject: 'Re: Project Falcon status', from: OWNER, to: 'alice@corp.com', date: 100 * DAY + 3600 });

@@ -10,6 +10,7 @@ const h = vi.hoisted(() => ({
   prepare: vi.fn(), secure: vi.fn(), resourcesPath: '/synthetic/resources',
   dependencies: null as null | { scanService(): unknown; prepareExtension(): Promise<void>; assertAuthorized(accountId: string): void; assertCredentialStorage(): void; openExternal(url: string): Promise<unknown> },
   oauth: { connect: vi.fn(), complete: vi.fn(), cancel: vi.fn() }, openExternal: vi.fn(),
+  readBlob: vi.fn(), setBlob: vi.fn(), blobs: new Map<string, Buffer>(),
 }));
 vi.mock('node:fs/promises', () => ({ readFile: h.readFile }));
 vi.mock('electron', () => ({ app: { get isPackaged() { return h.isPackaged; }, getAppPath: () => '/synthetic/Inbox/apps/desktop' }, shell: { openExternal: h.openExternal } }));
@@ -19,6 +20,7 @@ vi.mock('../../../../electron/shared', () => ({ getExtensionManager: () => h.man
 } : null }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => [{ id: 'account-a' }] }));
 vi.mock('../../../../electron/services/antivirus-desktop-backend', () => ({ prepareScannerCredentialStorage: h.secure }));
+vi.mock('../../../../electron/services/core-db', () => ({ readBlob: h.readBlob, setBlob: h.setBlob }));
 vi.mock('../../../../electron/services/antivirus-scan-service', () => ({ getAntivirusScanService: () => ({ getTrustedSetup: h.getSetup }) }));
 vi.mock('../../../../electron/services/antivirus-oauth-service', () => ({ SARV_SCANNER_EXTENSION_ID: 'clamav-scan', AntivirusOAuthService: class {
   constructor(dependencies: NonNullable<typeof h.dependencies>) { h.dependencies = dependencies; }
@@ -26,7 +28,7 @@ vi.mock('../../../../electron/services/antivirus-oauth-service', () => ({ SARV_S
 } }));
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { cancelSarvScannerOAuth, completeSarvScannerOAuth, connectSarvScannerOAuth, getOnboardingScannerSetup, prepareBundledAntivirusExtension } from '../../../../electron/services/antivirus-onboarding';
+import { cancelSarvScannerOAuth, completeSarvScannerOAuth, connectSarvScannerOAuth, getOnboardingScannerSetup, installDefaultAntivirusExtension, prepareBundledAntivirusExtension } from '../../../../electron/services/antivirus-onboarding';
 
 const manifest = { id: 'clamav-scan', main: 'index.js', permissions: ['ui:panel', 'security:scan-attachments', 'security:scan-body'] };
 
@@ -36,6 +38,9 @@ beforeEach(() => {
   h.install.mockResolvedValue({ id: 'clamav-scan' }); h.grant.mockResolvedValue(undefined); h.enable.mockResolvedValue(undefined); h.disable.mockResolvedValue(undefined);
   h.getSetup.mockResolvedValue({ configured: false, enabled: false, allowedAccountIds: [], allowBody: false });
   vi.stubEnv('VITE_DEV_SERVER_URL', undefined);
+  h.blobs.clear();
+  h.readBlob.mockImplementation((key: string) => h.blobs.get(key) ?? null);
+  h.setBlob.mockImplementation((key: string, value: Buffer) => { h.blobs.set(key, value); });
 });
 
 describe('optional trusted bundled scanner installation', () => {
@@ -159,5 +164,58 @@ describe('optional trusted bundled scanner installation', () => {
     h.active = true; h.installed = { grantedPermissions: [] }; expect(await getOnboardingScannerSetup()).toMatchObject({ enabled: false });
     h.getSetup.mockRejectedValue(new Error('Configuration unreadable'));
     await expect(getOnboardingScannerSetup()).rejects.toThrow(/unreadable/);
+  });
+});
+
+describe('the antivirus extension is on by default', () => {
+  // Breaks: a new profile (or one upgrading to this version) never gets the
+  // scanner, or gets it again on every launch after the user removed it.
+  it('installs and switches it on once per profile', async () => {
+    await installDefaultAntivirusExtension();
+    expect(h.install).toHaveBeenCalledWith(path.resolve('/synthetic/Inbox/extensions/clamav-scan'), ['ui:panel', 'security:scan-attachments']);
+    expect(h.enable).toHaveBeenCalledWith('clamav-scan');
+    expect(h.setBlob).toHaveBeenCalledTimes(1);
+    // The user removes it; the next launch leaves it removed.
+    await installDefaultAntivirusExtension();
+    expect(h.install).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: an existing user who switched the scanner off finds it on again
+  // after updating.
+  it('leaves an extension that is already there as it is', async () => {
+    h.installed = { grantedPermissions: ['ui:panel', 'security:scan-attachments'] }; h.active = false;
+    await installDefaultAntivirusExtension();
+    expect(h.install).not.toHaveBeenCalled();
+    expect(h.enable).not.toHaveBeenCalled();
+    expect(h.setBlob).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: a profile whose store cannot be read is taken for a first run, and
+  // the scanner is switched back on over the user's choice.
+  it('does nothing when it cannot tell whether this profile had it already', async () => {
+    h.readBlob.mockImplementation(() => { throw new Error('profile locked'); });
+    await installDefaultAntivirusExtension();
+    expect(h.install).not.toHaveBeenCalled();
+    expect(h.setBlob).not.toHaveBeenCalled();
+  });
+
+  // Breaks: one failed install (a missing bundled copy, a transient disk
+  // error) is remembered as done, and the profile never gets the scanner.
+  it('tries again on the next launch after a failed install', async () => {
+    h.readFile.mockRejectedValueOnce(new Error('ENOENT'));
+    await installDefaultAntivirusExtension();
+    expect(h.install).not.toHaveBeenCalled();
+    expect(h.setBlob).not.toHaveBeenCalled();
+    await installDefaultAntivirusExtension();
+    expect(h.install).toHaveBeenCalledTimes(1);
+    expect(h.setBlob).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: an install attempted before extensions are ready is marked done.
+  it('waits for the extension manager', async () => {
+    h.managerAvailable = false;
+    await installDefaultAntivirusExtension();
+    expect(h.readBlob).not.toHaveBeenCalled();
+    expect(h.setBlob).not.toHaveBeenCalled();
   });
 });

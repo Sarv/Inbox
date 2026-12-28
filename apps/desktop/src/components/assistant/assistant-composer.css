@@ -66,7 +66,7 @@
 .assistant-composer-send { background: hsl(var(--primary)); color: hsl(var(--primary-foreground)); }
 .assistant-composer-send:hover:not(:disabled) { background: hsl(var(--primary) / .9); }
 .assistant-composer-send:disabled { background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); cursor: default; }
-.assistant-composer-stop { border-color: hsl(var(--destructive) / .2); background: hsl(var(--destructive) / .06); color: hsl(var(--destructive)); }
+.assistant-composer-stop { border-color: hsl(var(--destructive) / .2); background: hsl(var(--destructive) / .06); color: hsl(var(--destructive-text)); }
 .assistant-composer-stop:hover:not(:disabled) { border-color: hsl(var(--destructive) / .35); background: hsl(var(--destructive) / .12); }
 .assistant-composer-stop:focus-visible { outline-color: hsl(var(--destructive)); }
 .assistant-composer-stop:disabled { cursor: wait; opacity: .65; }

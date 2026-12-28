@@ -2,6 +2,7 @@ import { BellRing, ChevronDown, Download, RotateCw } from 'lucide-react';
 import { useRef, useState } from 'react';
 
 import { useClickAway } from '../hooks/useClickAway';
+import { useEscapeToClose } from '../hooks/useEscapeToClose';
 import { useSendLaterDraft } from '../hooks/useSendLaterDrafts';
 import { useUpdater } from '../hooks/useUpdater';
 import { toEpochSeconds, updateReminderPresets } from '../utils/time-presets';
@@ -38,6 +39,7 @@ export function UpdateReadyBanner() {
   const { draft, update } = useSendLaterDraft();
 
   useClickAway(menuRef, menuOpen, () => setMenuOpen(false));
+  useEscapeToClose(menuOpen, () => setMenuOpen(false));
 
   if (!state?.banner || !state.version) return null;
 
@@ -47,9 +49,9 @@ export function UpdateReadyBanner() {
     // On success the app is already quitting; a false only comes back when
     // the staged update went away under the button.
     const started = await install();
-    if (!started) {
+    if (started !== true) {
       setRestarting(false);
-      setFailed(true);
+      setFailed(!started);
     }
   };
 
@@ -75,7 +77,7 @@ export function UpdateReadyBanner() {
               onClick={() => setMenuOpen((open) => !open)}
               disabled={restarting}
               aria-expanded={menuOpen}
-              aria-haspopup="menu"
+              aria-haspopup="dialog"
               className={SECONDARY_ACTION}
             >
               <BellRing className="h-3.5 w-3.5" />

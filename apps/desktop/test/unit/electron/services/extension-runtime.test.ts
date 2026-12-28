@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+import { getLogLevel, setLogLevel } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
@@ -898,23 +899,26 @@ describe('a flooding extension', () => {
 
   // Breaks: an extension's console.log(input) writes the mail it was handed (a
   // thread to summarise) into a release app.log, which runs at 'info' and so
-  // drops debug lines; or warnings and errors are hidden along with it.
-  it('writes console.log, console.info and console.debug lines at debug, warnings and errors at their own level', async () => {
+  // drops debug lines; or a warning or an error does (LT-054), or is not told of at all.
+  it('writes console lines at debug, and of warnings and errors only what they were at their own level', async () => {
     // The default, whatever the shell running the suite exports (an extension
     // author with SARV_DEBUG_EXTENSIONS=1 set would otherwise see this fail).
     vi.stubEnv('SARV_DEBUG_EXTENSIONS', '');
     const SENTINEL = 'SENTINEL-thread-about-Jane-payslip';
     const { contents } = await startChannel();
+    const runAt = getLogLevel();
+    setLogLevel('info'); // as a release does
     for (const level of ['info', 'debug', 'verbose']) contents.emit('console-message', { level, message: `${level} ${SENTINEL}` });
     contents.emit('console-message', { level: 'warning', message: 'careful' });
     contents.emit('console-message', { level: 'error', message: 'refused by CSP' });
+    setLogLevel(runAt);
 
     expect(h.records.filter((record) => record.line.startsWith('[Extension:demo]'))).toEqual([
       { level: 'debug', line: `[Extension:demo] info ${SENTINEL}` },
       { level: 'debug', line: `[Extension:demo] debug ${SENTINEL}` },
       { level: 'debug', line: `[Extension:demo] verbose ${SENTINEL}` },
-      { level: 'warn', line: '[Extension:demo] careful' },
-      { level: 'error', line: '[Extension:demo] refused by CSP' },
+      { level: 'warn', line: expect.stringMatching(/^\[Extension:demo\] A warning \(7 characters\)/) },
+      { level: 'error', line: expect.stringMatching(/^\[Extension:demo\] An error \(14 characters\)/) },
     ]);
   });
 

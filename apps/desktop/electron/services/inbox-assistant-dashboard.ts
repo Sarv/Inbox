@@ -4,6 +4,8 @@ import type { InboxAssistantAccount, InboxAssistantDashboard, InboxAssistantSour
 import type { LocalCalendarPreferences, LocalCalendarRange, LocalCalendarSnapshot } from '../../src/types/local-calendar';
 import { addLocalDays, dateInTimeZone, startOfLocalDate } from '../../src/utils/local-calendar';
 
+import { getsOlderMail } from './older-mail-folders';
+
 interface DashboardStorage {
   getFolders(): Promise<FolderRecord[]>;
   searchEmailsCount(query: SearchQuery): Promise<number>;
@@ -24,7 +26,7 @@ export interface InboxAssistantDashboardDeps {
 const ITEM_LIMIT = 5;
 const REPLY_SCAN_LIMIT = 50;
 const FOLLOW_UP_LIMIT = 500;
-const MAILBOX: SearchQuery = { query: '', scope: 'mailbox', collapseThreads: true };
+const MAILBOX: SearchQuery = { query: '', scope: 'mailbox', collapseThreads: true, listed: true };
 
 function selectedAccounts(value: unknown, registered: InboxAssistantAccount[]): InboxAssistantAccount[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -86,7 +88,7 @@ export async function buildInboxAssistantDashboard(value: unknown, deps: InboxAs
         storage.searchEmailsCount({ ...MAILBOX, aiCategory: 'needs_response' }),
         // One row limit bounds bytes even for conversations with many members.
         // Deduplicate locally; the independent count remains conversation-based.
-        storage.searchEmails({ query: '', scope: 'mailbox', aiCategory: 'needs_response', headersOnly: true, limit: REPLY_SCAN_LIMIT, sortBy: 'date', sortOrder: 'desc' }),
+        storage.searchEmails({ query: '', scope: 'mailbox', listed: true, aiCategory: 'needs_response', headersOnly: true, limit: REPLY_SCAN_LIMIT, sortBy: 'date', sortOrder: 'desc' }),
         storage.listOpenFollowUps(FOLLOW_UP_LIMIT),
       ]);
       const byThread = new Map<string, InboxAssistantSource>();
@@ -96,7 +98,7 @@ export async function buildInboxAssistantDashboard(value: unknown, deps: InboxAs
       }
       const replySources = [...byThread.values()];
       const due = reminders.filter(item => (item.status === 'pending' || item.status === 'due') && item.dueAt * 1000 <= now);
-      const syncIncomplete = folders.some(folder => folder.backfillComplete === false
+      const syncIncomplete = folders.filter(getsOlderMail).some(folder => folder.backfillComplete === false
         || (folder.serverMessageCount !== undefined && folder.serverMessageCount > folder.totalCount));
       return {
         account, status: 'ready' as const, unread: validCount(unread), uncategorized: validCount(uncategorized), needsReply: validCount(needsReply),

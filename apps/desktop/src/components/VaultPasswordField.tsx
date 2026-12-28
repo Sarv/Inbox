@@ -1,5 +1,5 @@
 import { Eye, EyeOff } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 
 import { useSecureStorageStatus } from '../hooks/useSecureStorageStatus';
 import { credentialStoreProtection } from '../utils/secure-storage-status';
@@ -20,6 +20,13 @@ interface VaultPasswordFieldProps {
   required?: boolean;
   inputClassName?: string;
   autoFocus?: boolean;
+  /** Told whether a password is saved for this account, once known and whenever it changes. */
+  onStored?: (stored: boolean) => void;
+  /**
+   * Why the saved password cannot be used for what the form holds now (another
+   * server): shown instead of "leave blank to keep it", and the field is required.
+   */
+  savedUnusable?: string;
 }
 
 /**
@@ -46,6 +53,8 @@ export function VaultPasswordField({
   required,
   inputClassName,
   autoFocus,
+  onStored,
+  savedUnusable,
 }: VaultPasswordFieldProps) {
   const { status } = useSecureStorageStatus();
   const savedProtection = credentialStoreProtection(status, 'credentials');
@@ -67,6 +76,9 @@ export function VaultPasswordField({
     })();
     return () => { cancelled = true; };
   }, [accountId, kind]);
+
+  const reportStored = useEffectEvent((stored: boolean) => onStored?.(stored));
+  useEffect(() => { reportStored(hasStored); }, [hasStored]);
 
   const isEditing = hasStored;
   const needsReveal = isEditing && !revealed && !value;
@@ -111,7 +123,7 @@ export function VaultPasswordField({
           value={value}
           onChange={(e) => { onChange(e.target.value); if (msg) setMsg(null); }}
           placeholder="••••••••"
-          required={required ?? !hasStored}
+          required={required ?? (!hasStored || !!savedUnusable)}
           autoFocus={autoFocus}
           className={`${inputCls} pr-10`}
         />
@@ -129,7 +141,7 @@ export function VaultPasswordField({
       {(isEditing || firstTimeHint) && (
         <p className="mt-1 text-xs text-muted-foreground">
           {isEditing
-            ? `${savedLabel} — click the eye to view it (asks for ${authentication}), or leave blank to keep it. Change only what actually changed.`
+            ? savedUnusable ?? `${savedLabel} — click the eye to view it (asks for ${authentication}), or leave blank to keep it. Change only what actually changed.`
             : firstTimeHint}
         </p>
       )}

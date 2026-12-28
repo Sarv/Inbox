@@ -75,6 +75,44 @@ beforeEach(() => {
 afterEach(() => { cleanup(); document.body.innerHTML = ''; vi.useRealTimers(); });
 
 describe('AI onboarding', () => {
+  // Breaks: a wrong address or a key without credit is answered at the top of the long form,
+  // out of sight, and the button at the bottom seems to do nothing (LT-042).
+  it('shows a failure right above the pressed button and scrolls it into view', async () => {
+    const scrolled = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+    try {
+      vi.mocked(checkAIConnection).mockRejectedValueOnce(new Error('Could not reach that address.'));
+      const view = render(<Harness />);
+      await configureOpenAI(view);
+      const atConnection = view.find('[role="alert"]')!;
+      expect(atConnection.textContent).toBe('Could not reach that address.');
+      expect(atConnection.nextElementSibling).toBe(button(view, 'Check connection'));
+      expect(scrolled.mock.instances).toEqual([atConnection]);
+
+      fire(button(view, 'Check connection'), 'click'); await settle();
+      expect(view.find('[role="alert"]')).toBeNull();
+      vi.mocked(testProvider).mockResolvedValueOnce({ success: false, message: 'This key has no credit.' });
+      selectModel(view); toggle(view.find('input[type="checkbox"]'));
+      fire(button(view, 'Test model and enable AI'), 'click'); await settle();
+      const atModel = view.find('[role="alert"]')!;
+      expect(atModel.textContent).toBe('This key has no credit.');
+      expect(atModel.nextElementSibling).toBe(button(view, 'Test model and enable AI'));
+      expect(scrolled.mock.instances).toEqual([atConnection, atModel]);
+      expect(scrolled).toHaveBeenLastCalledWith({ block: 'nearest' });
+    } finally {
+      scrolled.mockRestore();
+    }
+  });
+
+  // Breaks: a Sarv sign-in that failed says so away from its button.
+  it('shows a failed Sarv sign-in right above its button', async () => {
+    startFlow.mockResolvedValueOnce({ success: false });
+    vi.mocked(loadSarvAIConnection).mockRejectedValueOnce(new Error('No Sarv session.'));
+    const view = render(<Harness />);
+    fire(button(view, 'Sarv AI'), 'click'); await settle();
+    fire(button(view, 'Sign in with Sarv'), 'click'); await settle();
+    expect(view.find('[role="alert"]')!.nextElementSibling).toBe(button(view, 'Sign in with Sarv'));
+  });
+
   // Choosing a provider must advance immediately without a second Continue.
   it('moves to provider-specific connection settings on selection', () => {
     const view = render(<Harness />);
@@ -101,6 +139,18 @@ describe('AI onboarding', () => {
     expect(testProvider).toHaveBeenCalledWith(expect.objectContaining({ model: 'demo-model', apiKey: 'synthetic-test-key' }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(setAiConsent).toHaveBeenLastCalledWith('granted');
     expect(onComplete).toHaveBeenLastCalledWith({ enabled: true, providerName: 'OpenAI', modelName: 'Demo model' });
+  });
+
+  // Breaks: "Test model and save provider" stays grey and nothing says what is
+  // still missing.
+  it('says what the grey button is waiting for', async () => {
+    const view = render(<Harness />);
+    await configureOpenAI(view);
+    expect(view.container.textContent).toContain('To continue, choose a model.');
+    selectModel(view);
+    expect(view.container.textContent).toContain('To continue, tick “Allow AI to process my email”.');
+    toggle(view.find('input[type="checkbox"]'));
+    expect(view.container.textContent).not.toContain('To continue,');
   });
 
   // CASA I-7: the consent the user ticks says what actually happens. Breaks:
@@ -484,10 +534,15 @@ describe('AI onboarding', () => {
 
   // Failed async code can throw a non-Error; onboarding still needs a useful message.
   it('shows a generic error for an unexpected connection failure', async () => {
-    vi.mocked(checkAIConnection).mockRejectedValueOnce(null);
+    vi.mocked(checkAIConnection).mockRejectedValueOnce(null).mockRejectedValueOnce(new TypeError('Failed to fetch'));
     const view = render(<Harness />);
     await configureOpenAI(view);
     expect(view.find('[role="alert"]')?.textContent).toContain('Could not connect');
+    // Nor does the engine's own text say anything to a person.
+    fire(button(view, 'Check connection'), 'click');
+    await settle();
+    expect(view.find('[role="alert"]')?.textContent).toContain('Could not connect. Please try again.');
+    expect(view.container.textContent).not.toContain('Failed to fetch');
     fire(button(view, 'Back'), 'click');
     fire(button(view, 'Back'), 'click');
     expect(onBackToEmail).toHaveBeenCalledOnce();

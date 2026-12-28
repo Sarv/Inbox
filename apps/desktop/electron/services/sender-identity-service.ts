@@ -301,10 +301,10 @@ export class SenderIdentityService {
     let result: BimiLookup;
     try {
       result = await this.deps.lookupBimi(domain);
-    } catch (e) {
+    } catch {
       result = {
         status: 'error', logo: null, organization: null, issuer: null, certificateExpires: null,
-        dmarcPolicy: null, recordDomain: null, detail: `Lookup failed: ${(e as Error)?.message ?? String(e)}`,
+        dmarcPolicy: null, recordDomain: null, detail: 'Lookup failed',
       };
     }
     // No per-domain line: the domains are the user's correspondents (which bank
@@ -316,8 +316,8 @@ export class SenderIdentityService {
     let result: FaviconResult;
     try {
       result = await this.deps.discoverFavicon(domain);
-    } catch (e) {
-      result = { status: 'error', dataUri: null, source: null, detail: `Fetch failed: ${(e as Error)?.message ?? String(e)}` };
+    } catch {
+      result = { status: 'error', dataUri: null, source: null, detail: 'Fetch failed' };
     }
     this.deps.store.upsertFavicon(domain, result, this.deps.now());
   }

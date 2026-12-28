@@ -25,6 +25,7 @@ vi.mock('../../../../electron/shared', () => ({
 }));
 vi.mock('../../../../electron/services/contact-classification-service', () => ({
   refreshContactClassifications: vi.fn(() => 0),
+  refreshOwnContactNames: vi.fn(),
 }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';

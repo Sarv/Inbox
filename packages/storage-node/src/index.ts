@@ -22,9 +22,16 @@ export { SHARED_CONTACTS_FILE, SHARED_SCHEMA } from './shared-contacts';
 // key — including the sent-mail append and the draft save in the Electron main
 // process, which insert rows directly rather than through EmailRepository.
 export { writeThreadKey } from './thread-keys';
+// Where the header repair starts, and what it reads and writes (header-repair.ts).
+export { HEADER_REPAIR_START, type HeaderRepairRow, type HeaderRepairState, type RepairedHeaderRow } from './header-repair';
 // Main's raw draft deletes select their rows with the ONE draft predicate
 // (core isDraftRow's SQL twin), never with bare tag markers of their own.
 export { accountDraftRowSql } from './repositories/thread-sql';
+// For a list of mail main reads by itself: no Trash or Spam of another name and
+// no snoozed mail is in it.
+export { conversationFoldersIn, notSnoozedSql, threadFolderExclusion } from './repositories/thread-sql';
+// A mailbox that cannot be read: damaged, or opened with the wrong key?
+export { isDatabaseDamage, isFileRefused, provesKey } from './db-health';
 export { setSlowQueryReporter, type SlowQueryEvent } from './slow-query-reporter';
 
 // Is the native addon loadable by this process? better-sqlite3 dlopens lazily,
@@ -86,6 +93,20 @@ export {
   upsertBodyPatchSql,
 } from './repositories/body-storage';
 
+// Which bodies an older build stored wrongly, and how far the one-time check of
+// them is (v109). The background check itself is the desktop app's.
+export {
+  INLINE_FILES_KEY,
+  SOURCE_BODIES_KEY,
+  nextInlineFileRows,
+  nextSourceBodyRows,
+  readRecheckState,
+  writeRecheckState,
+  type InlineFileRow,
+  type RecheckCursor,
+  type SourceBodyRow,
+} from './repositories/stored-body-recheck';
+
 // Where inline images live. The same rule as bodies, one level down: anything
 // outside this package that writes a body in raw SQL must relocate its images
 // through these, or that body keeps its base64 forever — the background backfill
@@ -125,6 +146,7 @@ export {
   AIRepository,
   SearchRepository,
   AgentRepository,
+  REPLY_HANDED_OVER_FEEDBACK,
   FirstSplitRepository,
   type ConversationLightRow,
   type DatabaseAccessor,

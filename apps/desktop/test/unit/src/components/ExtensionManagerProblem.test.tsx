@@ -2,10 +2,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExtensionManager } from '../../../../src/components/ExtensionManager';
-import { act, render } from '../../../helpers/render';
+import { dateAndTime } from '../../../../src/utils/clock';
+import { act, fire, render } from '../../../helpers/render';
 
 /**
- * The line in Settings saying why an extension is not working. This is where someone
+ * The line on the Extensions page saying why an extension is not working. This is where someone
  * goes after a card, and the only record once the card is gone. An old extension using
  * a Node API it no longer has must never just look switched on and do nothing.
  */
@@ -19,7 +20,7 @@ const manifest = {
   permissions: [],
 };
 
-function stubApi(info: { state: string; error?: string }) {
+function stubApi(info: { state: string; error?: string; manifest?: object | null; problems?: { count: number; lastAt: number } }) {
   (window as unknown as Record<string, unknown>).electronAPI = {
     extensions: {
       list: async () => ({
@@ -62,6 +63,53 @@ describe('ExtensionManager: an extension that is not working', () => {
     const view = await mount();
 
     expect(view.container.textContent).toContain('This extension uses Node\'s "process"');
+    view.unmount();
+  });
+
+  // Breaks (LT-132): a copy whose files are gone says "No description" and nothing about why it does not run.
+  it('says that a file is missing, for a copy that did not load', async () => {
+    stubApi({ state: 'error', error: 'A file of this extension is missing, so it cannot run. Install it again.', manifest: null });
+    const view = await mount();
+    expect(view.container.textContent).toContain('A file of this extension is missing');
+    expect(view.container.textContent).not.toContain('No description');
+    view.unmount();
+  });
+
+  // Breaks (LT-135): a permission that was refused at the install is listed as if the extension had it.
+  it('marks the permissions it asks for and was not given', async () => {
+    stubApi({ state: 'active', manifest: { ...manifest, permissions: ['email:read', 'ui:panel'] } });
+    const extensions = window.electronAPI.extensions as unknown as { list(): Promise<{ data: Array<{ grantedPermissions: string[] }> }> };
+    const listed = await extensions.list();
+    listed.data[0].grantedPermissions = ['email:read'];
+    extensions.list = async () => listed;
+    const view = await mount();
+    fire(view.byLabel('Show details'), 'click');
+    const refused = view.all('span').filter((span) => /\(not allowed\)$/.test(span.textContent ?? ''));
+    expect(refused).toHaveLength(1);
+    expect(refused[0].textContent).toMatch(/panel/i);
+    view.unmount();
+  });
+
+  // Its own code fails on every mail, and none of that stops it: a green tick then says all
+  // is well while the extension does nothing at all.
+  it('does not show green for one that keeps failing, and says when it last did', async () => {
+    const lastAt = Date.UTC(2026, 11, 24, 9, 30);
+    stubApi({ state: 'active', problems: { count: 12, lastAt } });
+    const view = await mount();
+
+    expect(view.container.textContent).toContain('Had problems 12 times since it started');
+    expect(view.container.textContent).toContain(dateAndTime(lastAt));
+    expect(view.container.querySelector('svg.text-green-500.h-4')).toBeNull();
+    expect(view.container.querySelector('svg.text-amber-500')).not.toBeNull();
+    view.unmount();
+  });
+
+  // An old count beside "could not start", or on one that is off, describes a run that is over.
+  it('says nothing about old problems when it is not running', async () => {
+    stubApi({ state: 'error', error: 'It stopped.', problems: { count: 12, lastAt: 1 } });
+    const view = await mount();
+    expect(view.container.textContent).toContain('It stopped.');
+    expect(view.container.textContent).not.toContain('Had problems');
     view.unmount();
   });
 

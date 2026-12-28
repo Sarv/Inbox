@@ -4,7 +4,9 @@ import { useState, useEffect } from 'react';
 
 import { LABEL_COLORS } from '../../config/label-colors';
 import { useEmailStore } from '../../store/email-store';
+import { askAndDeleteLabel } from '../../utils/delete-label';
 import { buildLabelTree, flattenLabelTree } from '../../utils/label-tree';
+import { showWhenAdded } from '../../utils/scroll-into-view';
 import { useConfirm } from '../ConfirmDialog';
 import { LabelColorPicker } from '../LabelColorPicker';
 import { NewLabelDialog } from '../NewLabelDialog';
@@ -16,6 +18,7 @@ export function LabelsTab() {
   const [loading, setLoading] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editColor, setEditColor] = useState(LABEL_COLORS[0]);
@@ -38,28 +41,24 @@ export function LabelsTab() {
     setEditId(label.id);
     setEditName(label.name);
     setEditColor(label.color);
+    setError(null);
+    setNotice(null);
   };
 
   const saveEdit = async () => {
     if (!editId || !editName.trim()) return;
-    const res = await window.electronAPI.labels.update(editId, { name: editName.trim(), color: editColor });
-    if (res.success) {
-      setEditId(null);
-      await load();
-    } else {
-      setError(res.error || 'Could not update label');
-    }
+    const res = await useEmailStore.getState().saveLabel(editId, { name: editName.trim(), color: editColor });
+    setError(res.error ?? null);
+    if (!res.success) return;
+    setEditId(null);
+    setNotice(res.notice ?? null);
+    await load();
   };
 
   const handleDelete = async (label: Label) => {
-    const ok = await confirm({
-      title: 'Delete label',
-      message: `Delete the label "${label.name}"? It will be removed from Settings; existing emails keep the tag until re-labeled.`,
-      confirmLabel: 'Delete',
-    });
-    if (!ok) return;
-    const res = await window.electronAPI.labels.delete(label.id);
-    if (res.success) setLabels((prev) => prev.filter((l) => l.id !== label.id));
+    setNotice(null);
+    setError(await askAndDeleteLabel(label, confirm));
+    await load();
   };
 
   return (
@@ -81,7 +80,8 @@ export function LabelsTab() {
           >
             <Plus className="h-4 w-4" /> New label
           </button>
-          {error && <p className="text-xs text-destructive mt-2">{error}</p>}
+          {error && <p key={error} ref={showWhenAdded} role="alert" className="text-xs text-destructive mt-2">{error}</p>}
+          {notice && <p key={notice} ref={showWhenAdded} role="status" className="text-xs text-muted-foreground mt-2">{notice}</p>}
         </div>
 
         {showNew && (

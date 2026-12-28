@@ -201,7 +201,8 @@ describe('v108 outbox error text', () => {
     const db = newMigratedDb();
     databases.push(db);
 
-    expect(createMigrationManager(db).getCurrentVersion()).toBe(108);
+    // The whole chain runs here, so later migrations (v109 on) move past 108.
+    expect(createMigrationManager(db).getCurrentVersion()).toBeGreaterThanOrEqual(108);
     expect(rewordLines()).toEqual([]);
 
     const specific = 'The server did not accept this message (reply code 550).';

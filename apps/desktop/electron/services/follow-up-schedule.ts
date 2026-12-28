@@ -8,9 +8,9 @@
 import type { FollowUp, SendFollowUpRequest } from '@sarvinbox/core';
 
 /**
- * The earliest a reminder may fall due after the send. A custom date picked in
- * the past (or a send held in the outbox past its reminder) would otherwise
- * notify the moment the message leaves.
+ * How long after the send a reminder falls due whose own time was past by then
+ * (a send held in the outbox past it): it would otherwise notify the moment the
+ * message leaves. A time still to come is the user's own and is never moved.
  */
 export const MIN_FOLLOW_UP_DELAY_SECONDS = 60 * 60;
 
@@ -28,10 +28,10 @@ export function resolveFollowUpDueAt(
   sentAt: number,
 ): number | null {
   if (!request) return null;
-  const earliest = sentAt + MIN_FOLLOW_UP_DELAY_SECONDS;
-  if (isPositive(request.at)) return Math.max(Math.floor(request.at), earliest);
-  if (isPositive(request.afterSeconds)) return sentAt + Math.max(Math.floor(request.afterSeconds), MIN_FOLLOW_UP_DELAY_SECONDS);
-  return null;
+  const at = isPositive(request.at) ? Math.floor(request.at)
+    : isPositive(request.afterSeconds) ? sentAt + Math.floor(request.afterSeconds)
+      : null;
+  return at !== null && at <= sentAt ? sentAt + MIN_FOLLOW_UP_DELAY_SECONDS : at;
 }
 
 /**

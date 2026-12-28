@@ -21,11 +21,8 @@
  */
 export interface KnownGap { floor?: string; ceiling?: string }
 
-const ARRIVAL_DATE = 'nothing matches: "tomorrow" limits the search to mail that ARRIVES tomorrow, where no mail can exist [6]';
 const BURIED = 'the email is found, but the sentence that answers is not in the excerpt that reaches the model [22]';
 export const KNOWN_GAPS: Record<string, KnownGap> = {
-  'meetings-tomorrow': { floor: ARRIVAL_DATE, ceiling: ARRIVAL_DATE },
-  'lowercase-meetings-tomorrow': { floor: ARRIVAL_DATE },
   'hdfc-msa-penalty-cap': { floor: `${BURIED}: clause 31.3 of a long contract draft`, ceiling: `${BURIED}: clause 31.3 of a long contract draft` },
   'lowercase-hdfc-msa-penalty-cap': { floor: `${BURIED}: clause 31.3 of a long contract draft` },
   'ongc-bank-guarantee': { floor: `${BURIED}: point 46 of long minutes`, ceiling: `${BURIED}: point 46 of long minutes` },

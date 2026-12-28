@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { assessEmailSecurity as libraryAssess } from '@sarv-in/mailguard/security';
 import type { EmailRecord } from '@sarvinbox/core';
+import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { heavyTestTimeout } from '../../../../../../../packages/core/src/test-support/heavy-test-timeout';
@@ -91,6 +92,7 @@ const context = (threadEmails: EmailRecord[], expanded: string[]) =>
       showFullContent: new Set<string>(),
       showSignatures: new Set<string>(),
       loadingBodies: new Set<string>(),
+      failedBodies: new Set<string>(),
     } as Record<string, unknown>,
     { get: (target, key) => (key in target ? target[key as string] : vi.fn()) },
   ) as never;
@@ -150,6 +152,37 @@ const CLEAN = email({
   fromAddress: 'bob@acme.example',
   rawBody: '<p>Looks good.</p>',
   contentType: 'html',
+});
+
+describe('ThreadList: one warning, and the AI\'s opinion on its own message', () => {
+  afterEach(cleanup);
+
+  // Breaks: every suspicious reply repeats the same banner, and readers stop looking at it.
+  it('shows the warning on the first suspicious reply only', () => {
+    const second = email({ ...SPOOFED, id: 'reply-2', date: ELEVEN_AM + 1800 });
+    const view = render(<ThreadList ctx={context([ANCHOR, SPOOFED, second, CLEAN], ['reply', 'reply-2', 'clean'])} />);
+    const alerts = view.all('[role="alert"]');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.closest('[id^="thread-"]')?.id).toBe('thread-reply');
+    view.unmount();
+  });
+
+  // Breaks: the AI says one reply is spam and nothing in the conversation tells the reader,
+  // because no other check warns about that message.
+  it('says so on the reply the AI suspects, though nothing else warns about it', async () => {
+    const getAiSpamOpinion = vi.fn(async (id: string) => ({ success: true, data: id === 'clean' }));
+    (window as unknown as { electronAPI: unknown }).electronAPI = { agent: { getAiSpamOpinion } };
+    try {
+      const view = render(<ThreadList ctx={context([ANCHOR, SPOOFED, CLEAN], ['reply', 'clean'])} />);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      const hints = view.all('[role="status"]').filter((el) => el.textContent?.includes('AI thinks this may be spam'));
+      expect(hints.map((el) => el.closest('[id^="thread-"]')?.id)).toEqual(['thread-clean']);
+      expect(view.all('[role="alert"]').map((el) => el.closest('[id^="thread-"]')?.id)).toEqual(['thread-reply']);
+      view.unmount();
+    } finally {
+      delete (window as unknown as { electronAPI?: unknown }).electronAPI;
+    }
+  });
 });
 
 describe('ThreadList — the per-message shield', () => {

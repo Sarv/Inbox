@@ -29,7 +29,7 @@ import { join } from 'path';
 import { aiEndpointOrigin, checkAIEndpoint, createLogger, defaultAIEndpointOrigin, errorDiagnostic, UserFacingError } from '@sarvinbox/core';
 import { app } from 'electron';
 
-import { getBlob, readBlob, setBlob } from './core-db';
+import { getBlob, readBlob, writeBlob } from './core-db';
 import { isOsBackedEncryption } from './os-encryption';
 import { isEncryptedEnvelope, noteFirstUnseal, sealJson, openJson, type EnvelopeErrors } from './safe-storage-envelope';
 import { createWriteQueue } from './write-queue';
@@ -89,7 +89,13 @@ async function migrateLegacyVault(): Promise<Vault | null> {
     throw err;
   }
   const vault = deserialize(buf) || {};
-  setBlob(BLOB_KEY, buf);
+  try {
+    writeBlob(BLOB_KEY, buf);
+  } catch (error) {
+    // The keys are used from the file, which stays until the DB holds them.
+    logger.warn('[AiSecrets] ai-secrets.json could not be moved into the core DB; keeping it', errorDiagnostic(error));
+    return vault;
+  }
   try { renameSync(legacyPath(), `${legacyPath()}.premigrated`); } catch { /* keep original */ }
   logger.info('[AiSecrets] migrated ai-secrets.json into the core DB');
   return vault;
@@ -140,19 +146,19 @@ const AI_KEYS_UNREADABLE_MESSAGE =
  * The saved keys to protect from this write: the blob, or — before the first
  * migration — the legacy file (whose keys a new blob would shadow for good).
  * Null when neither exists or the file cannot be read at all (a read error is
- * the strict reader's to report; this only guards a locked envelope).
+ * the strict reader's to report; this only guards a locked envelope). THROWS when the
+ * core DB cannot be read: a write then would replace every saved key with this one.
  */
 async function savedEnvelope(): Promise<Buffer | null> {
-  const blob = getBlob(BLOB_KEY);
+  const blob = readBlob(BLOB_KEY);
   if (blob) return blob;
   try { return await fs.readFile(legacyPath()); } catch { return null; }
 }
 
 async function assertWritable(): Promise<void> {
-  const saved = await savedEnvelope();
-  if (!saved || !isEncryptedEnvelope(saved)) return;
   try {
-    deserialize(saved);
+    const saved = await savedEnvelope();
+    if (saved && isEncryptedEnvelope(saved)) deserialize(saved);
   } catch (error) {
     // The reason goes to the log as its class only; the user gets fixed words.
     logger.warn('[AiSecrets] the saved keys cannot be read right now; not overwriting them', errorDiagnostic(error));
@@ -165,7 +171,9 @@ async function writeVault(mutate: (vault: Vault) => void): Promise<void> {
     await assertWritable();
     const vault = await readVault();
     mutate(vault);
-    setBlob(BLOB_KEY, serialize(vault));
+    // Throws when it could not be stored: the window deletes its own copy of a key it is
+    // told was saved.
+    writeBlob(BLOB_KEY, serialize(vault));
   });
 }
 

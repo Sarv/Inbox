@@ -9,6 +9,9 @@
  *   * `auto-chat-view` — open threads in the chat view by themselves.
  *   * `auto-chat-extract` — pre-split, in the background, the first email of
  *     threads whose first email quotes two or more earlier messages.
+ *
+ * The last two keep the user's choice while conversation mode is off, and are
+ * off then whatever they store: every reader asks here, never the stored value.
  */
 import { loadAIFeatures } from './ai-service';
 
@@ -21,16 +24,16 @@ export function isConversationModeEnabled(): boolean {
 }
 
 export function isAutoChatViewEnabled(): boolean {
-  return featureEnabled('auto-chat-view') !== false;
+  return isConversationModeEnabled() && featureEnabled('auto-chat-view') !== false;
 }
 
 export function isAutoChatExtractEnabled(): boolean {
-  return featureEnabled('auto-chat-extract') === true;
+  return isConversationModeEnabled() && featureEnabled('auto-chat-extract') === true;
 }
 
 /** The background first-email split's own switch: conversation mode AND 'Auto Chat Extract'. */
 export function isBackgroundSplitEnabled(): boolean {
-  return isConversationModeEnabled() && isAutoChatExtractEnabled();
+  return isAutoChatExtractEnabled();
 }
 
 /**

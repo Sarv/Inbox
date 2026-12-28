@@ -97,6 +97,13 @@ describe('providerAIDisclosure', () => {
     expect(SARV_AI_DISCLOSURE).toContain('as they arrive, for every connected account');
   });
 
+  // Breaks: the user agrees to new mail only, and old mail, replies and signatures of every
+  // account go to the provider as well.
+  it.each([['Sarv AI', SARV_AI_DISCLOSURE], ['another provider', providerAIDisclosure('OpenAI')]])('says for %s that older mail and signatures are sent too', (_name, text) => {
+    expect(text).toContain("Recent unread mail already in your Inbox, the earlier mail a reply needs and senders' signatures are sent too.");
+    expect(text).toMatch(/drafts replies, .*fills in contact details/);
+  });
+
   // Breaks: a Custom provider called e.g. "Company AI" hides that mail goes to some other host.
   it('names the server a custom provider sends to', () => {
     expect(providerAIDisclosure('Company AI', 'https://llm.example.net:8443/v1')).toContain('to Company AI (llm.example.net:8443) as they arrive');

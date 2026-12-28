@@ -323,7 +323,7 @@ export class IMAPConnectionPool {
           } else {
             // A genuine/unexpected failure (bad credentials, protocol error) is
             // NOT retryable the same way — keep it loud so it gets attention.
-            logger.error('Pool: failed to create connection:', error);
+            logger.error('Pool: failed to create connection:', errorDiagnostic(error));
           }
           throw error;
         } finally {

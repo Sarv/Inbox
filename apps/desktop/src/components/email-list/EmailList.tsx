@@ -1,43 +1,71 @@
-import { conversationFoldersOf } from '@sarvinbox/core/conversation-membership';
-import { Loader2, Filter, X, Globe } from 'lucide-react';
-import { useState, useRef, useCallback, useMemo, useEffect } from 'react';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
+import { Loader2, Filter, X } from 'lucide-react';
+import { useState, useRef, useCallback, useMemo, useEffect, useLayoutEffect } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { useAppearance } from '../../appearance';
-import { classifyFolder, isDraftsFolder, isStarredFolder } from '../../config/folder-mapping';
+import { classifyFolder, isStarredFolder } from '../../config/folder-mapping';
 import { SECTION_FILTER_LABELS, SETTINGS_KEY, DEFAULT_SECTIONS } from '../../config/inbox-types';
-import type { SectionFilter } from '../../config/inbox-types';
+import { showActionNotice } from '../../store/action-notice';
+import {
+  fileConversations, OPEN_SNOOZE_EVENT, removeConversations, rowScope, scopeIds, tickedScope,
+  type ActionScope, type RemovalAction, type SnoozeKeyDetail,
+} from '../../store/conversation-actions';
 import { useEmailStore } from '../../store/email-store';
 import { accountDisplayLabel, getEmailsPerPage, getPageSizeForView, isThreadPagedView } from '../../store/helpers';
+import {
+  ALL_INBOXES, inboxListFolder, inboxProblemInView, isInboxView, listsAllInboxes, sectionDataInScope, showsInboxSections,
+} from '../../store/inbox-scope';
+import { listedFolderOf } from '../../store/listed-folder';
+import { forgetReadRows, openedRows, pickMail } from '../../store/reader-walk';
+import { placedSections, type PlacedSection } from '../../store/section-rows';
+import {
+  clearTicks, isLeftover, leftoversIn, mailPageKey, mailViewKey, setOnScreen, ticksIn, tickOnly, toggleAllTicks, toggleTick, useSelectionStore,
+} from '../../store/selection-store';
+import { giveReaderTheKeys } from '../../utils/reader-focus';
 import { emailMatchesLiveSearchFilter, hasLiveSearchFilterTokens } from '../../utils/search-filter';
 import type { SectionData , EmailThread } from '../../utils/thread-utils';
-import { adjustTotalForFilteredOut, buildThreads, sectionIsVisible, threadRowCount, threadStaysVisible, visibleThreadsUnderFilter } from '../../utils/thread-utils';
+import {
+  adjustTotalForFilteredOut, buildThreads, flatListOrder, sectionIsVisible, threadRowCount, threadRowKey, visibleThreadsUnderFilter,
+} from '../../utils/thread-utils';
+import { tryAgainText } from '../connection-status';
 import { SearchBar } from '../SearchBar';
-import { canOfferServerSearch, hasServerSearchableParsedQuery } from '../server-search';
 import { Tooltip } from '../Tooltip';
 
-import { actionableEmailIds, selectedEmailIdsFor, selectedStarTargetIdsFor } from './bulk-selection';
+import { entryEmailId, mailViewOf } from './bulk-selection';
 import { BulkActionBar } from './BulkActionBar';
-import { getCachedCategorySlugs } from './CategoryBadges';
+import { getCachedCategorySlugs, useCategoryName } from './CategoryBadges';
 import { CategoryFilterBar } from './CategoryFilterBar';
 import { CompactThreadRow } from './CompactThreadRow';
 import { EMPTY_LIST_MESSAGES, emptyListReason } from './empty-list-view';
+import { EmptySearch } from './EmptySearch';
 import { useEmailListSearch } from './hooks/useEmailListSearch';
 import { useSectionAssignment } from './hooks/useSectionAssignment';
+import { InboxProblemBar } from './InboxProblemBar';
 import { listHeaderTitle } from './list-header-view';
 import { ListHeader } from './ListHeader';
 import { Paginator } from './Paginator';
 import { isRowHovered } from './row-hover';
+import { SearchRangeSelect } from './SearchRangeSelect';
+import { SearchStatus } from './SearchStatus';
 import { SectionList } from './SectionList';
+import { selectedAccountIdsOf } from './selection-accounts';
 import { ThreadCard } from './ThreadCard';
 import type { ThreadActions, ThreadHoverActions, RowUIState } from './types';
 
-/** Map section filter + inbox context to the DB filter string */
-function getDbFilter(filter: SectionFilter, inboxType: string): string {
-  if (inboxType === 'important_first' && filter === 'everything_else') return 'not_important';
-  if (inboxType === 'unread_first' && filter === 'everything_else') return 'read';
-  return filter;
-}
+const log = createLogger('EmailList');
+
+/** One object for "no ticks", so the memoized rows see no change. */
+const NO_TICKS = new Set<string>();
+const NO_SECTIONS: readonly PlacedSection[] = [];
+
+/** Where the list was when it last left the screen: its view, how far down, and the row the user was on. */
+let leftAt = { view: '', top: 0, row: null as string | null };
+const activeRowId = (): string | null => {
+  const { selectedEmailId, highlightedEmailId } = useEmailStore.getState();
+  return selectedEmailId ?? highlightedEmailId;
+};
 
 export function EmailList() {
   // Slice-select with shallow equality so the list only re-renders when one of
@@ -61,9 +89,6 @@ export function EmailList() {
     searchHasMore,
     searchTotal,
     goToSearchPage,
-    searchServer,
-    searchingServer,
-    serverSearchStatus,
     viewingSnoozed,
     viewingAICategory,
     selectedVirtualFolder,
@@ -77,7 +102,6 @@ export function EmailList() {
     inboxType,
     showImportanceMarkers,
     inboxSections,
-    sectionData,
     sectionLoading,
     loadMoreSectionEmails,
     viewingSection,
@@ -88,14 +112,11 @@ export function EmailList() {
     activeInboxFilter,
     activeInboxFilterLabel,
     setInboxFilter,
-    snoozeEmail,
-    unsnoozeEmail,
-    bulkRemoveEmails,
+    snoozeEmails,
+    unsnoozeEmails,
     restoreFromTrash,
     bulkMarkRead,
     bulkMarkStarred,
-    bulkMoveToFolder,
-    bulkCopyToFolder,
   } = useEmailStore(
     useShallow((s) => ({
       emails: s.emails,
@@ -116,9 +137,6 @@ export function EmailList() {
       searchHasMore: s.searchHasMore,
       searchTotal: s.searchTotal,
       goToSearchPage: s.goToSearchPage,
-      searchServer: s.searchServer,
-      searchingServer: s.searchingServer,
-      serverSearchStatus: s.serverSearchStatus,
       viewingSnoozed: s.viewingSnoozed,
       viewingAICategory: s.viewingAICategory,
       selectedVirtualFolder: s.selectedVirtualFolder,
@@ -132,7 +150,6 @@ export function EmailList() {
       inboxType: s.inboxType,
       showImportanceMarkers: s.showImportanceMarkers,
       inboxSections: s.inboxSections,
-      sectionData: s.sectionData,
       sectionLoading: s.sectionLoading,
       loadMoreSectionEmails: s.loadMoreSectionEmails,
       viewingSection: s.viewingSection,
@@ -143,21 +160,54 @@ export function EmailList() {
       activeInboxFilter: s.activeInboxFilter,
       activeInboxFilterLabel: s.activeInboxFilterLabel,
       setInboxFilter: s.setInboxFilter,
-      snoozeEmail: s.snoozeEmail,
-      unsnoozeEmail: s.unsnoozeEmail,
-      bulkRemoveEmails: s.bulkRemoveEmails,
+      snoozeEmails: s.snoozeEmails,
+      unsnoozeEmails: s.unsnoozeEmails,
       restoreFromTrash: s.restoreFromTrash,
       bulkMarkRead: s.bulkMarkRead,
       bulkMarkStarred: s.bulkMarkStarred,
-      bulkMoveToFolder: s.bulkMoveToFolder,
-      bulkCopyToFolder: s.bulkCopyToFolder,
     })),
   );
+  const activeAccountId = useEmailStore((s) => s.activeAccountId);
+  // Inbox and All Inboxes are one view: the same sections, order, paging and
+  // texts. Only whose mail it is differs (store/inbox-scope.ts).
+  const isInbox = useEmailStore(isInboxView);
+  const inSections = useEmailStore(showsInboxSections);
+  // The rows kept from another inbox (or another account's) are not this one's.
+  const sectionData = useEmailStore(sectionDataInScope);
+  const unreadable = useEmailStore(inboxProblemInView) !== null;
+  const listFolder = useEmailStore(inboxListFolder);
 
   const listRef = useRef<HTMLDivElement>(null);
 
+  // Ticks live in selection-store, where the keys see them too, and count only
+  // in the view they were made in.
+  const viewKey = useEmailStore(mailViewKey);
+  // Another folder, search or page starts at its first mail, not as far down as
+  // the one before was. A section that turns its page stays where it is.
+  const pageKey = useEmailStore(mailPageKey);
+  const shownPage = useRef(pageKey);
+  useLayoutEffect(() => {
+    if (listRef.current && shownPage.current !== pageKey) listRef.current.scrollTop = 0;
+    shownPage.current = pageKey;
+  }, [pageKey]);
+  // Without a split view an open mail takes the list's place, and the list is
+  // built again when it closes: it comes back as far down as it was.
+  const cameBackTo = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return undefined;
+    const isBack = leftAt.view === viewKey;
+    if (isBack) list.scrollTop = leftAt.top;
+    cameBackTo.current = isBack ? leftAt.row : null;
+    return () => { leftAt = { view: viewKey, top: list.scrollTop, row: activeRowId() }; };
+  }, [viewKey]);
+  const ticks = useSelectionStore((s) => ticksIn(s, viewKey));
+  const leftovers = useSelectionStore((s) => leftoversIn(s, viewKey));
+  // Another account, folder, search, filter or page starts with no ticks, also
+  // when the user comes back to this one. So does the list when it reopens.
+  useEffect(() => clearTicks, [viewKey]);
+
   // Local UI state
-  const [selectedThreadIds, setSelectedThreadIds] = useState<Set<string>>(new Set());
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
     try {
       const stored = localStorage.getItem('sarvinbox-collapsed-sections');
@@ -186,6 +236,7 @@ export function EmailList() {
     getSearchContext,
     handleSearch,
     handleClearSearch,
+    changeSearchRange,
     search,
     searchQuery,
     searchSuggestions,
@@ -194,32 +245,28 @@ export function EmailList() {
   // Check if viewing starred/important folder
   const selectedFolder = folders.find(f => f.id === selectedFolderId);
 
-  // Drafts context for bulk actions. Both are derived from the SAME folder list
-  // the rest of the view uses, so a provider-specific path (INBOX.Drafts,
-  // [Gmail]/Drafts) is covered without a hardcoded name.
-  const viewIsDrafts = !!selectedFolder && isDraftsFolder(selectedFolder as never);
-  const conversationFolders = useMemo(() => conversationFoldersOf(folders), [folders]);
-  const isInboxFolder = selectedFolder?.path === 'INBOX';
+  // A search over all folders (from Contacts) lists other mail than the folder
+  // that is still selected behind it, so the rules of that folder do not apply.
+  const listedFolder = useEmailStore(listedFolderOf);
+  // All Inboxes has no folder of its own: it is waited for like the INBOX of the account on screen.
+  const viewFolder = isInbox ? folders.find(f => f.path === 'INBOX') : selectedFolder;
   // True while this folder's mail is still resolving (global sync or this
   // folder's own sync) — lets empty sections show "checking…" not "none".
-  const isViewSyncing = syncing || (selectedFolder ? syncingFolders.has(selectedFolder.path) : false);
+  const isViewSyncing = syncing || (viewFolder ? syncingFolders.has(viewFolder.path) : false);
   // Must agree with the main process's emails:list, which lists only starred
   // mail for this same classification — a looser test here hid the real mail of
   // any folder whose name merely contained "starred".
-  const viewIsStarred = !!selectedFolder && isStarredFolder(selectedFolder);
+  const viewIsStarred = !!listedFolder && isStarredFolder(listedFolder);
   const isImportantFolder = selectedFolder?.path?.toLowerCase().includes('important') ||
                             selectedFolder?.path?.includes('[Gmail]/Important');
-  const isTrashFolder = !!selectedFolder && classifyFolder(selectedFolder) === 'trash';
-  const isSpamFolder = !!selectedFolder && classifyFolder(selectedFolder) === 'spam';
-  const trashFolderPaths = useMemo(() => isTrashFolder
-    ? folders.filter((folder) => classifyFolder(folder) === 'trash').map((folder) => folder.path)
-    : undefined, [folders, isTrashFolder]);
+  const isTrashFolder = !!listedFolder && classifyFolder(listedFolder) === 'trash';
+  const isSpamFolder = !!listedFolder && classifyFolder(listedFolder) === 'spam';
   const isVirtualImportant = selectedVirtualFolder === 'virtual-important';
   const isImportantView = isImportantFolder || isVirtualImportant;
 
   // The current view's page size — shared by the header and footer paginators
   // and by the store loaders, so they can never disagree. The tiers live in
-  // getPageSizeForView: section 50, "All Email"/"All Inboxes" 100, the account's
+  // getPageSizeForView: section 50, "All Email" 100, the account's
   // own standard mailboxes (Sent, Drafts, …) 50, everything else emailsPerPage.
   const listPageSize = viewingSection
     ? viewingSectionPageSize
@@ -230,9 +277,13 @@ export function EmailList() {
         folder: selectedFolder,
       });
 
+  // Mail the reader came through stays in the list beside it, or Newer would have nothing to go back to.
+  const readerRows = openedRows();
   // Filter emails
   const displayEmails = useMemo(() => {
     let baseEmails = searchQuery ? searchResults : emails;
+    // `viewIsStarred` is about the folder listed: a search that looked beyond the
+    // starred folder lists what it found there.
     if (viewIsStarred) {
       baseEmails = baseEmails.filter(email => (email.tags || '').includes('|starred|'));
     }
@@ -240,17 +291,21 @@ export function EmailList() {
     // re-check each row against its CURRENT tags so an optimistic action
     // (mark read, unstar) drops the now-non-matching row from the list instantly.
     if (searchQuery && hasLiveSearchFilterTokens(searchFilter)) {
-      baseEmails = baseEmails.filter(email => emailMatchesLiveSearchFilter(email, searchFilter!));
+      baseEmails = baseEmails.filter(email => readerRows.has(threadRowKey(email)) || emailMatchesLiveSearchFilter(email, searchFilter!));
     }
     return baseEmails;
-  }, [searchQuery, searchResults, emails, viewIsStarred, searchFilter]);
+  }, [searchQuery, searchResults, emails, viewIsStarred, searchFilter, readerRows]);
 
   const isSearching = searchQuery && searching;
 
+  const listsSeveralAccounts = useEmailStore(listsAllInboxes);
+  const listOrder = useMemo(
+    () => flatListOrder({ searchQuery, viewingSnoozed, folders, listsSeveralAccounts }),
+    [searchQuery, viewingSnoozed, folders, listsSeveralAccounts],
+  );
+
   // Group emails by thread
-  const threads = useMemo(() => {
-    return buildThreads(displayEmails);
-  }, [displayEmails]);
+  const threads = useMemo(() => buildThreads(displayEmails, listOrder), [displayEmails, listOrder]);
 
   // The FLAT list re-checks the active quick-filter at render, exactly as both
   // section paths do. Without this, "Filtered: Unread" + mark-as-read left every
@@ -258,10 +313,12 @@ export function EmailList() {
   // re-queries until the view reloads, so an optimistic tag change was invisible
   // and the action looked like it had failed. Hits every flat view: any non-INBOX
   // folder, the default inbox type, virtual folders, AI categories and the
-  // full-page section view.
+  // full-page section view. A search is not narrowed by it: the filter belongs to
+  // the list behind the search, and its chip is not on screen meanwhile.
+  const shownFilter = searchQuery ? null : activeInboxFilter;
   const flatThreads = useMemo(
-    () => visibleThreadsUnderFilter(threads, activeInboxFilter, getCachedCategorySlugs(), selectedEmailId),
-    [threads, activeInboxFilter, selectedEmailId],
+    () => visibleThreadsUnderFilter(threads, shownFilter, getCachedCategorySlugs(), selectedEmailId, listFolder, readerRows),
+    [threads, shownFilter, selectedEmailId, listFolder, readerRows],
   );
 
   // Threads the render-time filter re-check just took off screen: take them off
@@ -272,9 +329,9 @@ export function EmailList() {
   const visibleSearchTotal = searchQuery
     ? adjustTotalForFilteredOut(searchTotal, threadRowCount(searchResults) - flatThreads.length) : 0;
 
-  // True when the SOURCE paged by conversation — the section full-page view and
-  // the Starred/Important virtual folders all fetch pageSize THREADS and hand
-  // back every message of those threads. The paginator must then label the
+  // True when the SOURCE paged by conversation — the inbox, the section full-page
+  // view and the Starred/Important virtual folders all fetch pageSize THREADS and
+  // hand back every message of those threads. The paginator must then label the
   // fixed thread window and count collapsed rows; using the message count is
   // what made Starred read "1-50 of 52" above 15 visible rows.
   const threadPaged = isThreadPagedView({
@@ -284,98 +341,41 @@ export function EmailList() {
     // Snoozed is the same kind of source (a page of conversations, every snoozed
     // message of each) but carries no virtualFolder to recognise it by.
     snoozed: viewingSnoozed,
+    folder: selectedFolder,
   });
-  const fixedWindow = threadPaged && !viewingAICategory && selectedVirtualFolder !== 'virtual-unified';
+  const fixedWindow = threadPaged && !viewingAICategory;
 
   // Section assignment hook
-  const { sectionedThreads, threadMatchesFilter } = useSectionAssignment({
+  const { sectionedThreads } = useSectionAssignment({
     threads,
     inboxType,
     inboxSections,
-    selectedFolderId,
+    selectedFolderId: selectedFolderId ?? selectedVirtualFolder,
     isImportantView,
-    selectedVirtualFolder,
+    selectedVirtualFolder: isInbox ? null : selectedVirtualFolder,
     viewFilter: activeInboxFilter,
     selectedEmailId,
+    listFolder,
   });
 
-  // Check if DB-backed sections are active
-  const hasSectionData = Object.keys(sectionData).length > 0;
-  // Inbox type sections only apply to INBOX folder — all other folders use default flat view
-  const useDbSections = isInboxFolder && inboxType !== 'default' && !selectedVirtualFolder?.startsWith('virtual-starred') && !selectedVirtualFolder?.startsWith('virtual-important') && !viewingAICategory && !viewingSection && !searchQuery && hasSectionData;
+  // Inbox type sections apply to Inbox and All Inboxes — every other view is one flat list
+  const useDbSections = inSections && Object.keys(sectionData).length > 0;
 
-  // Build DB-backed section data for SectionList
-  const dbSectionedThreads = useMemo((): SectionData[] => {
-    if (!useDbSections) return [];
-
-    // DB buckets are snapshots of per-filter server queries. After an optimistic
-    // tag change (read/star/important) a thread may no longer match the section
-    // it was fetched into, and may now match a different one. Pool every
-    // section's threads (dedup by threadId) and assign each to the FIRST section
-    // whose filter it matches — so a changed thread re-buckets to the right
-    // section at render instead of vanishing from its old bucket or lingering in
-    // the wrong one. Mirrors the flat-inbox assignment in useSectionAssignment.
-    // ...but re-bucketing alone is not enough under an active quick-filter:
-    // "Everything else" matches everything, so a thread the optimistic change
-    // pushed OUT of the filter (mark a mail read under "Filtered: Unread")
-    // would just land there and stay on screen. Drop those from the pool
-    // entirely, and take them off their origin section's total, so the filtered
-    // view keeps agreeing with the query that built it.
-    const categorySlugs = getCachedCategorySlugs();
-    const stillMatches = (t: EmailThread) =>
-      threadStaysVisible(t, activeInboxFilter, categorySlugs, selectedEmailId);
-    const poolMap = new Map<string, any>();
-    const droppedPerSection = new Map<string, number>();
-    for (const section of inboxSections) {
-      if (section.filter === 'none') continue;
-      for (const t of sectionData[section.id]?.threads || []) {
-        if (!stillMatches(t)) {
-          droppedPerSection.set(section.id, (droppedPerSection.get(section.id) ?? 0) + 1);
-          continue;
-        }
-        if (!poolMap.has(t.threadId)) poolMap.set(t.threadId, t);
-      }
-    }
-    const pool = [...poolMap.values()].sort(
-      (a, b) => (b.latestEmail?.date || 0) - (a.latestEmail?.date || 0),
-    );
-
-    const result: SectionData[] = [];
-    const usedIds = new Set<string>();
-    for (const section of inboxSections) {
-      if (section.filter === 'none') continue;
-      const sd = sectionData[section.id];
-      if (!sd && section.hideWhenEmpty) continue;
-      const bucketThreads = pool.filter(
-        (t) => !usedIds.has(t.threadId) && threadMatchesFilter(t, section.filter),
-      );
-      bucketThreads.forEach((t) => usedIds.add(t.threadId));
-      // Loading is NOT an exemption: a hide-when-empty section that stays on
-      // screen while it loads renders "0" and then disappears when the load
-      // resolves empty. See sectionIsVisible.
-      if (!sectionIsVisible({ hideWhenEmpty: !!section.hideWhenEmpty, threadCount: bucketThreads.length })) continue;
-      result.push({
-        section,
-        threads: bucketThreads,
-        label: SECTION_FILTER_LABELS[section.filter],
-        total: adjustTotalForFilteredOut(sd?.total, droppedPerSection.get(section.id) ?? 0),
-        hasMore: sd?.hasMore || false,
-        loading: sd?.loading || false,
-        page: sd?.page || 0,
-      });
-    }
-    return result;
-  }, [useDbSections, inboxSections, sectionData, threadMatchesFilter, activeInboxFilter, selectedEmailId]);
+  // Which conversation stands in which section, and the totals, are the answer of
+  // `placedSections`: the reader's Older and Newer and its "3 of 40" ask the same.
+  const placed = useEmailStore((state) => (useDbSections ? placedSections(state) : NO_SECTIONS));
+  const dbSectionedThreads = useMemo((): SectionData[] => placed
+    // Loading is NOT an exemption: a hide-when-empty section that stays on
+    // screen while it loads renders "0" and then disappears when the load
+    // resolves empty. See sectionIsVisible.
+    .filter(({ section, threads: rows }) => sectionIsVisible({ hideWhenEmpty: !!section.hideWhenEmpty, threadCount: rows.length }))
+    .map(({ section, threads: rows, total, hasMore, loading, page, failed }) =>
+      ({ section, threads: rows, label: SECTION_FILTER_LABELS[section.filter], total, hasMore, loading, page, failed })), [placed]);
 
   // Handler for "Show more" per section
   const handleLoadMoreSection = useCallback((sectionId: string) => {
-    const section = inboxSections.find(s => s.id === sectionId);
-    if (!section) return;
-    const dbFilter = getDbFilter(section.filter, inboxType);
-    const folder = folders.find(f => f.id === selectedFolderId);
-    const folderPath = selectedVirtualFolder === 'virtual-all' ? undefined : folder?.path;
-    loadMoreSectionEmails(sectionId, dbFilter, folderPath);
-  }, [inboxSections, inboxType, folders, selectedFolderId, selectedVirtualFolder, loadMoreSectionEmails]);
+    void loadMoreSectionEmails(sectionId);
+  }, [loadMoreSectionEmails]);
 
   // Gmail: click a section's count → open it as a full paginated page.
   const handleOpenSectionFullPage = useCallback((sectionId: string) => {
@@ -383,8 +383,8 @@ export function EmailList() {
     if (!section) return;
     // Full-page view always paginates at SECTION_FULL_PAGE_SIZE (50), regardless
     // of the section's "Show up to" — that only controls the home preview count.
-    openSectionFullPage(getDbFilter(section.filter, inboxType), SECTION_FILTER_LABELS[section.filter]);
-  }, [inboxSections, inboxType, openSectionFullPage]);
+    openSectionFullPage(section.filter, SECTION_FILTER_LABELS[section.filter]);
+  }, [inboxSections, openSectionFullPage]);
 
   // Persist a per-section option (maxItems / hideWhenEmpty) to the SAME store the
   // Settings → Inbox tab uses, then reload it into the live inbox — so the home
@@ -399,7 +399,7 @@ export function EmailList() {
       const updated = current.map((s) => (s.id === sectionId ? { ...s, [option]: value } : s));
       localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...parsed, inboxSections: updated }));
       useEmailStore.getState().reloadInboxSettings();
-    } catch (e) { console.error('Failed to update section option:', e); }
+    } catch (e) { log.error('Could not save a section option', errorDiagnostic(e)); }
   }, [inboxSections, inboxType]);
 
   const handleSetSectionMaxItems = useCallback((sectionId: string, n: number) => setSectionOption(sectionId, 'maxItems', n), [setSectionOption]);
@@ -418,24 +418,35 @@ export function EmailList() {
   // different email subset. Filtering `threads` there desyncs the checkbox from
   // the row — e.g. "Select unread" would tick a row shown as read because its
   // `displayEmails` copy had a loaded unread message the pool copy didn't.
-  // Mirrors the render branch selection in the list body exactly.
+  // Mirrors the render branch selection in the list body exactly, and leaves out
+  // what is not drawn: collapsed sections, what an action left behind, and every
+  // row while the spinner stands in for the list.
+  const showsSpinner = loadingEmails || !!isSearching || (loadingMoreEmails && flatThreads.length === 0);
   const visibleThreads = useMemo(() => {
-    if (useDbSections && dbSectionedThreads.length > 0) {
-      return dbSectionedThreads.flatMap(s => s.threads);
-    }
-    const useFlatList =
-      !isInboxFolder || inboxType === 'default' || selectedVirtualFolder ||
-      viewingAICategory || sectionedThreads.length === 0;
-    if (useFlatList) return flatThreads;
-    return sectionedThreads.flatMap(s => s.threads);
-  }, [useDbSections, dbSectionedThreads, isInboxFolder, inboxType, selectedVirtualFolder, viewingAICategory, sectionedThreads, flatThreads]);
+    if (showsSpinner) return [];
+    const drawn = (list: EmailThread[]) => list.filter((t) => !isLeftover(t, leftovers));
+    const ofSections = (sections: SectionData[]) =>
+      drawn(sections.filter((s) => !collapsedSections.has(s.section.id)).flatMap((s) => s.threads));
+    if (useDbSections && dbSectionedThreads.length > 0) return ofSections(dbSectionedThreads);
+    return inSections && sectionedThreads.length > 0 ? ofSections(sectionedThreads) : drawn(flatThreads);
+  }, [useDbSections, dbSectionedThreads, inSections, sectionedThreads, flatThreads, collapsedSections, leftovers, showsSpinner]);
+
+  // The keys walk through, tick and act on exactly these rows.
+  useLayoutEffect(() => { setOnScreen(visibleThreads); }, [visibleThreads]);
+  useLayoutEffect(() => () => setOnScreen(null), []);
+
+  // Ticked rows the user can see: what the bar counts and every action takes.
+  const selectedThreadIds = useMemo(
+    () => (ticks.size === 0 ? NO_TICKS : new Set(visibleThreads.filter((t) => ticks.has(t.threadId)).map((t) => t.threadId))),
+    [visibleThreads, ticks],
+  );
 
   // Read state of the on-screen selection (drives the smart read/unread toggle).
   const allSelectedAreRead = useMemo(() => {
     if (selectedThreadIds.size === 0) return false;
     return visibleThreads
       .filter(t => selectedThreadIds.has(t.threadId))
-      .every(t => (t.latestEmail.tags || '').includes('|read|'));
+      .every(t => !t.hasUnread);
   }, [visibleThreads, selectedThreadIds]);
 
   // --- Event Handlers ---
@@ -445,96 +456,82 @@ export function EmailList() {
   // memoized rows would re-render on every parent render.
   const toggleThreadSelection = useCallback((threadId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setSelectedThreadIds(prev => {
-      const newSet = new Set(prev);
-      if (newSet.has(threadId)) {
-        newSet.delete(threadId);
-      } else {
-        newSet.add(threadId);
-      }
-      return newSet;
-    });
+    toggleTick(threadId);
   }, []);
 
-  // Resolve the WHOLE conversation an action was taken on. A per-row hover
-  // button hands us only the representative email's id (latestEmail/badgeEmailId);
-  // acting on that single id left a multi-message thread's siblings untouched.
-  // Find the on-screen thread this id belongs to and return every message id, so
-  // archive/delete/read/star/snooze operate on the entire conversation — matching
-  // the detail toolbar and the bulk-select toolbar. Falls back to the lone id if
-  // no thread is found (defensive; shouldn't happen for a rendered row).
-  const visibleThreadFor = useCallback((emailId: string) => visibleThreads.find(
-    t => t.emails.some(e => e.id === emailId) ||
-      t.latestEmail.id === emailId ||
-      t.badgeEmailId === emailId,
-  ), [visibleThreads]);
+  // The conversation a row's hover button was used on. The button hands over one
+  // representative message id; the action is about the whole row, and which of
+  // its messages it touches is `messagesFor`'s answer, as for the toolbar and
+  // the keys. Read when clicked, so the memoized rows keep the same handlers.
+  const scopeOfRow = useCallback((emailId: string): ActionScope | null => {
+    const thread = useSelectionStore.getState().onScreen?.find(
+      (t) => t.badgeEmailId === emailId || t.emails.some((e) => e.id === emailId),
+    );
+    return thread ? rowScope(thread) : null;
+  }, []);
 
-  const threadEmailIdsFor = useCallback((emailId: string): string[] => {
-    const thread = visibleThreadFor(emailId);
-    // Narrowed for Drafts by the SAME rule the bulk toolbar uses: the hover
-    // trash icon on a draft row must not delete the mail it replies to either.
-    return thread
-      ? actionableEmailIds(thread.emails, viewIsDrafts, conversationFolders, trashFolderPaths)
-      : [emailId];
-  }, [visibleThreadFor, viewIsDrafts, conversationFolders, trashFolderPaths]);
+  const removeRow = useCallback((action: RemovalAction, emailId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const scope = scopeOfRow(emailId);
+    if (scope) removeConversations(action, scope);
+  }, [scopeOfRow]);
 
   const toggleStar = useCallback((emailId: string, currentlyStarred: boolean, e: React.MouseEvent) => {
     e.stopPropagation();
     // Star the conversation's LATEST message, unstar every copy — the same rule
     // as the bulk toolbar (one state update + one IMAP call either way).
-    const thread = visibleThreadFor(emailId);
-    const ids = thread
-      ? selectedStarTargetIdsFor({
-        visibleThreads: [thread], selectedThreadIds: new Set([thread.threadId]),
-        viewIsDrafts, conversationFolders, trashFolderPaths,
-      }, !currentlyStarred)
-      : [emailId];
-    bulkMarkStarred(ids, !currentlyStarred);
-  }, [bulkMarkStarred, visibleThreadFor, viewIsDrafts, conversationFolders, trashFolderPaths]);
+    const scope = scopeOfRow(emailId);
+    if (scope) bulkMarkStarred(scopeIds(currentlyStarred ? 'unstar' : 'star', scope), !currentlyStarred);
+  }, [bulkMarkStarred, scopeOfRow]);
 
-  const handleArchive = useCallback(async (emailId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    bulkRemoveEmails(threadEmailIdsFor(emailId), 'archive');
-  }, [bulkRemoveEmails, threadEmailIdsFor]);
+  const handleArchive = useCallback((emailId: string, e: React.MouseEvent) => removeRow('archive', emailId, e), [removeRow]);
 
-  const handleDelete = useCallback(async (emailId: string, e: React.MouseEvent) => {
+  const handleDelete = useCallback((emailId: string, e: React.MouseEvent) => removeRow('delete', emailId, e), [removeRow]);
+
+  // Back to the Inbox from Trash (drops the Trash tag, adds INBOX, and moves the
+  // messages on the server): only what is in Trash. False: there was nothing to do.
+  const restoreFrom = useCallback((scope: ActionScope | null): boolean => {
+    const ids = scope ? scopeIds('restore', scope) : [];
+    if (ids.length === 0) return false;
+    void restoreFromTrash(ids).then((restored) => {
+      const failed = ids.length - restored.length;
+      if (failed > 0) {
+        showActionNotice(`Could not restore ${failed} message${failed === 1 ? '' : 's'}. ${failed === 1 ? 'It remains' : 'They remain'} in Trash. ${tryAgainText(useEmailStore.getState().connectionStatus)}`);
+      }
+    }).catch(() => {
+      showActionNotice(`Could not restore the messages. They remain in Trash. ${tryAgainText(useEmailStore.getState().connectionStatus)}`);
+    });
+    return true;
+  }, [restoreFromTrash]);
+
+  const handleRestore = useCallback((emailId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    bulkRemoveEmails(threadEmailIdsFor(emailId), 'delete');
-  }, [bulkRemoveEmails, threadEmailIdsFor]);
+    restoreFrom(scopeOfRow(emailId));
+  }, [restoreFrom, scopeOfRow]);
 
   const handleToggleRead = useCallback(async (emailId: string, isRead: boolean, e: React.MouseEvent) => {
     e.stopPropagation();
-    // Whole-conversation read toggle via the shared batched action (one state
-    // update + one coalesced IMAP bulkAction).
-    bulkMarkRead(threadEmailIdsFor(emailId), !isRead);
-  }, [bulkMarkRead, threadEmailIdsFor]);
+    // One state update + one coalesced IMAP bulkAction.
+    const scope = scopeOfRow(emailId);
+    if (scope) bulkMarkRead(scopeIds(isRead ? 'unread' : 'read', scope), !isRead);
+  }, [bulkMarkRead, scopeOfRow]);
 
-  const handleSnooze = useCallback(async (emailId: string, snoozeUntil: number, e: React.MouseEvent) => {
-    e.stopPropagation();
-    // Snooze is local-only (no IMAP), so looping every message is fine.
-    const ids = threadEmailIdsFor(emailId);
-    for (const id of ids) await snoozeEmail(id, snoozeUntil);
+  const handleSnooze = useCallback(async (emailId: string, snoozeUntil: number) => {
     setSnoozeDropdownThreadId(null);
-  }, [snoozeEmail, threadEmailIdsFor]);
+    const scope = scopeOfRow(emailId);
+    if (scope) await snoozeEmails(scopeIds('snooze', scope), snoozeUntil);
+  }, [snoozeEmails, scopeOfRow]);
 
   const handleUnsnooze = useCallback(async (emailId: string) => {
-    // Unsnooze the whole conversation, not just the representative message.
-    const ids = threadEmailIdsFor(emailId);
-    for (const id of ids) await unsnoozeEmail(id);
-  }, [unsnoozeEmail, threadEmailIdsFor]);
+    const scope = scopeOfRow(emailId);
+    if (scope) await unsnoozeEmails(scopeIds('unsnooze', scope));
+  }, [unsnoozeEmails, scopeOfRow]);
 
   const handleThreadClick = useCallback((thread: EmailThread) => {
-    const emailToSelect = thread.firstUnreadEmail || thread.latestEmail;
-    selectEmail(emailToSelect.id);
+    pickMail(() => selectEmail(entryEmailId(thread, mailViewOf(useEmailStore.getState()))));
+    // Beside the list, and open already: a second click on its row took the keys from it.
+    giveReaderTheKeys();
   }, [selectEmail]);
-
-  const selectAllThreads = () => {
-    if (selectedThreadIds.size === visibleThreads.length) {
-      setSelectedThreadIds(new Set());
-    } else {
-      setSelectedThreadIds(new Set(visibleThreads.map(t => t.threadId)));
-    }
-  };
 
   // Gmail-style select-by-state. Read = thread fully read (no unread message);
   // Starred/Unstarred use the thread-level star aggregate.
@@ -547,16 +544,18 @@ export function EmailList() {
       starred: (t) => t.isStarred,
       unstarred: (t) => !t.isStarred,
     };
-    setSelectedThreadIds(new Set(visibleThreads.filter(match[kind]).map(t => t.threadId)));
+    tickOnly(visibleThreads.filter(match[kind]).map(t => t.threadId));
   };
 
   const handleRefresh = () => {
     if (syncing) return;
+    // Asked for the list as it is now: only the open mail keeps its place in it.
+    forgetReadRows();
     // In All Inboxes, refresh must sync EVERY account (active + background) and
     // re-merge — not just the active one. runBackgroundSyncCycle syncs the
     // non-active accounts (and refreshes the unified list); syncEmails covers
     // the active account.
-    if (selectedVirtualFolder === 'virtual-unified') {
+    if (selectedVirtualFolder === ALL_INBOXES) {
       syncEmails();
       void runBackgroundSyncCycle();
     } else {
@@ -566,70 +565,51 @@ export function EmailList() {
 
   // --- Bulk Action Handlers ---
 
-  const getSelectedEmailIds = (): string[] =>
-    selectedEmailIdsFor({ visibleThreads, selectedThreadIds, viewIsDrafts, conversationFolders, trashFolderPaths });
-
-  const handleBulkArchive = () => {
-    const ids = getSelectedEmailIds();
-    bulkRemoveEmails(ids, 'archive');
-    setSelectedThreadIds(new Set());
+  // Each acts on the ticked rows. They are unticked once they are gone: with
+  // nothing to do, or after "Cancel", the ticks stay for another choice.
+  const removeTicked = (action: RemovalAction) => {
+    const scope = tickedScope();
+    if (scope) removeConversations(action, scope);
   };
 
-  const handleBulkDelete = () => {
-    const ids = getSelectedEmailIds();
-    bulkRemoveEmails(ids, 'delete');
-    setSelectedThreadIds(new Set());
-  };
+  const handleBulkArchive = () => removeTicked('archive');
+  const handleBulkDelete = () => removeTicked('delete');
+  const handleBulkMoveToSpam = () => removeTicked('spam');
 
   const handleBulkMarkRead = (read: boolean) => {
-    bulkMarkRead(getSelectedEmailIds(), read);
-    setSelectedThreadIds(new Set());
+    const scope = tickedScope();
+    if (scope) bulkMarkRead(scopeIds(read ? 'read' : 'unread', scope), read);
+    clearTicks();
   };
 
   const handleBulkMarkStarred = (starred: boolean) => {
-    bulkMarkStarred(selectedStarTargetIdsFor({ visibleThreads, selectedThreadIds, viewIsDrafts, conversationFolders, trashFolderPaths }, starred), starred);
-    setSelectedThreadIds(new Set());
+    const scope = tickedScope();
+    if (scope) bulkMarkStarred(scopeIds(starred ? 'star' : 'unstar', scope), starred);
+    clearTicks();
   };
 
-  const handleBulkMoveToSpam = () => {
-    const ids = getSelectedEmailIds();
-    bulkRemoveEmails(ids, 'spam');
-    setSelectedThreadIds(new Set());
-  };
-
-  // Restore the selection to Inbox from Trash/Spam (the benign `notspam` op:
-  // drops the source-folder tag, adds INBOX, and IMAP-moves the messages).
+  // Restore the selection to Inbox from Trash/Spam (from Spam it is the benign
+  // `notspam` op: drops the source-folder tag, adds INBOX, and IMAP-moves the messages).
   const handleBulkMoveToInbox = () => {
-    const ids = getSelectedEmailIds();
-    if (isTrashFolder) {
-      void restoreFromTrash(ids).then((restored) => {
-        const failed = ids.length - restored.length;
-        if (failed > 0) {
-          window.alert(`Could not restore ${failed} message${failed === 1 ? '' : 's'}. ${failed === 1 ? 'It remains' : 'They remain'} in Trash. Check your connection and try again.`);
-        }
-      }).catch(() => {
-        window.alert('Could not restore the selected messages. They remain in Trash. Check your connection and try again.');
-      });
-    } else bulkRemoveEmails(ids, 'notspam');
-    setSelectedThreadIds(new Set());
+    if (!isTrashFolder) { removeTicked('notspam'); return; }
+    if (restoreFrom(tickedScope())) clearTicks();
   };
 
   const handleBulkMove = (folderId: string) => {
-    const ids = getSelectedEmailIds();
-    bulkMoveToFolder(ids, folderId);
-    setSelectedThreadIds(new Set());
+    const scope = tickedScope();
+    if (scope) fileConversations('move', scope, folderId);
   };
 
   const handleBulkCopy = (folderId: string) => {
-    const ids = getSelectedEmailIds();
-    bulkCopyToFolder(ids, folderId);
     // Copy leaves the originals in view — keep the selection so the user can act again.
+    const scope = tickedScope();
+    if (scope) fileConversations('copy', scope, folderId);
   };
 
   const handleBulkSnooze = async (snoozeUntil: number) => {
-    const ids = getSelectedEmailIds();
-    for (const id of ids) await snoozeEmail(id, snoozeUntil);
-    setSelectedThreadIds(new Set());
+    const scope = tickedScope();
+    clearTicks();
+    if (scope) await snoozeEmails(scopeIds('snooze', scope), snoozeUntil);
   };
 
   const toggleSectionCollapse = (sectionId: string) => {
@@ -660,46 +640,26 @@ export function EmailList() {
 
   // --- Effects ---
 
-  // Listen for keyboard shortcut thread selection toggle
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const threadId = (e as CustomEvent).detail?.threadId;
-      if (!threadId) return;
-      setSelectedThreadIds(prev => {
-        const next = new Set(prev);
-        if (next.has(threadId)) {
-          next.delete(threadId);
-        } else {
-          next.add(threadId);
-        }
-        return next;
-      });
-    };
-    document.addEventListener('sarvinbox:toggle-thread-selection', handler);
-    return () => document.removeEventListener('sarvinbox:toggle-thread-selection', handler);
-  }, []);
-
-  // Listen for keyboard shortcut "b" to open snooze dropdown on highlighted/selected thread
+  // The snooze key on the highlighted row opens that row's menu. Ticked rows
+  // open the bar's, and an open email the reader's (see SnoozeKeyDetail).
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
   useEffect(() => {
-    const handler = () => {
-      const activeId = highlightedEmailId || selectedEmailId;
-      if (!activeId) return;
-      const thread = threadsRef.current.find(t => t.emails.some(e => e.id === activeId));
-      if (thread) {
-        setSnoozeDropdownThreadId(thread.threadId);
-      }
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<SnoozeKeyDetail>).detail;
+      if (detail?.kind === 'highlighted') setSnoozeDropdownThreadId(detail.threadId);
     };
-    document.addEventListener('sarvinbox:open-snooze', handler);
-    return () => document.removeEventListener('sarvinbox:open-snooze', handler);
-  }, [highlightedEmailId, selectedEmailId]);
+    document.addEventListener(OPEN_SNOOZE_EVENT, handler);
+    return () => document.removeEventListener(OPEN_SNOOZE_EVENT, handler);
+  }, []);
 
-  // Auto-scroll list to the active email when selection changes (important for split view after delete/archive)
+  // Auto-scroll list to the active email when selection changes (important for split view after delete/archive).
+  // Not to the row it was left on: the list is back where it was, and that is where the user looks.
   useEffect(() => {
-    if (viewMode === 'no-split') return; // Not needed in no-split (list is hidden when detail is open)
     const activeId = selectedEmailId || highlightedEmailId;
-    if (!activeId) return;
+    const leftRow = cameBackTo.current;
+    cameBackTo.current = null;
+    if (!activeId || activeId === leftRow) return;
     const thread = threadsRef.current.find(t => t.emails.some(e => e.id === activeId));
     if (thread) {
       requestAnimationFrame(() => {
@@ -726,7 +686,7 @@ export function EmailList() {
     if (emailIds.length === 0) return;
 
     const timer = setTimeout(() => {
-      console.log(`[EmailList] Background loading bodies for ${emailIds.length} emails`);
+      log.info(`Background loading bodies for ${emailIds.length} emails`);
       fetchBodiesForVisibleEmails(emailIds);
     }, 500);
 
@@ -738,17 +698,6 @@ export function EmailList() {
     if (!viewingSnoozed) return;
     const id = setInterval(() => setCountdownTick(t => t + 1), 60_000);
     return () => clearInterval(id);
-  }, [viewingSnoozed]);
-
-
-  // Auto-refresh snoozed view when a snooze expires
-  useEffect(() => {
-    if (!viewingSnoozed) return;
-    const handler = () => {
-      useEmailStore.getState().loadSnoozedEmails();
-    };
-    document.addEventListener('sarvinbox:snooze-wakeup', handler);
-    return () => document.removeEventListener('sarvinbox:snooze-wakeup', handler);
   }, [viewingSnoozed]);
 
   // Infinite scroll is replaced by Gmail-style discrete pagination (the Paginator
@@ -769,10 +718,11 @@ export function EmailList() {
     onToggleStar: toggleStar,
     onArchive: handleArchive,
     onDelete: handleDelete,
+    onRestore: isTrashFolder ? handleRestore : undefined,
     onToggleRead: handleToggleRead,
     onSnooze: handleSnooze,
     onUnsnooze: handleUnsnooze,
-  }), [handleThreadClick, toggleThreadSelection, toggleStar, handleArchive, handleDelete, handleToggleRead, handleSnooze, handleUnsnooze]);
+  }), [handleThreadClick, toggleThreadSelection, toggleStar, handleArchive, handleDelete, isTrashFolder, handleRestore, handleToggleRead, handleSnooze, handleUnsnooze]);
 
   const threadUIState = useMemo<RowUIState>(() => ({
     selectedEmailId,
@@ -790,22 +740,24 @@ export function EmailList() {
 
   // Unified "All Inboxes": map accountId -> { color, label } so each row can show
   // a per-account dot. Empty/unused in every other view.
-  const isUnifiedView = selectedVirtualFolder === 'virtual-unified';
   // ── The one top bar ─────────────────────────────────────────────────────
   // Every listing gets a title + pager at the top; the footer pager stays as the
-  // second copy. Previously only the section / All Inboxes / AI-category views
+  // second copy. Previously only the section / AI-category views
   // hand-rolled a bar, so a plain folder (Sent, a user folder) had none — you
   // could only page from the bottom of the list. The sectioned inbox is the one
   // view without one: each section there carries its own pager.
+  const categoryName = useCategoryName(viewingAICategory);
   const listHeader = useMemo(() => {
     if (useDbSections) return null;
     const title = listHeaderTitle({
       sectionLabel: viewingSection ? viewingSectionLabel : null,
       searching: !!searchQuery,
       aiCategory: viewingAICategory,
+      aiCategoryName: categoryName,
       snoozed: viewingSnoozed,
       virtualFolder: selectedVirtualFolder,
       folder: selectedFolder,
+      folders,
     });
     if (title === null) return null;
     if (searchQuery) {
@@ -833,8 +785,8 @@ export function EmailList() {
       onGoToPage: goToEmailPage,
       fixedWindow,
     };
-  }, [useDbSections, viewingSection, viewingSectionLabel, searchQuery, viewingAICategory, viewingSnoozed,
-      selectedVirtualFolder, selectedFolder, searchPage, searchHasMore,
+  }, [useDbSections, viewingSection, viewingSectionLabel, searchQuery, viewingAICategory, categoryName, viewingSnoozed,
+      selectedVirtualFolder, selectedFolder, folders, searchPage, searchHasMore,
       searching, goToSearchPage, closeSectionFullPage, emailsPage, listPageSize, flatThreads.length,
       displayEmails.length, flatTotal, hasMoreEmails, loadingMoreEmails, goToEmailPage, threadPaged, fixedWindow, visibleSearchTotal]);
 
@@ -848,10 +800,11 @@ export function EmailList() {
   // are computed here (not read from the shared uiState inside the row) so a
   // hover change only invalidates the one affected row, not all of them.
   const renderEmailThread = (thread: EmailThread) => {
+    if (isLeftover(thread, leftovers)) return null;
     // Hover actions are a preference (Appearance -> Layout) — see row-hover.ts.
     const isHovered = isRowHovered(showHoverActions, hoveredThreadId, thread.threadId);
     const showSnoozeDropdown = snoozeDropdownThreadId === thread.threadId;
-    const meta = isUnifiedView ? accountMetaById[thread.latestEmail.accountId ?? ''] : undefined;
+    const meta = listsSeveralAccounts ? accountMetaById[thread.latestEmail.accountId ?? ''] : undefined;
     const rowProps = {
       thread,
       actions: threadActions,
@@ -880,14 +833,23 @@ export function EmailList() {
         return 'w-full h-full';
       case 'vertical':
       default:
-        return 'w-96';
+        return 'split-list'; // split-view.css
     }
+  };
+
+  // Escape in the search box clears the search, or leaves the box when it is
+  // empty. It stops here: the global Escape would also close the open email.
+  const handleSearchBoxEscape = (e: React.KeyboardEvent) => {
+    if (e.key !== 'Escape' || !(e.target as Element).matches('form input')) return;
+    e.preventDefault();
+    if (localSearchQuery || searchQuery) handleClearSearch();
+    else (e.target as HTMLElement).blur();
   };
 
   // --- Main inbox ---
 
   return (
-    <div className={`${getListWidth()} ${viewMode === 'vertical' ? 'border-r border-border' : ''} flex flex-col bg-background h-full min-w-0 overflow-hidden`}>
+    <div onKeyDown={handleSearchBoxEscape} className={`${getListWidth()} flex flex-col bg-background h-full min-w-0 overflow-hidden`}>
       {/* Search Bar — always on top */}
       <SearchBar
         placeholder="Search emails..."
@@ -905,54 +867,9 @@ export function EmailList() {
         viewMode={viewMode}
         initialQuery={localSearchQuery}
         searchSuggestions={searchSuggestions}
+        trailing={<SearchRangeSelect onChange={changeSearchRange} />}
         below={searchQuery ? (
-          <div className="mt-2 flex items-center gap-2 flex-wrap">
-            {/* Prominent active-filter chip so it's obvious a filter is applied
-                (and why fewer emails show) — with a one-click clear. */}
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
-              <Filter className="h-3 w-3 shrink-0" />
-              <span className="max-w-[240px] truncate">{searchQuery}</span>
-              <button
-                type="button"
-                onClick={handleClearSearch}
-                aria-label="Clear filter"
-                className="ml-0.5 rounded-full p-0.5 hover:bg-primary/20 transition-colors"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-            <span className="text-xs text-muted-foreground">{visibleSearchTotal || flatThreads.length} results</span>
-            {/* Server-search escalation. Local index is searched first; this lets
-                the user force an IMAP UID SEARCH (and auto-fires when local came
-                back thin) to surface mail not downloaded yet. Single-account /
-                single-folder only — All Inboxes has no one folder to SEARCH. */}
-            {canOfferServerSearch({
-              hasServerSearchableTerms: hasServerSearchableParsedQuery(searchFilter),
-              isUnifiedView,
-            }) && (
-              searchingServer ? (
-                <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  Searching all mail on the server…
-                </span>
-              ) : (
-                <Tooltip content="Search the mail server directly for matches not downloaded yet" delayMs={40}>
-                  <button
-                    type="button"
-                    onClick={() => searchServer()}
-                    aria-label="Search server"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
-                  >
-                    <Globe className="h-3 w-3 shrink-0" />
-                    Search server
-                  </button>
-                </Tooltip>
-              )
-            )}
-            {serverSearchStatus && !searchingServer && (
-              <span className="text-xs text-muted-foreground/80">{serverSearchStatus}</span>
-            )}
-          </div>
+          <SearchStatus onClear={handleClearSearch} />
         ) : activeInboxFilter ? (
           <div className="mt-2 flex items-center gap-2 flex-wrap">
             {/* Quick-filter narrows the sectioned inbox (not a text search) — the
@@ -960,14 +877,16 @@ export function EmailList() {
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400">
               <Filter className="h-3 w-3 shrink-0" />
               <span className="max-w-[240px] truncate">Filtered: {activeInboxFilterLabel}</span>
-              <button
-                type="button"
-                onClick={() => setInboxFilter(null)}
-                aria-label="Clear filter"
-                className="ml-0.5 rounded-full p-0.5 hover:bg-amber-500/20 transition-colors"
-              >
-                <X className="h-3 w-3" />
-              </button>
+              <Tooltip content="Clear filter" delayMs={40}>
+                <button
+                  type="button"
+                  onClick={() => setInboxFilter(null)}
+                  aria-label="Clear filter"
+                  className="ml-0.5 rounded-full p-0.5 hover:bg-amber-500/20 transition-colors"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </Tooltip>
             </span>
           </div>
         ) : undefined}
@@ -982,7 +901,7 @@ export function EmailList() {
         allSelectedAreRead={allSelectedAreRead}
         showViewModeDropdown={showViewModeDropdown}
         setShowViewModeDropdown={setShowViewModeDropdown}
-        onSelectAll={selectAllThreads}
+        onSelectAll={toggleAllTicks}
         onSelectBy={selectThreadsBy}
         onRefresh={handleRefresh}
         onBulkArchive={handleBulkArchive}
@@ -996,6 +915,7 @@ export function EmailList() {
         onBulkCopy={handleBulkCopy}
         isTrashView={isTrashFolder}
         isSpamView={isSpamFolder}
+        selectedAccountIds={selectedAccountIdsOf(visibleThreads, selectedThreadIds, activeAccountId)}
       />
 
       {/* Category Filter Pills */}
@@ -1025,7 +945,9 @@ export function EmailList() {
             fixedWindow={listHeader.fixedWindow}
           />
         )}
-        {loadingEmails || isSearching || (loadingMoreEmails && flatThreads.length === 0) ? (
+        {/* Mail that could not be read is said here, never shown as "nothing there". */}
+        <InboxProblemBar />
+        {showsSpinner ? (
           <div className="flex items-center justify-center p-8">
             <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
           </div>
@@ -1033,7 +955,7 @@ export function EmailList() {
           <div className="p-8 text-center text-muted-foreground text-sm">
             Select a folder to view emails
           </div>
-        ) : flatThreads.length === 0 && !(useDbSections && dbSectionedThreads.length > 0) ? (
+        ) : flatThreads.length === 0 && !(useDbSections && dbSectionedThreads.length > 0) ? unreadable ? null : (
           // `threads` derives from the FLAT `emails` array. On return to the
           // sectioned INBOX, selectFolder clears `emails: []` but keeps the
           // cached `sectionData` (for instant stale sections) — so this guard
@@ -1050,7 +972,7 @@ export function EmailList() {
               // its way. Same folder record the rest of the view resolves from.
               const reason = emptyListReason({
                 syncing: isViewSyncing,
-                neverSynced: !!selectedFolder && !selectedFolder.lastSyncTime,
+                neverSynced: !!viewFolder && !viewFolder.lastSyncTime,
                 searching: !!searchQuery,
                 snoozed: viewingSnoozed,
                 aiCategory: viewingAICategory,
@@ -1062,6 +984,9 @@ export function EmailList() {
                     <span>Syncing emails...</span>
                   </div>
                 );
+              }
+              if (reason === 'no-results') {
+                return <EmptySearch onChangeRange={changeSearchRange} onRetry={() => { void search(searchQuery, getSearchContext()); }} />;
               }
               return EMPTY_LIST_MESSAGES[reason];
             })()}
@@ -1076,7 +1001,7 @@ export function EmailList() {
                 expandedSectionIds={expandedSectionIds}
                 sectionMenuId={sectionMenuId}
                 hoveredPaginationId={hoveredPaginationId}
-                displayEmailsCount={searchQuery ? displayEmails.length : (selectedFolder?.totalCount || displayEmails.length)}
+                displayEmailsCount={searchQuery ? displayEmails.length : (viewFolder?.totalCount || displayEmails.length)}
                 renderThread={renderEmailThread}
                 onToggleCollapse={toggleSectionCollapse}
                 onToggleExpansion={toggleSectionExpansion}
@@ -1090,8 +1015,8 @@ export function EmailList() {
                 sectionLoadingSet={sectionLoading}
                 isSyncing={isViewSyncing}
               />
-            ) : !isInboxFolder || inboxType === 'default' || selectedVirtualFolder || viewingAICategory || viewingSection || sectionedThreads.length === 0 ? (
-              /* Default flat list view (also used for AI category pills + full-page section) */
+            ) : !inSections || sectionedThreads.length === 0 ? (
+              /* Default flat list view (also used for search, AI category pills + full-page section) */
               flatThreads.map((thread) => renderEmailThread(thread))
             ) : (
               /* Client-side section fallback */
@@ -1101,7 +1026,7 @@ export function EmailList() {
                 expandedSectionIds={expandedSectionIds}
                 sectionMenuId={sectionMenuId}
                 hoveredPaginationId={hoveredPaginationId}
-                displayEmailsCount={searchQuery ? displayEmails.length : (selectedFolder?.totalCount || displayEmails.length)}
+                displayEmailsCount={searchQuery ? displayEmails.length : (viewFolder?.totalCount || displayEmails.length)}
                 renderThread={renderEmailThread}
                 onToggleCollapse={toggleSectionCollapse}
                 onToggleExpansion={toggleSectionExpansion}
@@ -1111,7 +1036,7 @@ export function EmailList() {
               />
             )}
 
-            {/* Gmail-style paginator for the flat / unified / AI-category views.
+            {/* Gmail-style paginator for the flat / AI-category views.
                 Discrete pages REPLACE the rows, so the DOM stays bounded to one
                 page. (The sectioned inbox paginates per section — see SectionList.) */}
             {!useDbSections && searchQuery && (

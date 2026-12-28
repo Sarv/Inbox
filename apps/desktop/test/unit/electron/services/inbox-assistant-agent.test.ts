@@ -1,9 +1,13 @@
 import type { EmailRecord } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { compactInboxAgentMessages, INBOX_AGENT_BUDGET } from '../../../../electron/services/inbox-assistant-agent';
 import { inboxAssistantRunSummary } from '../../../../electron/services/inbox-assistant-diagnostics';
 import { createAssistantHarness, lastToolResult, NO_FACTS, type AgentReply, type AgentTurn, type AssistantHarness } from '../../../helpers/assistant-harness';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_700) });
 
 // The Inbox Agent as a loop (docs/INBOX_AGENT_HARNESS.md, Phase 1): the model
 // picks tools, the host runs them over REAL account databases, and the answer
@@ -50,7 +54,8 @@ describe('every typed question', () => {
   it('reaches the agent, and is recorded as its route', async () => {
     for (const question of ['What can you do?', 'Review my unread emails', 'Mark all BigBlueButton emails as read']) {
       harness.agentTurns.length = 0;
-      script(answer([], 'Done.'));
+      // Not "Done.": after a request that changed nothing, that is refused and asked again.
+      script(answer([], 'Understood.'));
       const exchange = await ask(question);
       expect(harness.agentTurns, question).toHaveLength(1);
       expect(harness.agentTurns[0]!.messages[1]!.content).toBe(`User request: ${question}`);
@@ -108,6 +113,26 @@ describe('answers grounded in what the tools showed', () => {
     expect(exchange.answer.coverage[0]).toMatchObject({ reviewedMessages: 1 });
   });
 
+  // Breaks: a mail that came at 23:50 is said to be from 18:20, as a verified fact, and
+  // the right time is refused: the opened email showed its date in UTC, everything else local.
+  it('states the time of an opened email in the user\'s own zone', async () => {
+    // Named as people write it, though the system still says "Asia/Calcutta".
+    harness.deps.timeZone = () => 'Asia/Calcutta';
+    await mail('primary', 'late', { date: Date.parse('2026-12-23T18:20:00Z') / 1000 });
+    const seen: string[] = [];
+    const says = (clock: string) => (turn: AgentTurn) => {
+      seen.push(lastToolResult(turn));
+      const line = /^.*2026-12-23T.*$/m.exec(seen[0]!)![0];
+      return answer([fact(`It was sent on 2026-12-23 at ${clock}.`, ['S1'], [['S1', line]])]);
+    };
+    script(call('search_mail', {}), call('read_message', { id: 'S1' }), says('18:20'), says('23:50'));
+    const exchange = await ask('When was it sent?');
+    expect(seen[0]).toContain('Local date/time (Asia/Kolkata): 2026-12-23T23:50:00+05:30');
+    expect(seen[0]).not.toContain('18:20');
+    expect(seen[1]).toContain('fact 1');
+    expect(exchange.answer.text).toBe('It was sent on 2026-12-23 at 23:50. [S1]');
+  });
+
   // Breaks: an invented quote passes, or a correct second attempt is thrown away.
   it('turns away a quote the email does not contain, and keeps the corrected answer', async () => {
     await mail('primary', 'quote', { cleanBody: 'Total price INR 12,000.' });
@@ -120,17 +145,51 @@ describe('answers grounded in what the tools showed', () => {
       },
       turn => {
         expect(lastToolResult(turn)).toContain('fact 1: missing exact quote');
+        // Breaks: the repair is told only "missing exact quote" and retypes the same line.
+        expect(lastToolResult(turn)).toContain('copy a shorter piece of one line exactly as shown');
         return answer([fact('The price is INR 12,000.', ['S1'], [['S1', 'Total price INR 12,000.']])]);
       },
     );
     const exchange = await ask('What is the price?');
     expect(exchange.answer.text).toBe('The price is INR 12,000. [S1]');
     expect(exchange.diagnostics?.answer).toMatchObject({
-      first: { format: 'valid', factsReturned: 1, factsVerified: 0, rejected: { missing_exact_quote: 1 } },
+      first: { format: 'valid', factsReturned: 1, factsVerified: 0, rejected: { missing_exact_quote: 1 }, quoteChecks: { not_found: 1 } },
       repair: { reason: 'rejected_facts', pass: { factsVerified: 1 }, factsRecovered: 1 }, factsFinal: 1,
     });
     // The first turn asked to read an id no tool had returned yet.
     expect(harness.agentTurns[1]!.messages.at(-1)!.content).toContain('S1 is not an email id from this conversation');
+  });
+
+  // Breaks: a fact citing two emails with a quote for one is refused as "missing
+  // exact quote"; the repair is not told which id lacks one and repeats it.
+  it('tells the repair which cited email has no quote, or which one holds it', async () => {
+    await mail('primary', 'one', { cleanBody: 'Total price INR 12,000.' });
+    await mail('primary', 'two', { cleanBody: 'The offer is valid until Friday.' });
+    const ids: string[] = [];
+    script(
+      call('search_mail', {}),
+      turn => {
+        const rows = lastToolResult(turn).split('\n');
+        const idOf = (text: string) => /^(S\d+)/.exec(rows[rows.findIndex(row => row.includes(text)) - 1]!)![1]!;
+        ids.push(idOf('INR 12,000'), idOf('until Friday'));
+        return answer([
+          fact('The price is INR 12,000.', [ids[0]!, ids[1]!], [[ids[0]!, 'Total price INR 12,000.']]),
+          fact('The offer is valid until Friday.', [ids[0]!], [[ids[0]!, 'The offer is valid until Friday.']]),
+        ]);
+      },
+      turn => {
+        expect(lastToolResult(turn)).toContain(`fact 1: missing exact quote (no quote for ${ids[1]}`);
+        expect(lastToolResult(turn)).toContain(`fact 2: missing exact quote (the quote given for ${ids[0]} is in ${ids[1]}, not in ${ids[0]}: cite ${ids[1]})`);
+        return answer([fact('The price is INR 12,000.', [ids[0]!], [[ids[0]!, 'Total price INR 12,000.']])]);
+      },
+    );
+    const exchange = await ask('What is the price?');
+    expect(exchange.answer.sourceStatus).toBe('verified');
+    expect(exchange.diagnostics?.answer?.first?.quoteChecks).toEqual({ no_quote: 1, other_source: 1 });
+    // The log line names the problem and nothing from the mail.
+    const line = inboxAssistantRunSummary('r', 'completed', exchange.diagnostics!);
+    expect(line).toContain(' quote_checks=no_quote:1,other_source:1');
+    expect(line).not.toContain('Friday');
   });
 
   // Breaks: two bad answers leave the user with an invented fact instead of an honest "not verified".
@@ -142,7 +201,9 @@ describe('answers grounded in what the tools showed', () => {
       answer([fact('Price INR 15,000.', ['S9'], [['S9', 'INR 15,000']])]),
     );
     const exchange = await ask('What is the price?');
-    expect(exchange.answer.text).toMatch(/^I found related mail, but could not verify/);
+    // Breaks: "Open the sources to review them" above no sources at all.
+    expect(exchange.answer.sources).toEqual([]);
+    expect(exchange.answer.text).toMatch(/^I looked at your mail, but could not verify an answer from it/);
     expect(exchange.answer.warnings).toContain('Some AI statements were omitted because their source references or excerpts could not be verified.');
     expect(exchange.diagnostics?.answer?.repair?.pass?.rejected).toEqual({ unknown_source: 1 });
     expect(exchange.diagnostics?.outcome).toBe('no_evidence');
@@ -474,6 +535,22 @@ describe('budgets', () => {
     expect(harness.agentTurns.at(-1)!.messages.at(-1)!.content).toContain('This is your last turn');
     expect(exchange.diagnostics?.agent?.stop).toBe('step_limit');
     expect(exchange.answer.warnings).toContain('The agent ran out of steps before it could finish. Ask a narrower question.');
+    expect(exchange.answer.text).toBe('I ran out of steps before I could finish an answer. Ask a narrower question.');
+  });
+
+  // Breaks: a run that used up its steps is shown as "related mail", or its sources stand
+  // there without a word; and with sources the usual sentence no longer points at them.
+  it.each([
+    ['unfinished', 'I ran out of steps before I could finish an answer. Ask a narrower question. The mail I read so far is listed below.'],
+    ['refused', 'I found related mail, but could not verify an answer from the available content. Open the sources to review them.'],
+  ])('says what the listed mail is when the answer is %s', async (how, text) => {
+    await mail('primary', 'quote', { cleanBody: 'Total price INR 12,000.' });
+    const wrong = answer([fact('Price INR 15,000.', ['S1'], [['S1', 'INR 15,000']])]);
+    script(call('search_mail', {}), call('read_message', { id: 'S1' }), ...(how === 'refused' ? [wrong, wrong] : [call('count_mail', {})]));
+    const exchange = await ask('What is the price?');
+    expect(exchange.answer.sources.map(source => source.emailId)).toEqual(['quote']);
+    expect(exchange.answer.sourceStatus).toBe('related');
+    expect(exchange.answer.text).toBe(text);
   });
 
   // Breaks: one turn with dozens of calls slips past every per-run budget.

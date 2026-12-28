@@ -84,11 +84,14 @@ export function loadSignatureState(): SignatureState {
     const raw = localStorage.getItem(SETTINGS_KEY);
     const s: Partial<AppSettings> = raw ? JSON.parse(raw) : {};
     const migrated = migrateSignatures(s);
+    // Never chosen: the first signature. Chosen to be none ("No signature"): none.
+    const defaultOf = (chosen: string | undefined, id: string): string =>
+      id || (typeof chosen === 'string' ? '' : migrated.signatures[0]?.id ?? '');
     return {
       enabled: !!s.signatureEnabled,
       signatures: migrated.signatures,
-      defaultNew: migrated.defaultSignatureNew,
-      defaultReply: migrated.defaultSignatureReply,
+      defaultNew: defaultOf(s.defaultSignatureNew, migrated.defaultSignatureNew),
+      defaultReply: defaultOf(s.defaultSignatureReply, migrated.defaultSignatureReply),
       accountSignatures: (s.accountSignatures && typeof s.accountSignatures === 'object') ? s.accountSignatures : {},
     };
   } catch {
@@ -149,11 +152,11 @@ export function normalizeSignatureHtml(html: string): string {
 export function getSignatureHtml(context: 'new' | 'reply', accountId?: string): string {
   const { enabled, signatures, defaultNew, defaultReply, accountSignatures } = loadSignatureState();
   if (!enabled || signatures.length === 0) return '';
+  const withId = (id: string | undefined) => (id ? signatures.find((x) => x.id === id) : undefined);
   // Per-account override first (reply from Gmail → Gmail's signature), then the
-  // global default for the context.
-  const perAccount = accountId ? accountSignatures[accountId]?.[context] : undefined;
-  const globalId = context === 'reply' ? defaultReply : defaultNew;
-  const id = perAccount || globalId;
-  const sig = signatures.find((x) => x.id === id) || (id ? undefined : signatures[0]);
+  // global default for the context. One that names a deleted signature is no
+  // override: Settings shows that account on "Use default".
+  const sig = withId(accountId ? accountSignatures[accountId]?.[context] : undefined)
+    ?? withId(context === 'reply' ? defaultReply : defaultNew);
   return normalizeSignatureHtml(sig?.html || '');
 }

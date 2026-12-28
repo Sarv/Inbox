@@ -33,6 +33,7 @@ const h = vi.hoisted(() => ({
   persist: vi.fn(),
   quiesce: vi.fn(),
   proof: vi.fn(),
+  remind: vi.fn(),
   clearRemoved: vi.fn(),
   primary: null as string | null,
   legacy: false,
@@ -69,6 +70,7 @@ vi.mock('../../../../electron/services/accounts-registry', () => {
     deleteAppSetting: () => {},
   };
 });
+vi.mock('../../../../electron/services/mailbox-recovery', () => ({ remindAboutMailbox: h.remind }));
 vi.mock('../../../../electron/services/account-add-proof', () => ({ takeVerifiedAccount: h.proof }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({
   deleteAccountData: async () => {},
@@ -127,6 +129,7 @@ beforeEach(async () => {
   h.quiesce.mockReset().mockImplementation(async (id: string) => { h.open.delete(id); h.calls.push(`close:${id}`); });
   h.proof.mockReset().mockReturnValue(false);
   h.clearRemoved.mockReset();
+  h.remind.mockReset();
 });
 
 describe('accounts:setActive — only configured accounts', () => {
@@ -196,6 +199,8 @@ describe('accounts:setActive — transactional: a failure leaves main where it w
     expect(res).toEqual({ success: false, error: 'That account could not be opened right now. Try again in a moment.', code: 'ACCOUNT_UNAVAILABLE' });
     expect(h.calls).toEqual([]);
     expectStillOnA();
+    // Breaks: clicking an account whose mailbox is damaged just does nothing.
+    expect(h.remind).toHaveBeenCalledExactlyOnceWith('acct-b');
   });
 
   // Breaks: an open that THROWS after the pointer had moved returned
@@ -207,6 +212,8 @@ describe('accounts:setActive — transactional: a failure leaves main where it w
     await expect(setActive('acct-b')).resolves.toEqual({ success: false, error: 'Could not switch to that account. Try again.' });
     expect(h.calls).toEqual([]);
     expectStillOnA();
+    // Breaks: clicking an account whose file may not be opened just does nothing.
+    expect(h.remind).toHaveBeenCalledExactlyOnceWith('acct-b');
   });
 
   // Breaks: a failed persist left main pointing at acct-b while the window,

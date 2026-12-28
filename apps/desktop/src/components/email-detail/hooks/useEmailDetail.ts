@@ -1,5 +1,5 @@
 import { hasGlobalDomParser } from '@sarv-in/email-chat-view/transform';
-import type { EmailRecord, SendPgpRequest } from '@sarvinbox/core';
+import type { EmailRecord, SendFollowUpRequest, SendPgpRequest } from '@sarvinbox/core';
 import {
   compareConversationOrder,
   conversationFoldersOf,
@@ -7,11 +7,15 @@ import {
   conversationSenders,
   latestConversationMember,
 } from '@sarvinbox/core/conversation-membership';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { messageIdForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import prettyBytes from 'pretty-bytes';
-import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
+import { useState, useCallback, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 
-import { classifyFolder } from '../../../config/folder-mapping';
+import { focusTextIn } from '../../../hooks/useComposerKeys';
+import { savedDraftIdOf } from '../../../hooks/useDraftAutosave';
+import { useMarkReadOnOpen } from '../../../hooks/useMarkReadOnOpen';
 import { useMountedTimeout, type MountedTimeout } from '../../../hooks/useMountedTimeout';
 import { isAutoChatViewEnabled, isConversationModeEnabled } from '../../../services/ai-features';
 import {
@@ -22,32 +26,52 @@ import {
   type SignatureDetectionResult,
 } from '../../../services/ai-service';
 import { populateCacheFromBody } from '../../../services/image-cache';
+import { showActionNotice } from '../../../store/action-notice';
+import {
+  fileConversations, openScope, removeConversations, scopeIds,
+  type ActionScope, type RemovalAction,
+} from '../../../store/conversation-actions';
 import { useEmailStore } from '../../../store/email-store';
+import { asOwnedNow } from '../../../store/leaving-mail';
+import { listedFolderOf } from '../../../store/listed-folder';
+import { openAnswerPopup } from '../../../store/popup-answer';
+import { loadMailAfterOpen, needsReaderPage, readerPlace, readerWalk, rowBeside, turnReaderPage } from '../../../store/reader-place';
+import { readOn, wasPicked } from '../../../store/reader-walk';
 import type { LocalCalendarAvailability } from '../../../types/local-calendar';
 import { needsAttachmentMetadata } from '../../../utils/attachment-metadata';
 import { collapseDuplicateMessages } from '../../../utils/duplicate-messages';
+import { withoutEncryptedSource } from '../../../utils/encrypted-message';
 import { filterDraftFromSender, openFilterEditor } from '../../../utils/filter-draft-bridge';
-import { toForwardSource } from '../../../utils/forward-quote';
-import { paneAccountOf } from '../../../utils/pane-account';
-import { savedDraftContent } from '../../../utils/saved-draft-content';
-import { isDraftEmail } from '../../../utils/thread-utils';
+import { isOptimisticSentId } from '../../../utils/optimistic-sent';
+import { messageAccountOf, namedAccountOf, paneAccountOf } from '../../../utils/pane-account';
+import type { PgpChoice } from '../../../utils/pgp-compose';
+import { popupHoldsDraft } from '../../../utils/popup-draft';
+import { replyRecipients } from '../../../utils/reply-recipients';
+import { showsConversationOf } from '../../../utils/restored-conversation';
+import { saveMessage } from '../../../utils/save-message';
+import { savedDraftContent, savedDraftRecipients } from '../../../utils/saved-draft-content';
+import { isDraftEmail, type EmailThread } from '../../../utils/thread-utils';
 import { openTranslation } from '../../../utils/translate';
-import { composeAiTurns, firstEmailFacts } from '../ai-view-compose';
-import { polishEntriesOf, threadTurns } from '../chat-message-adapter';
+import { tryAgainText } from '../../connection-status';
+import { detachedMailView, entryEmailId, isOpenInTrash, mailViewOf, type MessageAction } from '../../email-list/bulk-selection';
+import { composeAiTurns, hasLargeBody } from '../ai-view-compose';
+import { polishEntriesFromText, polishEntriesOf, threadTurns } from '../chat-message-adapter';
 import { chatViewRulesFor } from '../chat-view-rules';
 import { composerDraftFor, type ComposerSeed } from '../composer-target';
 import { printDocumentFor } from '../print-document';
-import { readerCurrentUserEmail, readerFolderFlags, type EmailReaderOptions } from '../reader-options';
+import { readerCurrentUserEmail, readerIsInSpam, type EmailReaderOptions } from '../reader-options';
 import type { EmailDetailContext } from '../types';
 import {
   getInitials,
   getAvatarColor,
   parseAttachments,
   pendingSendThreadKeys,
+  popupWritesIn,
   shouldSuppressDraftAutoOpen,
   threadKeysOf,
 } from '../utils';
 
+import { useFirstEmailFacts } from './useFirstEmailFacts';
 import { useFirstEmailSplit } from './useFirstEmailSplit';
 
 const log = createLogger('EmailDetail');
@@ -80,32 +104,39 @@ function replySubjectFor(draftSubject?: string | null, parentSubject?: string | 
   return parent.toLowerCase().startsWith('re:') ? parent : `Re: ${parent}`;
 }
 
-/** Bring a thread member's card into view (ThreadList renders it as `thread-<id>`). */
+/**
+ * Bring a thread member's card into view (ThreadList renders it as `thread-<id>`).
+ * One higher than the reading pane from its top: centred, its text filled the
+ * pane, and who wrote it and when stood above.
+ */
 function scrollThreadCardIntoView(emailId: string): void {
-  document.getElementById(`thread-${emailId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const card = document.getElementById(`thread-${emailId}`);
+  const pane = card?.closest('[data-email-detail-scroll]');
+  card?.scrollIntoView({ behavior: 'smooth', block: pane && card.offsetHeight > pane.clientHeight ? 'start' : 'center' });
 }
 
-const INLINE_REPLY = { composerId: 'inline-reply-compose', field: '.ProseMirror, [contenteditable="true"]' };
-const INLINE_FORWARD = { composerId: 'inline-forward-compose', field: 'input[type="text"]' };
+const focusFirstField = (composer: Element): boolean => {
+  const field = composer.querySelector<HTMLElement>('input[type="text"]');
+  field?.focus();
+  return !!field;
+};
+const INLINE_REPLY = { composerId: 'inline-reply-compose', focus: focusTextIn };
+const INLINE_FORWARD = { composerId: 'inline-forward-compose', focus: focusFirstField };
 
 /**
- * Scroll an inline composer into view and focus its first field. The composer
- * mounts a beat after whatever opened it, so look after 100 ms, then up to five
- * more times 150 ms apart.
+ * Scroll an inline composer into view and put the cursor where its writing
+ * starts. The composer mounts a beat after whatever opened it, so look after
+ * 100 ms, then up to five more times 150 ms apart.
  */
 function focusComposerWhenMounted(
   later: MountedTimeout,
-  { composerId, field }: { composerId: string; field: string },
+  { composerId, focus }: { composerId: string; focus: (composer: Element) => boolean },
 ): void {
   const tryFocus = (attempt: number) => {
     const composer = document.getElementById(composerId);
     if (composer) {
       composer.scrollIntoView({ behavior: 'smooth', block: 'end' });
-      const input = composer.querySelector<HTMLElement>(field);
-      if (input) {
-        input.focus();
-        return;
-      }
+      if (focus(composer)) return;
     }
     if (attempt < 5) later(() => tryFocus(attempt + 1), 150);
   };
@@ -113,27 +144,25 @@ function focusComposerWhenMounted(
 }
 
 export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailContext | null {
-  const autoMarkRead = options.autoMarkRead !== false;
+  // The user's own setting, and a pane that must never mark (the assistant's).
+  const markReadOnOpen = useMarkReadOnOpen();
+  const autoMarkRead = markReadOnOpen && options.autoMarkRead !== false;
   const autoMarkReadRef = useRef(autoMarkRead);
   useLayoutEffect(() => { autoMarkReadRef.current = autoMarkRead; }, [autoMarkRead]);
   const {
     emails,
     folders,
-    selectedFolderId,
     selectedEmailId,
     selectEmail,
-    threadEmails: rawThreadEmails,
+    threadEmails: storedThreadEmails,
     loadingThread,
     markAsRead,
     deleteEmail,
     archiveEmail,
-    bulkRemoveEmails,
     restoreFromTrash,
     moveToSpam,
-    moveFromSpam,
     clearSelectedEmail,
     manuallyMarkedUnreadId,
-    openCompose,
     editDraftInComposer,
     searchResults,
     searchQuery,
@@ -143,8 +172,8 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     fetchEmailBody,
     loadingBodies,
     failedBodies,
-    snoozeEmail,
-    unsnoozeEmail,
+    snoozeEmails,
+    unsnoozeEmails,
     markAsStarred,
     setEmailLabel,
     restoreDraft,
@@ -154,6 +183,9 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     activeAccountId,
     viewAccountId,
   } = useEmailStore();
+  const listedFolder = useEmailStore(listedFolderOf);
+  // As they may be shown: see `withoutEncryptedSource`. Every body below is read from these rows.
+  const rawThreadEmails = useMemo(() => storedThreadEmails.map(withoutEncryptedSource), [storedThreadEmails]);
 
   // Where this account's drafts and sent copies live (provider paths such as
   // `INBOX.Drafts` / `INBOX.Sent` included), by the folder classifier — the
@@ -205,19 +237,21 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   const [mainEmailExpanded, setMainEmailExpanded] = useState(false);
   const [showInlineReply, setShowInlineReply] = useState(false);
   const [inlineReplyMode, setInlineReplyMode] = useState<'reply' | 'replyAll'>('reply');
+  // The box is on screen for its saved draft, not because the user asked for it.
+  const [inlineReplyOpenedItself, setInlineReplyOpenedItself] = useState(false);
   const [replyingToEmail, setReplyingToEmail] = useState<any | null>(null);
   // The reply composer's seed — a draft reopened by Undo send, or the saved/AI
   // draft auto-opened for the thread — recorded with the message it was
   // written for. Composers get it only on that message (see inlineReplyDraft
   // below); moving the composer elsewhere does NOT drop it, so coming back to
   // that message brings the draft (and its stored Message-ID) back with it.
-  const [inlineReplySeed, setInlineReplySeed] = useState<ComposerSeed<{ to: string; cc: string; subject?: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; isAIDraft?: boolean; aiReasoning?: string; agentDecisionId?: string; pgpEncrypted?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest }> | undefined>(undefined);
-  const inlineReplyHandlerRef = useRef<(mode: 'reply' | 'replyAll') => void>(() => { });
+  const [inlineReplySeed, setInlineReplySeed] = useState<ComposerSeed<{ to: string; cc: string; bcc?: string; from?: string; subject?: string; htmlContent: string; attachments: any[]; draftMessageId?: string; composeId?: string; unsaved?: boolean; isAIDraft?: boolean; aiReasoning?: string; agentDecisionId?: string; pgpEncrypted?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest; pgpChoice?: PgpChoice; followUp?: SendFollowUpRequest }> | undefined>(undefined);
+  const inlineReplyHandlerRef = useRef<(mode: 'reply' | 'replyAll', goesOnWriting?: boolean) => void>(() => { });
   const consumedReplyRequestRef = useRef<number | null>(null);
   const [showInlineForward, setShowInlineForward] = useState(false);
   const [forwardingEmail, setForwardingEmail] = useState<any | null>(null);
   // The forward's seed (what Undo send restored), on the same terms as the reply's.
-  const [inlineForwardSeed, setInlineForwardSeed] = useState<ComposerSeed<{ to: string; cc: string; htmlContent: string; attachments: any[]; draftMessageId?: string; unsaved?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest }> | undefined>(undefined);
+  const [inlineForwardSeed, setInlineForwardSeed] = useState<ComposerSeed<{ to: string; cc: string; htmlContent: string; attachments: any[]; draftMessageId?: string; composeId?: string; unsaved?: boolean; pgpEncrypted?: boolean; calendarAvailability?: LocalCalendarAvailability; pgpUnlock?: SendPgpRequest; pgpChoice?: PgpChoice; followUp?: SendFollowUpRequest }> | undefined>(undefined);
   const inlineForwardHandlerRef = useRef<() => void>(() => { });
   // What each open composer is handed: its seed, only when the seed was written
   // for the message that composer is open on — never another message's.
@@ -238,11 +272,10 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // view; the user can switch to AI View on demand.
   const [showAIView, setShowAIView] = useState(false);
   const scheduledAutoReadRef = useRef<Set<string>>(new Set());
-  // Defensive loop-breaker: how many times we've fired an auto-read for an email
-  // in the CURRENT selection. If a mark-read keeps failing (e.g. the row's tags
-  // revert to unread), the effect would otherwise re-arm forever. Capped per
-  // selection; reset when the selected email changes.
-  const autoReadAttemptsRef = useRef<Map<string, number>>(new Map());
+  // The read marks of THIS opening: each message's one, and whether it was stored.
+  // A new map for each opened email, so an answer that comes late can tell that
+  // its opening is over.
+  const readMarksRef = useRef(new Map<string, Promise<boolean>>());
   const bodyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bodyRetryCountRef = useRef(0);
 
@@ -256,9 +289,11 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // Resolve the selection BEFORE filtering drafts out of conversation members.
   // A Drafts-list refresh can omit the selected row while its raw thread still
   // holds it; drafts belong in the editor, but remain a valid selection anchor.
-  const selectedRow = options.threadOnly ? rawThreadEmails.find((e) => e.id === selectedEmailId) : emails.find((e) => e.id === selectedEmailId)
-    || (searchQuery ? searchResults.find((e) => e.id === selectedEmailId) : undefined)
-    || rawThreadEmails.find((e) => e.id === selectedEmailId);
+  const selectedListRow = options.threadOnly ? undefined : emails.find((e) => e.id === selectedEmailId)
+    || (searchQuery ? searchResults.find((e) => e.id === selectedEmailId) : undefined);
+  const selectedRow = selectedListRow
+    ? withoutEncryptedSource(selectedListRow)
+    : rawThreadEmails.find((e) => e.id === selectedEmailId);
 
   // Autosave durably writes a replacement draft, then removes the old row.
   // Keep the open editor's selection anchor for its lifetime: changing the
@@ -327,14 +362,58 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // rebuild — so a heavy email (e.g. a calendar invite whose body loads async)
   // never stayed still for 3s and never got marked read. These keys change only
   // when the actual read/expanded state changes.
-  const selectedEmailUnread = !!selectedEmail && !(selectedEmail.tags || '').includes('|read|');
+  // The card is `displayEmail`, which is not the selected row when the selected
+  // message is a later member: marking the selected one left the open card unread.
+  const cardId = displayEmail?.id;
+  const cardUnread = !!displayEmail && !(displayEmail.tags || '').includes('|read|');
   const expandedUnreadKey = threadEmails
-    .filter(e => e.id !== selectedEmailId && expandedThreads.has(e.id) && !(e.tags || '').includes('|read|'))
+    .filter(e => e.id !== cardId && expandedThreads.has(e.id) && !(e.tags || '').includes('|read|'))
     .map(e => e.id)
     .sort()
     .join(',');
 
-  // Auto-mark the selected + any expanded unread emails as read immediately on
+  useEffect(() => { readMarksRef.current = new Map(); }, [selectedEmailId]);
+
+  // A message that is open and read has been dealt with: when it turns unread now,
+  // that was done on purpose, here or on another device, and it stays unread.
+  useEffect(() => {
+    if (!autoMarkRead || loadingThread || !threadEmails.some((e) => e.id === selectedEmailId)) return;
+    for (const { id, tags } of threadEmails) {
+      const shown = id === cardId ? mainEmailExpanded : expandedThreads.has(id);
+      if (shown && (tags || '').includes('|read|') && !readMarksRef.current.has(id)) {
+        readMarksRef.current.set(id, Promise.resolve(true));
+      }
+    }
+  }, [autoMarkRead, selectedEmailId, loadingThread, threadEmails, cardId, mainEmailExpanded, expandedThreads]);
+
+  // Mark a mail of the open conversation read, once for each opening. Two effects
+  // ask, and a list that was read just before the mark was stored brings the mail
+  // back as unread and makes them ask again: the one mark, running or stored,
+  // answers for all of them. One that failed has turned the row back to unread,
+  // where the user sees it; the next opening asks again.
+  const markReadOnce = useCallback(async (emailId: string) => {
+    const marks = readMarksRef.current;
+    const earlier = marks.get(emailId);
+    if (!earlier) {
+      const asked = markAsRead(emailId, true);
+      marks.set(emailId, asked.then((answer) => answer?.stored ?? true, () => false));
+      await asked;
+      return;
+    }
+    const mayAct = () => readMarksRef.current === marks && autoMarkReadRef.current
+      && useEmailStore.getState().manuallyMarkedUnreadId !== emailId;
+    // Not waited for: the other messages must not wait for this one's answer.
+    void earlier.then(async (stored) => {
+      if (!stored || !mayAct()) return;
+      const { _accountIdFor, applyPersistedTags } = useEmailStore.getState();
+      const row = await window.electronAPI.emails.get(emailId, _accountIdFor(emailId));
+      const tags = row.success ? row.data?.tags : undefined;
+      // Unread in the database as well: another device took the mark away again.
+      if (mayAct() && typeof tags === 'string' && tags.includes('|read|')) applyPersistedTags(emailId, tags);
+    }).catch((error) => log.warn('looking up a read mark failed', errorDiagnostic(error)));
+  }, [markAsRead]);
+
+  // Auto-mark the open card + any expanded unread emails as read immediately on
   // open (previously a 3s dwell timer). Fast arrow-scrolling marks each opened
   // mail read "on the go"; the already-read re-check below avoids a redundant
   // second markAsRead after the whole-thread-on-open pass.
@@ -359,25 +438,17 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
 
     const unreadExpandedEmails: string[] = [];
 
-    if (selectedEmail && mainEmailExpanded && !(selectedEmail.tags || '').includes('|read|')) {
-      if (manuallyMarkedUnreadId !== selectedEmail.id) {
-        unreadExpandedEmails.push(selectedEmail.id);
-      }
-    }
+    if (cardId && cardUnread && mainEmailExpanded && manuallyMarkedUnreadId !== cardId) unreadExpandedEmails.push(cardId);
 
     threadEmails.forEach((email) => {
-      if (email.id !== selectedEmailId && expandedThreads.has(email.id) && !(email.tags || '').includes('|read|')) {
+      if (email.id !== cardId && expandedThreads.has(email.id) && !(email.tags || '').includes('|read|')) {
         if (manuallyMarkedUnreadId !== email.id) {
           unreadExpandedEmails.push(email.id);
         }
       }
     });
 
-    const MAX_AUTO_READ_ATTEMPTS = 2; // defensive loop-breaker (see ref comment)
-    const newUnreadEmails = unreadExpandedEmails.filter(
-      id => !scheduledAutoReadRef.current.has(id)
-        && (autoReadAttemptsRef.current.get(id) ?? 0) < MAX_AUTO_READ_ATTEMPTS,
-    );
+    const newUnreadEmails = unreadExpandedEmails.filter(id => !scheduledAutoReadRef.current.has(id));
 
     if (newUnreadEmails.length === 0) return;
 
@@ -399,8 +470,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
           const alreadyRead = !!email && (email.tags || '').includes('|read|');
           if (!alreadyRead && currentState.manuallyMarkedUnreadId !== emailId) {
             log.trace(`auto-marking read: ${emailId}`);
-            autoReadAttemptsRef.current.set(emailId, (autoReadAttemptsRef.current.get(emailId) ?? 0) + 1);
-            await markAsRead(emailId, true);
+            await markReadOnce(emailId);
           }
           scheduledAutoReadRef.current.delete(emailId);
         }
@@ -424,12 +494,11 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     // Deliberately depends on STABLE primitives (not the selectedEmail/
     // threadEmails objects) so async body streaming / background syncs don't
     // perpetually reset the 3s timer. eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoMarkRead, selectedEmailId, selectedEmailUnread, mainEmailExpanded, expandedUnreadKey, markAsRead, manuallyMarkedUnreadId]);
+  }, [autoMarkRead, selectedEmailId, cardId, cardUnread, mainEmailExpanded, expandedUnreadKey, markReadOnce, manuallyMarkedUnreadId]);
 
   // Clear scheduled set and retry counter when changing emails
   useEffect(() => {
     bodyRetryCountRef.current = 0;
-    autoReadAttemptsRef.current.clear();
     return () => {
       scheduledAutoReadRef.current.clear();
     };
@@ -483,6 +552,17 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     }
   }, [threadEmails, chatViewEnabled]);
 
+  // The reader's own "Try again", the same in every view. `fetchEmailBody` skips
+  // an id already known to have failed, so that is forgotten first.
+  const retryBody = useCallback((emailId: string) => {
+    useEmailStore.setState((state) => {
+      const failed = new Set(state.failedBodies);
+      failed.delete(emailId);
+      return { failedBodies: failed };
+    });
+    useEmailStore.getState().fetchEmailBody(emailId);
+  }, []);
+
   // Retry failed body fetches after a delay (transient errors like timeout/disconnection)
   // Max 3 retries to avoid infinite loops
   useEffect(() => {
@@ -513,14 +593,25 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     };
   }, [failedBodies, threadEmails]);
 
+  // Opening a message by hand is an opening of its own: unread by then, it is read now.
+  const openedByHand = (email: EmailRecord | null | undefined) => {
+    if (email && !(email.tags || '').includes('|read|')) readMarksRef.current.delete(email.id);
+  };
+
   const toggleThread = (threadId: string) => {
     const newExpanded = new Set(expandedThreads);
     if (newExpanded.has(threadId)) {
       newExpanded.delete(threadId);
     } else {
       newExpanded.add(threadId);
+      openedByHand(threadEmails.find((e) => e.id === threadId));
     }
     setExpandedThreads(newExpanded);
+  };
+
+  const showMainEmail = (open: boolean) => {
+    if (open) openedByHand(displayEmail);
+    setMainEmailExpanded(open);
   };
 
   const toggleFullContent = (emailId: string) => {
@@ -608,7 +699,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
             for (const emailId of idsToMark) {
               if (!autoMarkReadRef.current) break;
               if (currentState.manuallyMarkedUnreadId !== emailId) {
-                await markAsRead(emailId, true);
+                await markReadOnce(emailId);
               }
               scheduledAutoReadRef.current.delete(emailId);
             }
@@ -627,8 +718,9 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
           const oldestUnread = !(anchor.tags || '').includes('|read|');
           setMainEmailExpanded(oldestUnread);
           setExpandedThreads(new Set(unreadInThread.map((e) => e.id)));
+          // The first mail is where the conversation opens: unread too, it is read first.
           const scrollTarget = unreadInThread[0].id;
-          later(() => scrollThreadCardIntoView(scrollTarget), 100);
+          if (!oldestUnread) later(() => scrollThreadCardIntoView(scrollTarget), 100);
         } else if (latestEmail) {
           setMainEmailExpanded(false);
           setExpandedThreads(new Set([latestEmail.id]));
@@ -636,7 +728,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         }
       }
     }
-  }, [autoMarkRead, loadingThread, threadEmails, allThreadEmails, selectedEmailId, displayEmail, latestThreadEmail, markAsRead, manuallyMarkedUnreadId, later]);
+  }, [autoMarkRead, loadingThread, threadEmails, allThreadEmails, selectedEmailId, displayEmail, latestThreadEmail, markReadOnce, manuallyMarkedUnreadId, later]);
 
   // Clear the pending mark-thread-read timer on unmount so it can't fire
   // markAsRead(...) against a torn-down detail pane (e.g. the user closes the
@@ -675,9 +767,10 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         newlyAdded.forEach((id) => next.add(id));
         return next;
       });
-      // Scroll to the latest folded-in message so the new content is in view.
+      // Scroll to the latest folded-in message so the new content is in view, but
+      // never away from an answer that is being written.
       const target = newlyAdded[newlyAdded.length - 1];
-      later(() => scrollThreadCardIntoView(target), 100);
+      if (!document.activeElement?.closest('[data-composer]')) later(() => scrollThreadCardIntoView(target), 100);
     }
     threadExpandTrackRef.current = { selectedId: selectedEmailId, ids: new Set(currentIds) };
   }, [threadEmails, loadingThread, selectedEmailId, later]);
@@ -697,15 +790,63 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // stale agent proposal, etc.). Cleared on process restart.
   const dismissedThreadsRef = useRef<Set<string>>(new Set());
 
+  // Where the user has closed the box: the draft kept there does not open again
+  // under their hands. It does on the next visit, and when they click it.
+  const boxClosedOnRef = useRef<{ on: readonly (string | null)[]; stay: string | null }>({ on: [], stay: null });
+  useEffect(() => {
+    if (selectedEmailId !== boxClosedOnRef.current.stay) boxClosedOnRef.current = { on: [], stay: null };
+  }, [selectedEmailId]);
+
+  // Writing here again: what was closed or sent before says nothing about this text.
+  useEffect(() => {
+    if (showInlineReply) threadKeysOf([replyingToEmail, latestThreadEmail, selectedEmail, ...threadEmails]).forEach((key) => dismissedThreadsRef.current.delete(key));
+  }, [showInlineReply]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Never beside another composer of this conversation, a forward here or the
+  // popup: the box took the cursor, and the address typed next went into it.
+  const forwardOpenRef = useRef(showInlineForward);
+  forwardOpenRef.current = showInlineForward;
+  const anotherComposerIsOpen = () =>
+    forwardOpenRef.current || popupWritesIn(useEmailStore.getState().compose, [latestThreadEmail, ...threadEmails].filter((row) => !!row));
+
   const draftSelectionIsCurrent = () => {
     const current = useEmailStore.getState();
     return currentDraftLookupKey.current === draftLookupKey && current.selectedEmailId === selectedEmailId
-      && (current.viewAccountId ?? current.activeAccountId ?? null) === selectionAccountId;
+      && (current.viewAccountId ?? current.activeAccountId ?? null) === selectionAccountId && !anotherComposerIsOpen();
   };
+
+  /** The conversations a message went into this session, whichever composer sent it, and those of one still in its undo window. */
+  const threadsOfSends = () => {
+    const { pendingSend, sentThreadKeys } = useEmailStore.getState();
+    return [...pendingSendThreadKeys(pendingSend), ...(sentThreadKeys ?? [])];
+  };
+
+  /** Whether a draft is the message being sent: it is only removed once that is out. */
+  const isBeingSent = (row: { messageId?: string | null } | null | undefined): boolean =>
+    !!row?.messageId && (useEmailStore.getState().sentComposeIds ?? []).some((composeId) => savedDraftIdOf(composeId) === row.messageId);
+
+  // The user clicked the draft itself, so its text gets the cursor. Any other box
+  // for a saved draft opens beside what they are doing, and must leave it there.
+  const pickedTheDraft = () => selectedIsDraft && wasPicked(selectedEmailId);
+  const popupShownRef = useRef(false);
+  useEffect(() => { popupShownRef.current = false; }, [selectedEmailId]);
 
   const openSavedDraftForThread = async () => {
     if (!latestThreadEmail) return false;
-    if (draftOpenedForRef.current === latestThreadEmail.id) return false;
+    if (draftOpenedForRef.current === draftLookupKey || boxClosedOnRef.current.on.includes(selectedEmailId)) return false;
+    // A draft that is being written in the popup: the window is ahead of the
+    // stored copy, and comes forward as it is. A conversation stays open behind it.
+    const picked = pickedTheDraft();
+    if (threadEmails.length === 0 && rawThreadEmails.some((row) => popupHoldsDraft(row.messageId, picked))) {
+      clearSelectedEmail();
+      return true;
+    }
+    if (picked && !popupShownRef.current && popupHoldsDraft(selectedEmail?.messageId, true)) {
+      popupShownRef.current = true;
+      return true;
+    }
+    // The newest message is the one just sent: its arrival is no reason to look.
+    if (isOptimisticSentId(latestThreadEmail.id) || anotherComposerIsOpen()) return false;
     // Check EVERY thread this view could be showing, not just the newest
     // message's: the newest row can be an optimistic sent row carrying a
     // different (or not-yet-assigned) thread id, and a single-key check silently
@@ -716,9 +857,12 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     // lands in the thread BEFORE the window elapses and re-runs this effect at
     // exactly the moment the draft still exists, which is what put the composer
     // back under the mail the user had just sent.
+    //
+    // A draft the user clicked is another matter: it opens, whatever became of
+    // its conversation, unless it is the very message being sent.
     const threadKeys = threadKeysOf([latestThreadEmail, selectedEmail, ...threadEmails]);
-    const sendingKeys = pendingSendThreadKeys(useEmailStore.getState().pendingSend);
-    if (shouldSuppressDraftAutoOpen(threadKeys, dismissedThreadsRef.current, sendingKeys)) {
+    const sendingKeys = threadsOfSends();
+    if (picked ? isBeingSent(selectedEmail) : shouldSuppressDraftAutoOpen(threadKeys, dismissedThreadsRef.current, sendingKeys)) {
       log.trace('draft auto-open suppressed — thread already handled or a send is in flight');
       return false;
     }
@@ -729,47 +873,47 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
       // AND standalone drafts, and it hands us the draft's message-id so
       // editing replaces it in place and discard removes exactly it (Gmail 6→5).
       const threadDrafts = rawThreadEmails
-        .filter((e: any) => isDraftEmail(e, conversationFolders))
+        .filter((e: any) => isDraftEmail(e, conversationFolders) && !isBeingSent(e))
         .sort((a: any, b: any) => (b.date || 0) - (a.date || 0));
 
       if (threadDrafts.length > 0) {
-        const d: any = threadDrafts[0];
+        // A conversation can have several: the clicked one, else the newest.
+        const d: any = (picked && threadDrafts.find((e: any) => e.id === selectedEmailId)) || threadDrafts[0];
         const draftAccountId = d.accountId ?? useEmailStore.getState().viewAccountId ?? undefined;
         // The draft's body and own files, so the mail sent from it still carries
         // them — decrypted by main when the draft was saved encrypted.
         const content = await savedDraftContent({ ...d, accountId: draftAccountId });
         if (!content || !draftSelectionIsCurrent()) return false;
         const { htmlContent: draftHtml, attachments: draftAttachments, pgpEncrypted, calendarAvailability } = content;
-        draftOpenedForRef.current = latestThreadEmail.id;
+        draftOpenedForRef.current = draftLookupKey;
 
         // Standalone draft (no surrounding conversation) → open the FULL compose
         // window so the user can edit To/Subject/body (a reply box has no subject
         // field). Reply-drafts within a real thread stay in the inline box below.
         if (threadEmails.length === 0) {
           editDraftInComposer({
-            to: d.toAddress || '',
-            cc: d.ccAddress || '',
+            ...savedDraftRecipients(d),
             subject: d.subject || '',
             htmlContent: draftHtml,
             attachments: draftAttachments,
             draftMessageId: d.messageId,
             threadId: d.threadId,
             accountId: draftAccountId,
+            from: d.fromAddress,
             pgpEncrypted,
             ...(calendarAvailability ? { calendarAvailability } : {}),
-          });
+          }, { openedItself: !picked });
           // The draft now lives in the full composer, not the reading pane —
           // drop the selection so closing the composer lands back on the list.
           clearSelectedEmail();
-          log.info(`draft: opened a standalone draft in the full composer (${d.messageId})`);
+          log.info(`draft: opened a standalone draft in the full composer (${messageIdForLog(d.messageId)})`);
           return true;
         }
 
         setReplyingToEmail(latestThreadEmail);
         setInlineReplyMode('replyAll');
         seedInlineReply(latestThreadEmail, {
-          to: d.toAddress || latestThreadEmail.fromAddress || '',
-          cc: d.ccAddress || '',
+          ...savedDraftRecipients(d, latestThreadEmail.fromAddress),
           // Preserve the draft's own subject; when it's blank (older drafts saved
           // with no subject → "(no subject)" in the list AND an empty subject on
           // send), fall back to the conversation's Re: subject.
@@ -777,11 +921,13 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
           htmlContent: draftHtml,
           attachments: draftAttachments,
           draftMessageId: d.messageId,
+          from: d.fromAddress,
           pgpEncrypted,
           ...(calendarAvailability ? { calendarAvailability } : {}),
         });
+        setInlineReplyOpenedItself(!picked);
         setShowInlineReply(true);
-        log.info(`draft: opened the thread's draft inline (${d.messageId})`);
+        log.info(`draft: opened the thread's draft inline (${messageIdForLog(d.messageId)})`);
         return true;
       }
 
@@ -805,6 +951,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
       }
 
       const draft = res.data;
+      if (isBeingSent(draft)) return false;
       const content = await savedDraftContent({ ...draft, accountId: threadAccountId });
       if (!content || !draftSelectionIsCurrent()) return false;
 
@@ -828,27 +975,29 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
       } catch {}
 
       if (!draftSelectionIsCurrent()) return false;
-      draftOpenedForRef.current = latestThreadEmail.id;
+      draftOpenedForRef.current = draftLookupKey;
       setReplyingToEmail(latestThreadEmail);
       setInlineReplyMode('replyAll');
       seedInlineReply(latestThreadEmail, {
-        to: latestThreadEmail.fromAddress || draft.toAddress || '',
-        cc: draft.ccAddress || '',
+        // The people the user chose; the last sender only when they chose none.
+        ...savedDraftRecipients(draft, latestThreadEmail.fromAddress),
         subject: replySubjectFor(draft.subject, latestThreadEmail.subject),
         htmlContent: content.htmlContent,
         attachments: content.attachments,
         draftMessageId: draft.messageId,
+        from: draft.fromAddress,
         pgpEncrypted: content.pgpEncrypted,
         ...(content.calendarAvailability ? { calendarAvailability: content.calendarAvailability } : {}),
         isAIDraft,
         aiReasoning,
         agentDecisionId,
       } as any);
+      setInlineReplyOpenedItself(!picked);
       setShowInlineReply(true);
       log.info(`draft: opened a saved draft inline for ${latestThreadEmail.id} (ai=${isAIDraft})`);
       return true;
     } catch (e) {
-      log.error(`draft: failed to open the saved draft: ${(e as Error)?.message ?? e}`);
+      log.error('draft: failed to open the saved draft', errorDiagnostic(e));
       return false;
     }
   };
@@ -861,7 +1010,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     // draft, and re-opening one for a thread the user just sent or dismissed is
     // the same bug wearing a different hat.
     const threadKeys = threadKeysOf([latestThreadEmail, selectedEmail, ...threadEmails]);
-    const sendingKeys = pendingSendThreadKeys(useEmailStore.getState().pendingSend);
+    const sendingKeys = threadsOfSends();
     if (shouldSuppressDraftAutoOpen(threadKeys, dismissedThreadsRef.current, sendingKeys)) return false;
     try {
       const res = await (window.electronAPI.agent as any).getProposals((latestThreadEmail as EmailRecord).accountId ?? selectionAccountId ?? undefined);
@@ -881,11 +1030,14 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         .map((line: string) => `<p>${line || '&nbsp;'}</p>`)
         .join('');
 
-      draftOpenedForRef.current = latestThreadEmail.id;
+      draftOpenedForRef.current = draftLookupKey;
       setReplyingToEmail(latestThreadEmail);
       setInlineReplyMode('replyAll');
+      const owner = accounts.find((account) =>
+        account.id === ((latestThreadEmail as EmailRecord).accountId ?? selectionAccountId ?? activeAccountId));
       seedInlineReply(latestThreadEmail, {
-        to: latestThreadEmail.fromAddress || '',
+        // Where the saved draft goes too: the message's Reply-To, else its sender.
+        to: replyRecipients(latestThreadEmail, 'reply', owner?.email ?? '', owner?.identities).to,
         cc: '',
         htmlContent: draftHtml,
         attachments: [],
@@ -893,11 +1045,12 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         aiReasoning: match.draftReasoning || match.reasoning || '',
         agentDecisionId: match.id,
       } as any);
+      setInlineReplyOpenedItself(true);
       setShowInlineReply(true);
       log.info(`draft: opened the AI proposal inline for ${latestThreadEmail.id}`);
       return true;
     } catch (e) {
-      log.error(`draft: the AI proposal fallback failed: ${(e as Error)?.message ?? e}`);
+      log.error('draft: the AI proposal fallback failed', errorDiagnostic(e));
       return false;
     }
   };
@@ -914,16 +1067,26 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
       if (current) setFinishedDraftLookupKey(draftLookupKey);
     });
     return () => { current = false; };
-  }, [loadingThread, latestThreadEmail?.id, threadEmails.length, showInlineReply, draftLookupKey]);
+    // A closed forward too: a reply it closed is written on.
+  }, [loadingThread, latestThreadEmail?.id, threadEmails.length, showInlineReply, showInlineForward, draftLookupKey]);
 
   // Listen for drafts that land AFTER the user has already opened the email.
   useEffect(() => {
     const api = (window.electronAPI.agent as any);
     if (!api?.onDraftReady) return;
-    const cleanup = api.onDraftReady((data: { emailId: string }) => {
+    const cleanup = api.onDraftReady((data: { emailId: string; sent?: boolean }) => {
       if (!latestThreadEmail) return;
       const isInThread = threadEmails.some((e: any) => e.id === data.emailId) || data.emailId === latestThreadEmail.id;
       if (!isInThread) return;
+      // Not a draft but the answer itself, already sent: the open conversation
+      // shows it, or the user answers a second time. Read quietly, because the
+      // spinner takes an open reply box off the page with what is typed in it.
+      if (data.sent) {
+        if (latestThreadEmail.threadId) void useEmailStore.getState().loadThread(latestThreadEmail.threadId, { quiet: true });
+        // It can come in below the box being written in, out of sight.
+        if (showInlineReply) showActionNotice('Auto-send has just answered this conversation. Your own reply was not sent.');
+        return;
+      }
       if (showInlineReply) return;
       openDraftRef.current();
     });
@@ -967,10 +1130,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // "One sender" for the as-sent rule — the same count main hands the
   // background job (core `conversationSenders` over the members).
   const distinctSenders = useMemo(() => conversationSenders(threadEmails).length, [threadEmails]);
-  const firstFacts = useMemo(
-    () => firstEmailFacts(firstEmail, distinctSenders),
-    [firstEmail, distinctSenders],
-  );
+  const firstFacts = useFirstEmailFacts(firstEmail, distinctSenders);
   // While the thread is still loading there are no members yet: chat
   // pre-shows only when the list row says the thread holds several messages.
   const selectedThreadCount = selectedEmail?.threadMessageCount ?? threadEmails.length;
@@ -989,6 +1149,13 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     aiAvailable,
   };
   const baseRules = chatViewRulesFor(rulesInput);
+  // The reply box has another place in the chat than in the list: changing over
+  // closed the box being written in, and an empty one stood there. So a message
+  // that joins the conversation meanwhile, or anything but the reader's own
+  // switch (handleChatViewToggle), leaves the view as it is.
+  const composerOpen = (showInlineReply && !!replyingToEmail) || (showInlineForward && !!forwardingEmail);
+  const viewShownRef = useRef<{ chat: boolean } | null>(null);
+  const viewWhileWriting = composerOpen && !loadingThread ? viewShownRef.current : null;
   // The pane is actually showing this thread. Clearing the selection (a
   // folder click, Follow-ups, an account switch) keeps `threadEmails` and
   // `threadAccountId`, and in the split layouts this hook stays mounted — so
@@ -1004,24 +1171,28 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     accountId: threadAccountId,
     first: paneShowsThread ? firstEmail : null,
     autoRunAI: baseRules.autoRunAI,
-    chatActive: baseRules.chatActive && paneShowsThread,
+    chatActive: (viewWhileWriting?.chat ?? baseRules.chatActive) && paneShowsThread,
   });
   // A usable split keeps the AI half of the pill even if the facts changed.
   const chatRules = firstSplit.usable ? chatViewRulesFor({ ...rulesInput, usableSplit: true }) : baseRules;
   // The chat IS the reading surface: ThreadChatView renders, the card hides.
-  const chatViewActive = chatRules.chatActive;
+  const chatViewActive = viewWhileWriting?.chat ?? chatRules.chatActive;
+  useLayoutEffect(() => { viewShownRef.current = loadingThread ? null : { chat: chatViewActive }; }, [loadingThread, chatViewActive]);
 
   // Standard's turns — what the chat view shows, what the AI view composes
   // from and what reply polish reads. Split only where one of those needs it:
-  // a single email (its facts split it anyway — the same cached segments),
-  // the chat on screen, or a reply/forward open.
+  // a single email (its facts split it anyway — the same cached segments; a
+  // very large one is not split until something shows it), the chat on
+  // screen, or a reply/forward open. A composer over a very large mail is no
+  // reason either: the split held the window for 5 s when Reply was pressed,
+  // and polish gets the messages' stored text instead.
   const currentUserEmail = useMemo(
     () => readerCurrentUserEmail({ threadOnly: options.threadOnly, threadAccountId, accounts, fallback: getCurrentUserEmail(displayEmail?.toAddress || '') }),
     [options.threadOnly, threadAccountId, accounts, displayEmail?.toAddress],
   );
-  const composerOpen = (showInlineReply && !!replyingToEmail) || (showInlineForward && !!forwardingEmail);
+  const polishesStoredText = composerOpen && !chatViewActive && threadEmails.some(hasLargeBody);
   const wantStandard = threadEmails.length > 0
-    && (threadEmails.length === 1 || chatViewActive || composerOpen)
+    && ((threadEmails.length === 1 && !hasLargeBody(firstEmail)) || chatViewActive || (composerOpen && !polishesStoredText))
     && hasGlobalDomParser();
   const standardTurns = useMemo(
     () => (wantStandard
@@ -1046,11 +1217,12 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // otherwise. Never a draft.
   const polishThreadContext = useMemo(() => {
     if (!composerOpen) return '';
-    const turns = aiTurns ?? standardTurns?.turns ?? [];
-    return buildPolishThreadContext({ entries: polishEntriesOf(turns), currentUserEmail });
-  }, [composerOpen, aiTurns, standardTurns, currentUserEmail]);
+    const entries = polishesStoredText ? polishEntriesFromText(threadEmails) : polishEntriesOf(aiTurns ?? standardTurns?.turns ?? []);
+    return buildPolishThreadContext({ entries, currentUserEmail });
+  }, [composerOpen, polishesStoredText, threadEmails, aiTurns, standardTurns, currentUserEmail]);
 
   const handleChatViewToggle = (enabled: boolean) => {
+    viewShownRef.current = null;
     setChatViewEnabled(enabled);
     // An explicit choice: a single email quoting one message opens as chat
     // only on this.
@@ -1060,44 +1232,29 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     if (enabled) setShowAIView(false);
   };
 
-  // --- Navigation: build thread list from current view's emails ---
-  const getNavigationThreads = useEmailStore(state => state.getNavigationThreads);
-  const getNavigationTotalCount = useEmailStore(state => state.getNavigationTotalCount);
+  // --- Navigation: the place in the list the mail was opened from ---
+  const place = options.threadOnly ? null : readerPlace(useEmailStore.getState());
+  const hasNextEmail = place?.hasOlder ?? false;
+  const hasPreviousEmail = place?.hasNewer ?? false;
 
-  const navigationThreads = useMemo(() => {
-    return getNavigationThreads();
-  }, [getNavigationThreads, emails, searchResults, searchQuery]);
-
-  const currentThreadIndex = useMemo(() => {
-    if (!selectedEmailId) return -1;
-    return navigationThreads.findIndex(t =>
-      t.threadId === selectedEmailId || t.emails.some(e => e.id === selectedEmailId)
-    );
-  }, [navigationThreads, selectedEmailId]);
-
-  const hasNextEmail = !options.threadOnly && currentThreadIndex >= 0 && currentThreadIndex < navigationThreads.length - 1;
-  const hasPreviousEmail = !options.threadOnly && currentThreadIndex > 0;
-
-  const handleNextEmail = () => {
-    if (!hasNextEmail) return;
-    const nextThread = navigationThreads[currentThreadIndex + 1];
-    const emailToSelect = nextThread.firstUnreadEmail || nextThread.latestEmail;
-    selectEmail(emailToSelect.id);
+  const openNeighbour = (step: 1 | -1) => {
+    if (!(step === 1 ? hasNextEmail : hasPreviousEmail)) return;
+    const open = (thread: EmailThread | null | undefined) => {
+      if (thread) readOn(() => selectEmail(entryEmailId(thread, mailViewOf(useEmailStore.getState()))));
+    };
+    const walk = readerWalk();
+    if (needsReaderPage(step, walk)) void turnReaderPage(step, walk).then(open);
+    else open(rowBeside(step, walk));
   };
-
-  const handlePreviousEmail = () => {
-    if (!hasPreviousEmail) return;
-    const prevThread = navigationThreads[currentThreadIndex - 1];
-    const emailToSelect = prevThread.firstUnreadEmail || prevThread.latestEmail;
-    selectEmail(emailToSelect.id);
-  };
+  const handleNextEmail = () => { openNeighbour(1); };
+  const handlePreviousEmail = () => { openNeighbour(-1); };
 
   // Listen for keyboard shortcut inline reply events (must be before early return)
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (detail?.mode) {
-        inlineReplyHandlerRef.current(detail.mode);
+        inlineReplyHandlerRef.current(detail.mode, !!detail.goesOnWriting);
       }
     };
     document.addEventListener('sarvinbox:inline-reply', handler);
@@ -1113,9 +1270,10 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     return () => document.removeEventListener('sarvinbox:inline-forward', handler);
   }, []);
 
-  // Restore draft when undo send triggers
+  // Restore draft when undo send triggers. Only here when this conversation is its
+  // own: it waits in the store for that one, which App opens (openConversationOf).
   useEffect(() => {
-    if (!restoreDraft || restoreDraft.isInline === false) return;
+    if (!restoreDraft || restoreDraft.isInline === false || !showsConversationOf(useEmailStore.getState(), restoreDraft)) return;
 
     if (restoreDraft.mode === 'reply' || restoreDraft.mode === 'replyAll') {
       // Re-open inline reply with the saved draft
@@ -1124,14 +1282,23 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
       seedInlineReply(restoreDraft.replyToEmail, {
         to: restoreDraft.to,
         cc: restoreDraft.cc,
+        ...(restoreDraft.bcc ? { bcc: restoreDraft.bcc } : {}),
+        ...(restoreDraft.from ? { from: restoreDraft.from } : {}),
+        ...(restoreDraft.subject ? { subject: restoreDraft.subject } : {}),
         htmlContent: restoreDraft.htmlContent,
         attachments: restoreDraft.attachments,
         draftMessageId: restoreDraft.draftMessageId,
+        composeId: restoreDraft.composeId,
         unsaved: restoreDraft.unsaved,
         ...(restoreDraft.calendarAvailability ? { calendarAvailability: restoreDraft.calendarAvailability } : {}),
         // A send refused for a locked signing key reopens with the unlock prompt.
         ...(restoreDraft.pgpUnlock ? { pgpUnlock: restoreDraft.pgpUnlock } : {}),
+        // Encrypted and signed as it was: brought back, it never leaves with less.
+        ...(restoreDraft.pgpChoice ? { pgpChoice: restoreDraft.pgpChoice } : {}),
+        ...(restoreDraft.pgpEncrypted ? { pgpEncrypted: true } : {}),
+        ...(restoreDraft.followUp ? { followUp: restoreDraft.followUp } : {}),
       });
+      setInlineReplyOpenedItself(false);
       setShowInlineReply(true);
       setShowInlineForward(false);
       setForwardingEmail(null);
@@ -1144,9 +1311,14 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         htmlContent: restoreDraft.htmlContent,
         attachments: restoreDraft.attachments,
         draftMessageId: restoreDraft.draftMessageId,
+        composeId: restoreDraft.composeId,
         unsaved: restoreDraft.unsaved,
         ...(restoreDraft.calendarAvailability ? { calendarAvailability: restoreDraft.calendarAvailability } : {}),
         ...(restoreDraft.pgpUnlock ? { pgpUnlock: restoreDraft.pgpUnlock } : {}),
+        // Encrypted and signed as it was: brought back, it never leaves with less.
+        ...(restoreDraft.pgpChoice ? { pgpChoice: restoreDraft.pgpChoice } : {}),
+        ...(restoreDraft.pgpEncrypted ? { pgpEncrypted: true } : {}),
+        ...(restoreDraft.followUp ? { followUp: restoreDraft.followUp } : {}),
       });
       setShowInlineForward(true);
       setShowInlineReply(false);
@@ -1158,7 +1330,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     // Scroll to the composer just reopened. A forward went looking for the
     // reply composer, which is not on screen, and was never focused.
     focusComposerWhenMounted(later, restoreDraft.mode === 'forward' ? INLINE_FORWARD : INLINE_REPLY);
-  }, [restoreDraft, later]);
+  }, [restoreDraft, later, selectedEmailId, rawThreadEmails]);
 
   const replyAllRequest = options.replyAllRequest;
   useEffect(() => {
@@ -1192,9 +1364,16 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   const senderInitials = getInitials(displayEmail.fromName, displayEmail.fromAddress);
   const avatarColor = getAvatarColor(displayEmail.fromAddress);
 
-  // Detect if viewing Trash or Spam folder
-  const selectedFolder = selectedFolderId ? folders.find((f: any) => f.id === selectedFolderId) : null;
-  const { isInTrash, isInSpam } = readerFolderFlags({ threadOnly: options.threadOnly, tags: displayEmail.tags, selectedFolder });
+  // Trash and Spam have actions of their own (Restore, Not spam). The folder the
+  // LIST shows counts: a search in all mail leaves the open folder behind it.
+  const isInTrash = isOpenInTrash(selectedEmail, (options.threadOnly ? detachedMailView : mailViewOf)(useEmailStore.getState()));
+  const isInSpam = readerIsInSpam({
+    threadOnly: options.threadOnly,
+    searching: !!searchQuery,
+    tags: (options.threadOnly ? displayEmail : selectedEmail).tags,
+    selectedFolder: listedFolder,
+    folders,
+  });
 
   const attachments = parseAttachments(displayEmail.attachmentNames, displayEmail.attachmentSizes)
     .map((a) => ({
@@ -1207,26 +1386,36 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     clearSelectedEmail();
   };
 
-  // Every row a whole-conversation action must reach. allThreadEmails, never
-  // the collapsed list: a whole-conversation action has to reach the duplicate
-  // copies we fold out of view, or deleting a thread leaves six identical rows
-  // behind that the next sync brings straight back.
-  const conversationTargets = () =>
-    allThreadEmails.length > 0 ? allThreadEmails : selectedEmail ? [selectedEmail] : [];
+  // The conversation on screen, for its toolbar and menus. Which of its messages
+  // an action touches is one answer for the reader, the list and the keys
+  // (`messagesFor`), and it is asked with every loaded row: the collapsed list
+  // leaves out duplicate copies, and a delete that missed them would leave six
+  // identical rows behind for the next sync to bring back.
+  const readerScope = (): ActionScope | null => {
+    // Autosave has just replaced the open draft's row: the draft is the one now
+    // in the thread, never the received mail around it.
+    const openId = selectedRow ? undefined
+      : rawThreadEmails.filter((e) => isDraftEmail(e, conversationFolders)).at(-1)?.id;
+    const scope = selectedRow || openId ? openScope({ detached: options.threadOnly, openId }) : null;
+    if (!scope) showActionNotice('This draft is being saved. Try again in a moment, or discard it in the message box.');
+    return scope;
+  };
+  const readerIds = (action: MessageAction): string[] => {
+    const scope = readerScope();
+    return scope ? scopeIds(action, scope) : [];
+  };
 
   // markAsRead is optimistic locally; the IMAP flag writes are coalesced by the
   // OperationQueue.
   const markConversationRead = async (read: boolean) => {
-    for (const e of conversationTargets()) {
-      await markAsRead(e.id, read);
-    }
+    for (const id of readerIds(read ? 'read' : 'unread')) await markAsRead(id, read);
   };
 
   const handleMarkRead = async () => {
     const markingUnread = isRead;
     // Gmail-style: the toolbar toggle acts on the WHOLE open conversation, not
     // just the shown message. Direction is still driven by the currently-shown
-    // `isRead` (mark everything read, or everything unread).
+    // `isRead`; `messagesFor` says which of its messages that takes.
     await markConversationRead(!isRead);
     // When marking as unread, go back to list view
     if (markingUnread) {
@@ -1239,33 +1428,20 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   const handleMarkThreadUnread = () => markConversationRead(false);
 
   // Gmail-style: the detail toolbar acts on the WHOLE open conversation, not
-  // just the message currently shown. Single deleteEmail/archiveEmail
-  // intentionally stay in the thread when siblings remain (so a single chat
-  // bubble can be removed), which would leave the rest of the conversation
-  // behind. Here we remove every message in the thread at once and advance to
-  // the next thread (or close the detail if this was the last one). A
-  // single-message thread keeps the per-message path so its undo toast +
-  // built-in auto-advance are preserved.
-  const removeWholeThread = async (action: 'delete' | 'archive' | 'notspam' | 'spam') => {
-    const ids = conversationTargets().map((e) => e.id);
-    if (ids.length === 0) return;
-
-    if (ids.length === 1) {
-      if (action === 'delete') await deleteEmail(ids[0]);
-      else if (action === 'archive') await archiveEmail(ids[0]);
-      else if (action === 'spam') await moveToSpam(ids[0]);
-      else await moveFromSpam(ids[0]);
-      return;
-    }
-
-    const nextThread = hasNextEmail ? navigationThreads[currentThreadIndex + 1] : null;
-    bulkRemoveEmails(ids, action);
-    if (nextThread) {
-      selectEmail((nextThread.firstUnreadEmail || nextThread.latestEmail).id);
-    } else {
-      clearSelectedEmail();
-    }
+  // just the message currently shown, and moves on to the next one (or closes
+  // the reader at the end of the list). An open DRAFT is the exception: it is
+  // the only message a delete takes.
+  const removeWholeThread = async (action: RemovalAction) => {
+    const scope = readerScope();
+    if (scope) removeConversations(action, scope);
   };
+
+  const fileThread = async (mode: 'move' | 'copy', folderId: string) => {
+    const scope = readerScope();
+    if (scope) fileConversations(mode, scope, folderId);
+  };
+  const handleMoveThread = (folderId: string) => fileThread('move', folderId);
+  const handleCopyThread = (folderId: string) => fileThread('copy', folderId);
 
   const handleDelete = () => removeWholeThread('delete');
 
@@ -1300,6 +1476,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   const openInlineReply = (email: NonNullable<typeof latestThreadEmail>, mode: 'reply' | 'replyAll') => {
     setReplyingToEmail(email);
     setInlineReplyMode(mode);
+    setInlineReplyOpenedItself(false);
     setShowInlineReply(true);
     setShowInlineForward(false);
     setForwardingEmail(null);
@@ -1309,18 +1486,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   const handleReply = (email = latestThreadEmail, usePopup = false) => {
     if (!email) return;
     if (usePopup) {
-      openCompose('reply', {
-        id: email.id,
-        accountId: (email as any).accountId,
-        subject: email.subject || '',
-        fromAddress: email.fromAddress,
-        fromName: email.fromName,
-        toAddress: email.toAddress || '',
-        ccAddress: email.ccAddress,
-        date: email.date,
-        cleanBody: email.cleanBody,
-        rawBody: email.rawBody,
-      });
+      void openAnswerPopup('reply', email);
     } else {
       openInlineReply(email, 'reply');
     }
@@ -1329,43 +1495,39 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   const handleReplyAll = (email = latestThreadEmail, usePopup = false) => {
     if (!email) return;
     if (usePopup) {
-      openCompose('replyAll', {
-        id: email.id,
-        accountId: (email as any).accountId,
-        subject: email.subject || '',
-        fromAddress: email.fromAddress,
-        fromName: email.fromName,
-        toAddress: email.toAddress || '',
-        ccAddress: email.ccAddress,
-        date: email.date,
-        cleanBody: email.cleanBody,
-        rawBody: email.rawBody,
-      });
+      void openAnswerPopup('replyAll', email);
     } else {
       openInlineReply(email, 'replyAll');
     }
   };
 
   // Keep refs in sync so the event listeners always call latest handlers
-  inlineReplyHandlerRef.current = (mode) => {
-    if (mode === 'reply') handleReply(undefined, false);
+  inlineReplyHandlerRef.current = (mode, goesOnWriting = false) => {
+    // The saved answer is on screen already: r goes on writing it, to the people
+    // it is addressed to. Opened anew, it would lose those the default leaves out.
+    if (goesOnWriting && showInlineReply && inlineReplyOpenedItself) {
+      setInlineReplyOpenedItself(false);
+      scrollToInlineReply();
+    } else if (mode === 'reply') handleReply(undefined, false);
     else handleReplyAll(undefined, false);
   };
   inlineForwardHandlerRef.current = () => {
     handleInlineForward();
   };
 
-  // On ANY close — whether the user DISCARDED the draft or SENT the reply —
-  // remember this thread for the session so the composer does NOT auto-reopen a
-  // draft here again. Critical: draft delete (local + server) is async, and on
+  // On a close that ends the message — the user DISCARDED the draft or SENT the
+  // reply — remember this thread for the session so the composer does NOT
+  // auto-reopen a draft here again. Critical: draft delete (local + server) is async, and on
   // SEND the autosave/unmount-save of a re-opened composer can re-create the
   // draft AFTER deleteDraft() ran (the sent reply becomes the new latest email,
   // which slips past the per-email auto-open guard and re-triggers the open —
   // that racing re-save is exactly why a draft lingered in the Drafts folder
-  // after a successful send). One draft per thread now, so there's no "next
-  // draft" to surface anyway. Manual Reply still works (it doesn't consult this
-  // set).
-  const handleCloseInlineReply = (opts?: { dismissed?: boolean }) => {
+  // after a successful send). A click on a draft and Reply still work: neither
+  // consults this set.
+  //
+  // `kept`: the text stays in Drafts to be finished later. The box only stays
+  // shut while the user is here; the draft is offered again on the next visit.
+  const handleCloseInlineReply = (opts?: { dismissed?: boolean; kept?: boolean }) => {
     // Record EVERY key this view could later be recognised by, through the same
     // helper the auto-open check reads. Recording a single key and checking a
     // different one is what let a sent draft come back: the two sides picked
@@ -1377,10 +1539,11 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
       selectedEmail,
       ...threadEmails,
     ]);
-    threadKeys.forEach((key) => dismissedThreadsRef.current.add(key));
+    if (!opts?.kept) threadKeys.forEach((key) => dismissedThreadsRef.current.add(key));
     if (threadKeys.length > 0) {
-      log.info(`draft: thread handled for this session (${opts?.dismissed ? 'dismissed' : 'sent'}): ${threadKeys.join(',')}`);
+      log.info(`draft: thread handled for this session (${opts?.kept ? 'kept' : opts?.dismissed ? 'dismissed' : 'sent'}): ${threadKeys.map(messageIdForLog).join(',')}`);
     }
+    boxClosedOnRef.current = { on: [selectedEmailId], stay: selectedEmailId };
     setShowInlineReply(false);
     setReplyingToEmail(null);
     setInlineReplySeed(undefined);
@@ -1400,14 +1563,16 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
       const latestReal = threadEmails.length > 0
         ? [...threadEmails].sort((a, b) => b.date - a.date)[0]
         : null;
-      if (latestReal) selectEmail(latestReal.id);
-      else clearSelectedEmail();
+      if (latestReal) {
+        boxClosedOnRef.current = { on: [selectedEmailId, latestReal.id], stay: latestReal.id };
+        selectEmail(latestReal.id);
+      } else clearSelectedEmail();
     }
   };
 
   const handleForward = (email = selectedEmail) => {
     if (!email) return;
-    openCompose('forward', toForwardSource(email));
+    void openAnswerPopup('forward', email);
   };
 
   const handleInlineForward = (email = latestThreadEmail) => {
@@ -1416,6 +1581,8 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     // restored forward's draft only to a forward of the message it forwarded.
     setForwardingEmail(email);
     setShowInlineForward(true);
+    // A reply this closes is saved as a draft, and opens again once the forward is done.
+    if (showInlineReply) draftOpenedForRef.current = null;
     setShowInlineReply(false);
     setReplyingToEmail(null);
     scrollToInlineForward();
@@ -1466,30 +1633,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
 
   const handleDownloadEmail = async (email: any) => {
     if (!email) return;
-
-    const emailDate = new Date(email.date * 1000);
-    const headers = [
-      `From: ${email.fromName ? `"${email.fromName}" <${email.fromAddress}>` : email.fromAddress}`,
-      `To: ${email.toAddress || ''}`,
-      email.ccAddress ? `Cc: ${email.ccAddress}` : '',
-      `Subject: ${email.subject || '(no subject)'}`,
-      `Date: ${emailDate.toUTCString()}`,
-      `Message-ID: <${email.messageId || email.id}@sarvinbox.local>`,
-      'MIME-Version: 1.0',
-      'Content-Type: text/html; charset=utf-8',
-      '',
-    ].filter(Boolean).join('\r\n');
-
-    const emlContent = headers + '\r\n' + (email.rawBody || email.cleanBody || '');
-    const blob = new Blob([emlContent], { type: 'message/rfc822' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(email.subject || 'email').replace(/[^a-zA-Z0-9]/g, '_').substring(0, 50)}.eml`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    await saveMessage(email.id, messageAccountOf(email, paneAccountOf(useEmailStore.getState())));
   };
 
   const handleShowOriginal = (email: any) => {
@@ -1505,63 +1649,43 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // Delete/Archive). The per-message menus keep calling single handleReportSpam.
   const handleReportSpamThread = () => removeWholeThread('spam');
 
-  // Snooze/unsnooze the WHOLE open conversation. Snooze is DB-only (no IMAP),
-  // so a per-message loop is fine.
+  // Snooze/unsnooze the WHOLE open conversation.
   const handleSnoozeThread = async (snoozeUntil: number) => {
-    // allThreadEmails, never the collapsed list: a whole-conversation action has
-    // to reach the duplicate copies we fold out of view, or deleting a thread
-    // leaves six identical rows behind that the next sync brings straight back.
-    const targets = allThreadEmails.length > 0 ? allThreadEmails : selectedEmail ? [selectedEmail] : [];
-    for (const e of targets) {
-      await snoozeEmail(e.id, snoozeUntil);
-    }
+    const ids = readerIds('snooze');
+    const next = options.threadOnly ? undefined : loadMailAfterOpen();
+    if (!next) return snoozeEmails(ids, snoozeUntil);
+    return asOwnedNow(ids, useEmailStore.getState()._accountIdFor, async () => {
+      await next;
+      await snoozeEmails(ids, snoozeUntil);
+    });
   };
+  const handleUnsnoozeThread = () => unsnoozeEmails(readerIds('unsnooze'));
 
-  const handleUnsnoozeThread = async () => {
-    // allThreadEmails, never the collapsed list: a whole-conversation action has
-    // to reach the duplicate copies we fold out of view, or deleting a thread
-    // leaves six identical rows behind that the next sync brings straight back.
-    const targets = allThreadEmails.length > 0 ? allThreadEmails : selectedEmail ? [selectedEmail] : [];
-    for (const e of targets) {
-      await unsnoozeEmail(e.id);
-    }
-  };
-
-  // Apply a label toggle to every message in the open conversation. IMAP flag
-  // writes are coalesced by the OperationQueue.
+  // Put a label on the open conversation, or take it off every message of it.
+  // IMAP flag writes are coalesced by the OperationQueue.
   const handleSetLabelThread = async (name: string, on: boolean) => {
-    // allThreadEmails, never the collapsed list: a whole-conversation action has
-    // to reach the duplicate copies we fold out of view, or deleting a thread
-    // leaves six identical rows behind that the next sync brings straight back.
-    const targets = allThreadEmails.length > 0 ? allThreadEmails : selectedEmail ? [selectedEmail] : [];
-    for (const e of targets) {
-      await setEmailLabel(e.id, name, on);
-    }
+    for (const id of readerIds(on ? 'label' : 'unlabel')) await setEmailLabel(id, name, on);
   };
 
   // Move the WHOLE thread out of spam (not one message at a time). Mirrors the
   // whole-thread Delete/Archive behavior.
   const handleNotSpam = () => removeWholeThread('notspam');
 
-  const handleRestore = async (emailId: string) => {
-    const trashPaths = folders.filter((folder) => classifyFolder(folder) === 'trash').map((folder) => folder.path);
-    const inTrash = (email: { tags?: string }) => trashPaths.some((path) => (email.tags || '').includes(`|${path}|`));
-    // The ordinary conversation view drops Trash copies when a live sibling
-    // exists. Use the raw thread and select only its Trash members, or a mixed
-    // Inbox+Trash thread would move the Inbox mail and leave Trash untouched.
-    const idsToRestore = rawThreadEmails.filter(inTrash).map((email) => email.id);
-    if (idsToRestore.length === 0 && selectedEmail && inTrash(selectedEmail)) idsToRestore.push(emailId);
+  const handleRestore = async (_emailId: string) => {
+    // Only the conversation's Trash members: a mixed Inbox+Trash thread must not
+    // move the Inbox mail and leave Trash untouched.
+    const idsToRestore = readerIds('restore');
     if (idsToRestore.length === 0) return;
     setIsRestoring(true);
     try {
       const restored = await restoreFromTrash(idsToRestore);
       const failed = idsToRestore.length - restored.length;
       if (failed > 0) {
-        window.alert(`Could not restore ${failed} message${failed === 1 ? '' : 's'}. ${failed === 1 ? 'It remains' : 'They remain'} in Trash. Check your connection and try again.`);
+        showActionNotice(`Could not restore ${failed} message${failed === 1 ? '' : 's'}. ${failed === 1 ? 'It remains' : 'They remain'} in Trash. ${tryAgainText(useEmailStore.getState().connectionStatus)}`);
       }
     } catch (error) {
-      log.error('Restore from Trash failed:', error);
-      window.alert('Could not restore the message. It remains in Trash. Check your connection and try again.');
+      log.error('Restore from Trash failed:', errorDiagnostic(error));
+      showActionNotice(`Could not restore the message. It remains in Trash. ${tryAgainText(useEmailStore.getState().connectionStatus)}`);
     } finally {
       setIsRestoring(false);
     }
@@ -1570,7 +1694,8 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
   // Open Settings → Filters with a new filter for this sender, "Skip AI
   // checks" ticked; the user picks any other action and saves.
   const handleFilterLikeThis = (email: any) => {
-    const draft = filterDraftFromSender(email?.fromAddress);
+    const state = useEmailStore.getState();
+    const draft = filterDraftFromSender(email?.fromAddress, namedAccountOf(email, paneAccountOf(state), state.activeAccountId));
     if (draft) openFilterEditor(draft);
   };
 
@@ -1583,7 +1708,7 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
 
     const isHtml = email.contentType === 'html';
     if (!isHtml) {
-      alert('Signature detection only works with HTML emails.');
+      showActionNotice('Signature detection only works with HTML emails.');
       return;
     }
 
@@ -1622,12 +1747,12 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
         emailId: signatureDetectionEmail.id,
         confidence: signatureDetectionResult.confidence,
       });
-      alert('Signature selector saved successfully!');
+      showActionNotice('Signature selector saved.');
       setSignatureDetectionEmail(null);
       setSignatureDetectionResult(null);
     } catch (error) {
       log.error(`saving the signature selector failed: ${(error as Error)?.message ?? error}`);
-      alert('Failed to save signature selector.');
+      showActionNotice('Could not save the signature selector. Try again.');
     }
   };
 
@@ -1659,9 +1784,10 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     expandedThreads,
     showFullContent,
     mainEmailExpanded,
-    setMainEmailExpanded,
+    setMainEmailExpanded: showMainEmail,
     showInlineReply,
     inlineReplyMode,
+    inlineReplyOpenedItself,
     setInlineReplyMode,
     replyingToEmail,
     inlineReplyDraft,
@@ -1705,6 +1831,8 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     handleShowOriginal,
     handleReportSpam,
     handleReportSpamThread,
+    handleMoveThread,
+    handleCopyThread,
     handleSnoozeThread,
     handleUnsnoozeThread,
     handleSetLabelThread,
@@ -1722,14 +1850,12 @@ export function useEmailDetail(options: EmailReaderOptions = {}): EmailDetailCon
     handlePreviousEmail,
     hasNextEmail,
     hasPreviousEmail,
-    currentEmailPosition: options.threadOnly ? 1 : currentThreadIndex + 1,
-    totalEmailCount: options.threadOnly ? 1 : getNavigationTotalCount(),
+    listPosition: place && `${place.position.toLocaleString()} of ${place.total.toLocaleString()}${place.more ? '+' : ''}`,
     markAsRead,
     deleteEmail,
     archiveEmail,
     fetchEmailBody,
-    snoozeEmail,
-    unsnoozeEmail,
+    retryBody,
     markAsStarred,
   };
 }

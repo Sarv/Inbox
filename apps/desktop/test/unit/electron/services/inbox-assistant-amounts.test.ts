@@ -182,3 +182,138 @@ describe('how many quotes one statement may carry', () => {
   });
 });
 
+
+/** Why one statement about one email is refused, or null when it is shown as verified. */
+const refused = (mail: string, claim: string, quoted = mail): string | null => {
+  const { facts, rejectedFacts } = verify([source('S1', mail)], fact(claim, [{ sourceId: 'S1', text: quoted }]));
+  return facts.length ? null : rejectedFacts[0]!.check ?? rejectedFacts[0]!.reason;
+};
+
+describe('amounts as other countries write them (AI82-5)', () => {
+  const kept: Array<[string, string]> = [
+    ['12.300 EUR', '12,300 EUR'], ['12.300 EUR', '12300 EUR'], ['1.200,50 EUR', '1,200.50 EUR'], ['1.250.000 EUR', '1,250,000 EUR'],
+    ['49,90 EUR', '49.90 EUR'], ['€ 1.250.000', '€1,250,000'], ['12 300 EUR', '12,300 EUR'], ['1 250 000,50 EUR', '1,250,000.50 EUR'],
+    ["CHF 5'000", 'CHF 5,000'], ['CHF 5\u2019000.50', "CHF 5'000.50"], ['INR 1,25,000', 'INR 1.25 lakh'], ['INR 1,25,000', 'INR 125,000'], ['Rs 12,34,567.89', '₹1,234,567.89'],
+    ['0,5 EUR', '0.50 EUR'], ['1.234,567 EUR', '1,234.567 EUR'], ['34.95 Euro', '34,95 EUR'],
+  ];
+  // Breaks: the right amount of a German, French, Swiss or Indian mail is thrown away, and
+  // the agent says it "could not verify an answer" (the reported fault). Or the same amount
+  // written back the German way is (the second in each pair is the mail then).
+  it.each([...kept, ...kept.map(([a, b]): [string, string] => [b, a])])('a mail that says %s confirms %s', (mail, claim) => {
+    expect(refused(`Gesamtbetrag ${mail} bis Freitag`, `The total is ${claim}.`)).toBeNull();
+  });
+
+  // Breaks: an amount 1,000 times too small, or cut out of a larger one, is shown with a
+  // source as verified: worse than no answer, because the user pays or books it.
+  it.each([
+    ['1.250.000 EUR', '250 EUR'], ['1.250.000 EUR', '250.000 EUR'], ['€ 1.250.000', '€1.25'], ['€ 1.250.000', '€1.250'], ['49,90 EUR', '4,990 EUR'], ['49,90 EUR', '90 EUR'],
+    ['12 300 EUR', '300 EUR'], ['1 250 000 EUR', '250 000 EUR'], ['12.300 EUR', '12.3 EUR'], ['12.300 EUR', '12.30 EUR'], ['12,300 EUR', '12.3 EUR'],
+    ['12.3 EUR', '12.300 EUR'], ['12,30 EUR', '12,300 EUR'], ['1.200,50 EUR', '1.20 EUR'], ['1.200,50 EUR', '120,050 EUR'],
+    ["CHF 5'000", 'CHF 5'], ['INR 1,25,000', 'INR 1.25'], ['INR 1,25,000', 'INR 25,000'], ['INR 1,25000', 'INR 1.25'],
+  ])('a mail that says %s refuses %s', (mail, claim) => {
+    expect(refused(`Gesamtbetrag ${mail} bis Freitag`, `The total is ${claim}.`)).toBe('amount');
+  });
+
+  // Breaks: a number that is no amount (a date, a version, a list) is read as one.
+  it('reads no amount from a form that is none', () => {
+    for (const mail of ['1,2,3 EUR', '14.12.2026 EUR', '1.200,50,30 EUR', '1.200.30 EUR', '1200,300,50 EUR', "1.200'300 EUR"]) {
+      expect(refused(`Posten ${mail}`, `It is ${mail}.`)).toBe('amount');
+    }
+    // A code before the amount is no part of it, nor is a year.
+    expect(refused('Artikel A12 300 EUR', 'It costs 300 EUR.')).toBeNull();
+    expect(refused('im Jahr 2026 500 EUR', 'It was 500 EUR.')).toBeNull();
+  });
+
+  // Breaks: the check is passed by copying only the end of the amount.
+  it('proves the whole amount when the quote cuts it', () => {
+    const mail = 'Kaufpreis ist 1.250.000 EUR';
+    expect(refused(mail, 'The price is 250,000 EUR.', '250.000 EUR')).toBe('amount');
+    expect(refused(mail, 'The price is 1,250 EUR.', 'Kaufpreis ist 1.250')).toBe('amount');
+    expect(refused(mail, 'The price is 1,250,000.', '250.000 EUR')).toBeNull();
+    // Somewhere else in the mail it stands by itself.
+    expect(refused(`${mail}, Anzahlung 250.000 EUR`, 'The deposit is 250,000 EUR.', '250.000 EUR')).toBeNull();
+    // A column beside it is no part of it; quoted alone it counts.
+    expect(refused('Menge 2 100.00 USD', 'It costs 100 USD.', '100.00 USD')).toBeNull();
+  });
+
+  // Breaks: "1.250 million" is read as 1,250 million.
+  it('reads a point before an English unit as decimals', () => {
+    expect(refused('Revenue USD 1.250 million', 'Revenue was USD 1,250,000.')).toBeNull();
+    expect(refused('Revenue USD 1.250 million', 'Revenue was USD 1.25 billion.')).toBe('amount');
+    expect(refused('Revenue USD 1,250 million', 'Revenue was USD 1.25 billion.')).toBeNull();
+  });
+
+  // Breaks: a total over German mail is refused, or a wrong one is confirmed.
+  it('adds them up across emails', () => {
+    const mails = [source('S1', 'Rechnung 1: 1.200,50 EUR'), source('S2', 'Rechnung 2: 12.300 EUR')];
+    const quotes = mails.map(item => ({ sourceId: item.id, text: item.text }));
+    expect(verify(mails, fact('Together 13,500.50 EUR in total: 1,200.50 EUR and 12,300 EUR.', quotes)).facts).toHaveLength(1);
+    expect(verify(mails, fact('Zusammen total 13.500,50 EUR: 1.200,50 EUR und 12.300 EUR.', quotes)).facts).toHaveLength(1);
+    expect(rejections(mails, fact('Together 1,212.80 EUR in total: 1,200.50 EUR and 12.3 EUR.', quotes))).toEqual({ unsupported_number_or_currency: 1 });
+  });
+
+  // Breaks: a spreadsheet's stored 34.125 is confirmed as 34,125, or cannot be repeated.
+  it('reads the point in a spreadsheet cell as decimals', () => {
+    const sheet = 'A1: Item | B1: Price (INR)\nA7: Total amount | B7: 34.125 | C7: 18446.000000001';
+    expect(refused(sheet, 'The total is INR 34.125.')).toBeNull();
+    expect(refused(sheet, 'The total is INR 34,125.')).toBe('amount');
+    expect(refused(sheet, 'The total is INR 18,446.')).toBeNull();
+  });
+
+  // Breaks: a stored rounding error is shown, or a German answer gets English marks.
+  it('shows storage noise rounded, in the marks of the answer', () => {
+    const shown = (mail: string, claim: string) => verify([source('S1', mail)], fact(claim, [{ sourceId: 'S1', text: mail }])).facts[0]!.text;
+    expect(shown('Summe 18446,000000001 EUR', 'Es sind 18446,000000001 EUR.')).toBe('Es sind 18.446,00 EUR.');
+    expect(shown('Sum 18446.000000001 EUR', 'It is 18446.000000001 EUR.')).toBe('It is 18,446.00 EUR.');
+  });
+
+  // Breaks: a count without a currency is cut the same way.
+  it('reads plain numbers by the same rules', () => {
+    expect(refused('12.300 Teilnehmer', 'There were 12,300 participants.')).toBeNull();
+    expect(refused('12 300 Teilnehmer', 'There were 12,300 participants.')).toBeNull();
+    expect(refused('12.300 Teilnehmer', 'There were 12.3 participants.')).toBe('number');
+    expect(refused('am 14.12.2026, Version 1.2.3', 'On 14.12.2026 it was version 1.2.3.')).toBeNull();
+    expect(refused('Kurs 1,2345', 'The rate is 1.2345.')).toBe('number');
+    expect(refused('Kurs 1,2345', 'Der Kurs ist 1,2345.')).toBeNull();
+  });
+});
+
+describe('clock times as other countries write them (AI82-5)', () => {
+  // Breaks: "14 Uhr" in the mail and "2 pm" in the answer (or the reverse) is thrown away.
+  it.each([
+    ['14 Uhr', '14:00'], ['14 Uhr', '2 pm'], ['14 Uhr', '2:00 PM'], ['14.30 Uhr', '14:30'], ['14.30 Uhr', '2:30 p.m.'], ['14:30 Uhr', '2.30pm'],
+    ['14:00', '2 pm'], ['3pm', '15:00'], ['3pm', '3:00 pm'], ['3 p.m.', '15 Uhr'], ['12 am', '00:00'], ['12 pm', '12:00'],
+  ])('%s and %s are one time, either way round', (a, b) => {
+    expect(refused(`Treffen um ${a} im Haus`, `The meeting is at ${b}.`)).toBeNull();
+    expect(refused(`Treffen um ${b} im Haus`, `The meeting is at ${a}.`)).toBeNull();
+  });
+
+  // Breaks: the user comes at the wrong time, on an answer shown as verified.
+  it.each([
+    ['14 Uhr', '4 pm'], ['14 Uhr', '14:30'], ['14.30 Uhr', '14:00'], ['3 am', '3 pm'], ['3pm', '03:00'], ['3 pm', '3 am'], ['2 pm', '2 Uhr'], ['10:30', '13 pm'],
+  ])('%s does not confirm %s', (mail, claim) => {
+    expect(refused(`Treffen um ${mail} im Haus`, `The meeting is at ${claim}.`)).toBe('clock');
+  });
+
+  // Breaks: both ends of "von 14 bis 16 Uhr" cannot be told in English.
+  it('reads the first hour of a range by the second', () => {
+    expect(refused('von 14 bis 16 Uhr', 'It is from 14:00 to 16:00.')).toBeNull();
+    expect(refused('von 14-16 Uhr', 'It is from 2 pm to 4 pm.')).toBeNull();
+    expect(refused('Lunch 11 - 1pm', 'Lunch is from 11:00 to 13:00.')).toBeNull();
+    expect(refused('Call 3:30 - 4pm', 'The call is 3:30 – 4pm, so from 15:30.')).toBeNull();
+    expect(refused('von 14 bis 16 Uhr', 'It is from 15:00 to 16:00.')).toBe('clock');
+    expect(refused('Raum 99 bis 16 Uhr', 'It is until 16:00.')).toBeNull();
+  });
+
+  // Breaks: the day before a time is taken for an hour.
+  it('takes no day for an hour', () => {
+    expect(refused('December 7 - 4pm', 'It is at 07:00.')).toBe('clock');
+    expect(refused('December 7 - 4pm', 'It is on December 7 – 4pm.')).toBeNull();
+  });
+
+  // Breaks: "tomorrow afternoon at 3" no longer confirms "3 pm", which it always did.
+  it('leaves an hour the mail names without am or pm to the words around it', () => {
+    expect(refused('Can we talk tomorrow afternoon at 3?', 'They want to talk at 3 pm.')).toBeNull();
+    expect(refused('Can we talk tomorrow afternoon at 3?', 'They want to talk at 4 pm.')).toBe('clock');
+  });
+});

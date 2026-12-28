@@ -19,6 +19,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { useGalleryNavigation } from '../../hooks/useGalleryNavigation';
+import { decodeTextFile } from '../../utils/decode-text-file';
 import { getFileIcon, getFileType } from '../email-detail/utils';
 import { Tooltip } from '../Tooltip';
 
@@ -53,6 +54,8 @@ interface AttachmentViewerProps {
   actions?: AttachmentActions;
   /** Lease retained by the app-level transfer host; it owns release. */
   preparedUrl?: string;
+  /** The transfer host asked for this file and main refused it: say why, do not ask again. */
+  refused?: boolean;
   onMinimize?: () => void;
   onNavigate?: (index: number) => void;
   onRetryPreview?: () => void;
@@ -86,6 +89,7 @@ export function AttachmentViewer({
   initialIndex,
   actions,
   preparedUrl,
+  refused = false,
   onMinimize,
   onNavigate,
   onRetryPreview,
@@ -112,7 +116,7 @@ export function AttachmentViewer({
   useEffect(() => {
     setFailed(false);
     setPreview(undefined);
-    if (!filename || kind === 'unsupported' || preparedUrl) return;
+    if (!filename || kind === 'unsupported' || preparedUrl || refused) return;
     const controller = new AbortController();
     let releasedUrl: string | undefined;
     const release = (value: string) => {
@@ -132,15 +136,21 @@ export function AttachmentViewer({
       controller.abort();
       if (releasedUrl) release(releasedUrl);
     };
-  }, [preparePreview, emailId, filename, accountId, identity, kind, attempt, preparedUrl]);
+  }, [preparePreview, emailId, filename, accountId, identity, kind, attempt, preparedUrl, refused]);
 
   if (!current) return null;
 
   const busy = isBusy(emailId, filename, accountId);
   // Main refused the preview (or an open) because the bytes are not the type
   // the name says: the file is download-only, so only "Save a copy" is offered.
-  const mismatch = getStatus(emailId, filename, accountId)?.error === ATTACHMENT_CONTENT_MISMATCH_MESSAGE;
+  const status = getStatus(emailId, filename, accountId);
+  const reason = status?.error;
+  const mismatch = reason === ATTACHMENT_CONTENT_MISMATCH_MESSAGE;
+  const retry = onRetryPreview ?? (() => setAttempt((value) => value + 1));
   const canOpenExternally = isPreviewableAttachment(filename) && !mismatch;
+  const isPending = !mismatch && kind !== 'unsupported' && !url;
+  // Said once: where the file would be, or else under its name.
+  const headerStatus = status && reason && (mismatch || (isPending && !busy)) ? { ...status, error: undefined } : status;
   const saveCurrent = () => {
     onMinimize?.();
     void saveCopy({ emailId, filename, accountId });
@@ -179,7 +189,7 @@ export function AttachmentViewer({
               {[getFileType(filename), formatSize(current.size)].filter(Boolean).join(' · ')}
               {attachments.length > 1 ? ` · ${index + 1} of ${attachments.length}` : ''}
             </div>
-            <AttachmentDownloadStatus status={getStatus(emailId, filename, accountId)} filename={filename} onCancel={() => { void cancelDownload(emailId, filename, accountId); }} />
+            <AttachmentDownloadStatus status={headerStatus} filename={filename} onCancel={() => { void cancelDownload(emailId, filename, accountId); }} />
           </div>
 
           {attachments.length > 1 && (
@@ -256,10 +266,10 @@ export function AttachmentViewer({
               onSave={saveCurrent}
               onOpenExternally={openCurrent}
             />
-          ) : kind !== 'unsupported' && !url ? (
+          ) : isPending ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center" aria-label="Attachment preview pending">
-              {busy ? <Loader2 className="h-6 w-6 animate-spin text-primary" /> : <button type="button" onClick={() => setAttempt((value) => value + 1)} className="rounded border border-border px-3 py-2 text-sm hover:bg-accent">Retry preview</button>}
-              <p className="text-sm text-muted-foreground">{busy ? 'Preparing this attachment for viewing…' : 'This attachment has not been opened.'}</p>
+              {busy ? <Loader2 className="h-6 w-6 animate-spin text-primary" /> : <button type="button" onClick={retry} className="rounded border border-border px-3 py-2 text-sm hover:bg-accent">Retry preview</button>}
+              <p role={reason && !busy ? 'alert' : undefined} className="text-sm text-muted-foreground">{busy ? 'Preparing this attachment for viewing…' : reason ?? 'This attachment has not been opened.'}</p>
             </div>
           ) : failed || kind === 'unsupported' ? (
             <UnsupportedCard
@@ -269,7 +279,7 @@ export function AttachmentViewer({
               busy={busy}
               onSave={saveCurrent}
               onOpenExternally={openCurrent}
-              onRetry={failed ? onRetryPreview ?? (() => setAttempt((value) => value + 1)) : undefined}
+              onRetry={failed ? retry : undefined}
             />
           ) : (
             <AttachmentBody
@@ -391,7 +401,7 @@ function ImageBody({
   const [actualSize, setActualSize] = useState(false);
   const [ready, setReady] = useState(false);
   return (
-    <div className="relative flex h-full items-center justify-center overflow-auto p-4">
+    <div className="relative flex h-full overflow-auto p-4">
       <Tooltip content={actualSize ? 'Fit to window' : 'Actual size'} delayMs={40}>
         <button
           onClick={() => setActualSize((prev) => !prev)}
@@ -409,7 +419,9 @@ function ImageBody({
         alt={filename}
         onLoad={() => setReady(true)}
         onError={onError}
-        className={actualSize ? 'max-w-none' : 'max-h-full max-w-full object-contain'}
+        // Centred by its margins: a centring container pushes what does not fit
+        // past its top and left edge, where no scrolling reaches it.
+        className={`m-auto ${actualSize ? 'max-w-none' : 'max-h-full max-w-full object-contain'}`}
       />
       {!ready && <PendingOverlay />}
     </div>
@@ -440,7 +452,7 @@ function TextBody({ url }: { url: string }) {
         const buffer = await response.arrayBuffer();
         const truncated = buffer.byteLength > MAX_INLINE_TEXT_BYTES;
         const slice = truncated ? buffer.slice(0, MAX_INLINE_TEXT_BYTES) : buffer;
-        const text = new TextDecoder('utf-8').decode(slice);
+        const text = decodeTextFile(slice, truncated);
         if (!cancelled && requestedUrl.current === url) {
           setState({ status: 'ready', text, truncated });
         }
@@ -514,7 +526,7 @@ function UnsupportedCard({
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
       <div className="rounded-lg bg-muted/50 p-4">{getFileIcon(filename)}</div>
-      <div className="max-w-sm text-sm text-muted-foreground">
+      <div role={mismatch ? 'alert' : undefined} className="max-w-sm text-sm text-muted-foreground">
         {mismatch
           ? ATTACHMENT_CONTENT_MISMATCH_MESSAGE
           : <>

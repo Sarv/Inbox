@@ -1,6 +1,6 @@
 import { Loader2 } from 'lucide-react';
 
-import { getEmailsPerPage } from '../../store/helpers';
+import { sectionPreviewSize } from '../../store/inbox-scope';
 
 import { SectionHeader } from './SectionHeader';
 import type { SectionListProps } from './types';
@@ -36,6 +36,8 @@ export function SectionList({
         // "checking…" spinner while its own query is loading OR a background
         // sync is running, so the user reads it as working, not broken.
         const emptyIsPending = sectionLoading || !!isSyncing;
+        // "Everything else" names no kind of mail: "No everything else emails".
+        const named = filter === 'everything_else' ? null : `${sectionData.label.toLowerCase()} emails`;
 
         return (
           <div key={sectionData.section.id}>
@@ -54,11 +56,11 @@ export function SectionList({
               onToggleExpansion={onToggleExpansion}
               onSetSectionMenuId={onSetSectionMenuId}
               onSetHoveredPaginationId={onSetHoveredPaginationId}
-              dbTotal={isDbBacked ? sectionData.total : undefined}
+              dbTotal={sectionData.total}
               hasMore={isDbBacked ? sectionData.hasMore : false}
               onLoadMore={onLoadMoreSection ? () => onLoadMoreSection(sectionData.section.id) : undefined}
               page={sectionData.page || 0}
-              pageSize={getEmailsPerPage()}
+              pageSize={sectionPreviewSize(sectionData.section)}
               maxItems={sectionData.section.maxItems}
               hideWhenEmpty={sectionData.section.hideWhenEmpty}
               onOpenFullPage={isDbBacked && onOpenSectionFullPage ? () => onOpenSectionFullPage(sectionData.section.id) : undefined}
@@ -74,11 +76,15 @@ export function SectionList({
                 ) : emptyIsPending ? (
                   <div className="flex items-center gap-2 px-4 py-3 text-sm text-muted-foreground italic">
                     <Loader2 className="h-3 w-3 animate-spin not-italic" />
-                    Checking for {sectionData.label.toLowerCase()} emails…
+                    Checking for {named ?? 'emails'}…
+                  </div>
+                ) : sectionData.failed ? (
+                  <div className="px-4 py-3 text-sm text-muted-foreground italic">
+                    Could not load {named ?? 'these emails'}
                   </div>
                 ) : (
                   <div className="px-4 py-3 text-sm text-muted-foreground italic">
-                    No {sectionData.label.toLowerCase()} emails
+                    {named ? `No ${named}` : 'Nothing here'}
                   </div>
                 )}
                 {/* Client-side maxItems indicator (legacy) */}

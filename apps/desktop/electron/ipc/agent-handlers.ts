@@ -14,17 +14,21 @@
  * The pipeline drafts replies itself, after that check.
  */
 
-import type { UserActionType, ActionSource } from '@sarvinbox/core';
-import { accountLogLabel, aiActionKindForLoggedAction, createLogger, errorDiagnostic, setEmailReadFlag } from '@sarvinbox/core';
+import type { ActionSource, AgentDecision, UserActionLog, UserActionType } from '@sarvinbox/core';
+import { accountLogLabel, aiActionKindForLoggedAction, createLogger, errorDiagnostic, failureCause } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { AccountUnavailableError, openAccountStorages, requireNamedOrActiveStorage } from '../services/account-target';
-import { isRegisteredAccountId } from '../services/accounts-registry';
+import { isRegisteredAccountId, readOwnAddresses } from '../services/accounts-registry';
+import { isUndoableAgentAction, undoAgentAction } from '../services/agent-action-undo';
 import { saveAgentConfig, loadAgentConfig } from '../services/agent-config-store';
 import { decisionActualAction } from '../services/agent-decision-values';
+import { startAgentLearning } from '../services/agent-learning-run';
 import { forgetAiActions, recordAiActions } from '../services/ai-action-record';
+import { getAutoBacklogCap } from '../services/ai-backlog-cap';
+import { queueUnaskedMail } from '../services/ai-unasked-mail';
 import { refreshContactClassifications } from '../services/contact-classification-service';
-import { getUnifiedPipeline, setPipelineUserProfile } from '../services/unified-pipeline-service';
+import { SYSTEM_DISMISSAL_FEEDBACK, getUnifiedPipeline, setPipelineUserProfile } from '../services/unified-pipeline-service';
 import { requireStorage } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 // Static imports (NOT require()): the app bundles into a single dist-electron/
@@ -49,37 +53,6 @@ function generateId(prefix: string): string {
 function getAgentRepo(storage = requireStorage()) {
   const repos = (storage as any).getRepositories();
   return repos.agent;
-}
-
-// The agent's backfill + contact-classification + sender-memory build are heavy
-// SYNCHRONOUS better-sqlite3 passes (seconds on a large mailbox). They must NOT
-// run inline in the agent:setConfig IPC — that froze the main event loop at
-// startup and stalled the connect/account IPC (the renderer then flashed "No
-// account connected"). Debounce + defer: coalesce the burst of setConfig pushes
-// the renderer fires on boot / AI reconfig into ONE run a few seconds later, once
-// the UI and account are already up. Best-effort; the data is additive/idempotent.
-let agentLearnTimer: NodeJS.Timeout | null = null;
-let agentLearnEmail = '';
-const AGENT_LEARN_DELAY_MS = 4000;
-
-function scheduleAgentLearning(userEmail: string): void {
-  agentLearnEmail = userEmail;
-  if (agentLearnTimer) return; // a run is already pending — coalesce into it
-  agentLearnTimer = setTimeout(() => {
-    agentLearnTimer = null;
-    const email = agentLearnEmail;
-    if (!email) return;
-    try {
-      const agentRepo = getAgentRepo();
-      const bf = agentRepo.backfillFromHistory();
-      const cl = refreshContactClassifications(email, true);
-      const m = agentRepo.buildAllSenderMemories(email);
-      logger.info(`[Agent] Learning (deferred): +${bf.actionsCreated} actions, ${cl} contacts, ${m} sender memories`);
-    } catch (e) {
-      logger.warn('[Agent] deferred learning failed:', errorDiagnostic(e));
-    }
-  }, AGENT_LEARN_DELAY_MS);
-  agentLearnTimer.unref?.();
 }
 
 /**
@@ -117,10 +90,33 @@ function runBackfillForNewAccounts(limit: number): void {
 }
 
 /**
+ * AI Assist was off and is on again: the recent Inbox mail that came meanwhile was closed
+ * without asking the AI, so it is opened again, in every open mailbox. The catch-up above
+ * runs only once per account.
+ */
+async function sortMailFromWhileOff(): Promise<void> {
+  for (const { accountId, storage } of openAccountStorages()) {
+    try {
+      const queued = await queueUnaskedMail(storage, getAutoBacklogCap());
+      if (queued > 0) logger.info(`[Agent] AI Assist on again — ${queued} email(s) from while it was off are queued for account ${accountLogLabel(accountId, 'default')}`);
+    } catch (error) {
+      // "Process More" asks for the same mail, so it is not lost.
+      logger.warn(`[Agent] the mail from while AI Assist was off could not be queued for account ${accountLogLabel(accountId, 'default')}:`, failureCause(error));
+    }
+  }
+}
+
+/** The switch as it was saved before this change; a store that cannot be read says nothing about it. */
+function wasSwitchedOff(): boolean {
+  return loadAgentConfig().enabled === false;
+}
+
+/**
  * Log a user action — called from the main process where the action happens
  * This is the central entry point for all behavior tracking.
  * It writes to user_action_log (timeline) AND updates sender_stats (aggregates)
  * via the existing upsertSenderStats — no duplicate data.
+ * Returns the id of the entry, or nothing when it could not be written.
  */
 export async function logUserAction(
   emailId: string,
@@ -132,12 +128,13 @@ export async function logUserAction(
     senderAddress?: string | null;
   } = {},
   accountStorage?: ReturnType<typeof requireStorage>,
-): Promise<void> {
+): Promise<string | undefined> {
   try {
     const storage = accountStorage ?? requireStorage();
     const agentRepo = getAgentRepo(storage);
+    const id = generateId('act');
     await agentRepo.logAction({
-      id: generateId('act'),
+      id,
       emailId,
       threadId: options.threadId || null,
       actionType,
@@ -170,10 +167,40 @@ export async function logUserAction(
         await (storage as any).upsertSenderStats({ email: sender, ...statsUpdate });
       }
     }
+    return id;
   } catch (error) {
     // Don't let action logging errors break the main flow
     logger.error('[Agent] Failed to log action:', errorDiagnostic(error));
+    return undefined;
   }
+}
+
+/**
+ * Log every undo: the activity list reads back from here that the action was undone.
+ * As the INVERSE action — re-logging the same type with source 'user' would teach the
+ * agent the opposite of what happened (e.g. that the user archives this sender right
+ * after un-archiving). Archiving has no inverse, so its undo is a plain 'undo', which
+ * no habit is learned from.
+ */
+async function logUndoOf(action: Pick<UserActionLog, 'id' | 'emailId' | 'threadId' | 'actionType' | 'senderAddress'>, storage: ReturnType<typeof requireStorage>): Promise<void> {
+  const inverseAction: Partial<Record<string, UserActionType>> = {
+    read: 'unread',
+    star: 'unstar',
+    important: 'unimportant',
+  };
+  await logUserAction(action.emailId, inverseAction[action.actionType] ?? 'undo', {
+    threadId: action.threadId,
+    senderAddress: action.senderAddress,
+    source: 'user',
+    actionValue: JSON.stringify({ undoOf: action.id }),
+  }, storage);
+}
+
+/** An action the user took back elsewhere (an Inbox Agent card): the activity list shows it as undone. */
+export async function logActionUndone(emailId: string, actionId: string, storage: ReturnType<typeof requireStorage>): Promise<void> {
+  const actions: UserActionLog[] = await getAgentRepo(storage).getActionsByEmail(emailId);
+  const action = actions.find((entry) => entry.id === actionId);
+  if (action && !undoneActionIds(actions).has(actionId)) await logUndoOf(action, storage);
 }
 
 /**
@@ -183,6 +210,19 @@ export async function logUserAction(
  */
 function requireProposalAccount(accountId: string): void {
   if (!isRegisteredAccountId(accountId)) throw new AccountUnavailableError();
+}
+
+/** The ids of the actions the user took back, from the undo entries among `actions`. */
+function undoneActionIds(actions: ReadonlyArray<{ actionValue?: string | null }>): Set<string> {
+  const undone = new Set<string>();
+  for (const { actionValue } of actions) {
+    if (!actionValue?.includes('"undoOf"')) continue;
+    try {
+      const { undoOf } = JSON.parse(actionValue) as { undoOf?: unknown };
+      if (typeof undoOf === 'string') undone.add(undoOf);
+    } catch { /* not one of ours */ }
+  }
+  return undone;
 }
 
 export function registerAgentHandlers(): void {
@@ -206,7 +246,8 @@ export function registerAgentHandlers(): void {
   ipcMain.handle('agent:getActionStats', async (_event, since?: number) => {
     try {
       const agentRepo = getAgentRepo();
-      const stats = await agentRepo.getActionStats(since);
+      // An unreadable account list throws: the user would head their own "most interaction" list.
+      const stats = await agentRepo.getActionStats(since, readOwnAddresses());
       return { success: true, data: stats };
     } catch (error) {
       return ipcFailure('agent:getActionStats', error, 'Could not load your activity statistics.');
@@ -215,13 +256,18 @@ export function registerAgentHandlers(): void {
 
   // ========== Agent Decisions ==========
 
-  ipcMain.handle('agent:getDecisionHistory', async (_event, limit?: number, offset?: number) => {
+  /** The AI's replies that wait in Drafts, with the email each one answers: `total` of them, the newest listed. */
+  ipcMain.handle('agent:getWaitingDrafts', async () => {
     try {
-      const agentRepo = getAgentRepo();
-      const decisions = await agentRepo.getDecisionHistory(limit, offset);
-      return { success: true, data: decisions };
+      const storage = requireStorage();
+      const { total, drafts } = getAgentRepo(storage).getWaitingDrafts(8) as { total: number; drafts: AgentDecision[] };
+      const answered = new Map((await storage.getEmailsByIds(drafts.map((draft) => draft.emailId))).map((email) => [email.id, email]));
+      return {
+        success: true,
+        data: { total, drafts: drafts.map((draft) => ({ ...draft, subject: answered.get(draft.emailId)?.subject || '', fromName: answered.get(draft.emailId)?.fromName || '' })) },
+      };
     } catch (error) {
-      return ipcFailure('agent:getDecisionHistory', error, "Could not load the AI's past suggestions.");
+      return ipcFailure('agent:getWaitingDrafts', error, "Could not load the AI's drafts.");
     }
   });
 
@@ -251,6 +297,7 @@ export function registerAgentHandlers(): void {
 
   ipcMain.handle('agent:setConfig', async (_event, config: any) => {
     try {
+      const comesBackOn = config?.enabled === true && wasSwitchedOff();
       const p = getUnifiedPipeline();
       if (p) p.updateConfig(config);
       // Mirror to disk so the settings (esp. the `enabled` master switch)
@@ -259,6 +306,7 @@ export function registerAgentHandlers(): void {
 
       // Backfill existing Inbox mail into the pipeline (per account, once each).
       if (config?.enabled === true) runBackfillForNewAccounts(500);
+      if (comesBackOn) void sortMailFromWhileOff();
 
       // Profile fields (pushed from Settings → Profile Information). These
       // don't belong in UnifiedPipelineConfig — they're only used by the
@@ -278,25 +326,23 @@ export function registerAgentHandlers(): void {
         });
       }
 
-      // If userEmail arrives, (re)build the agent's history/contacts/sender
-      // memory. This is a set of heavy SYNCHRONOUS better-sqlite3 passes, so it is
-      // DEFERRED + DEBOUNCED off this handler (see scheduleAgentLearning) — running
-      // it inline froze the main event loop for seconds at startup, stalling the
-      // connect/account IPC behind it (the renderer then flashed "No account
-      // connected"), and the renderer pushes setConfig repeatedly so it ran N times.
-      if (config.userEmail) scheduleAgentLearning(config.userEmail);
+      // The window sends this after every sync, so after each sent mail too: it
+      // passes on the address, and learning itself still happens once a day.
+      if (config.userEmail) startAgentLearning(config.userEmail);
       return { success: true };
     } catch (error) { return ipcFailure('agent:setConfig', error, 'Could not save the AI Assist settings.'); }
   });
 
   ipcMain.handle('agent:setEnabled', async (_event, enabled: boolean) => {
     try {
+      const comesBackOn = enabled && wasSwitchedOff();
       const p = getUnifiedPipeline();
       if (p) p.updateConfig({ enabled });
       // Persist the master switch so it holds across restarts.
       saveAgentConfig({ enabled });
       // Same per-account backfill as setConfig.
       if (enabled) runBackfillForNewAccounts(500);
+      if (comesBackOn) void sortMailFromWhileOff();
       return { success: true };
     } catch (error) { return ipcFailure('agent:setEnabled', error, 'Could not save the AI Assist settings.'); }
   });
@@ -355,7 +401,7 @@ export function registerAgentHandlers(): void {
     try {
       const agentRepo = getAgentRepo();
       const since = days ? Math.floor(Date.now() / 1000) - (days * 86400) : undefined;
-      const accuracy = await agentRepo.getDecisionAccuracy(since);
+      const accuracy = await agentRepo.getDecisionAccuracy(since, SYSTEM_DISMISSAL_FEEDBACK);
       return { success: true, data: accuracy };
     } catch (error) { return ipcFailure('agent:getAccuracyMetrics', error, 'Could not load how often the AI was right.'); }
   });
@@ -374,10 +420,12 @@ export function registerAgentHandlers(): void {
       const emails = await storage.getEmailsByIds(emailIds as string[]);
       const emailById = new Map(emails.map((e) => [e.id, e]));
 
+      const undone = undoneActionIds(actions);
       const enriched = actions.map((action: any) => {
         const email = emailById.get(action.emailId);
         return {
           ...action,
+          undone: undone.has(action.id),
           subject: email?.subject || '',
           fromName: email?.fromName || '',
         };
@@ -396,69 +444,18 @@ export function registerAgentHandlers(): void {
       const allActions = await agentRepo.getRecentActions(500);
       const action = allActions.find((a: any) => a.id === actionId);
       if (!action) return { success: false, error: 'Action not found' };
+      // A second Undo would change the email again, whatever the user did with it since.
+      if (undoneActionIds(allActions).has(actionId)) return { success: false, error: 'This was already undone.' };
 
       const email = await storage.getEmail(action.emailId);
       if (!email) return { success: false, error: 'Email not found' };
 
-      const tags = email.tags || '||';
-
-      // Reverse the action
-      switch (action.actionType) {
-        case 'read': {
-          // Undo read -> mark unread. Through the shared helper so the sidebar
-          // badge is incremented with the tag: an undo that only rewrites tags
-          // leaves the folder counting one unread thread fewer than the list shows.
-          await setEmailReadFlag(storage, action.emailId, false, 'agent undo read');
-          break;
-        }
-        case 'star': {
-          // Undo star → remove star
-          const tagList = tags.split('|').filter((t: string) => t.length > 0 && t !== 'starred');
-          await storage.updateEmail(action.emailId, { tags: tagList.length > 0 ? '|' + tagList.join('|') + '|' : '||' });
-          break;
-        }
-        case 'archive': {
-          // Undo archive → move back to inbox
-          const folders = await storage.getFolders();
-          const inbox = folders.find((f: any) => f.path === 'INBOX');
-          if (inbox) {
-            let newTags = tags;
-            if (!newTags.includes('|INBOX|')) {
-              const tl = newTags.split('|').filter((t: string) => t.length > 0);
-              tl.push('INBOX');
-              newTags = '|' + tl.join('|') + '|';
-            }
-            await storage.updateEmail(action.emailId, { folderId: inbox.id, tags: newTags });
-          }
-          break;
-        }
-        case 'important': {
-          const tagList = tags.split('|').filter((t: string) => t.length > 0 && t !== 'important');
-          await storage.updateEmail(action.emailId, { tags: tagList.length > 0 ? '|' + tagList.join('|') + '|' : '||' });
-          break;
-        }
-        default:
-          return { success: false, error: `Cannot undo action type: ${action.actionType}` };
+      if (!isUndoableAgentAction(action.actionType)) {
+        return { success: false, error: `Cannot undo action type: ${action.actionType}` };
       }
+      await undoAgentAction(storage, email, action);
 
-      // Log the undo as the INVERSE action — re-logging the same type with
-      // source 'user' would teach the agent the opposite of what happened
-      // (e.g. that the user archives this sender right after un-archiving).
-      // UserActionType has no 'unarchive', so archive undos are not logged.
-      const inverseAction: Partial<Record<string, UserActionType>> = {
-        read: 'unread',
-        star: 'unstar',
-        important: 'unimportant',
-      };
-      const undoType = inverseAction[action.actionType];
-      if (undoType) {
-        await logUserAction(action.emailId, undoType, {
-          threadId: action.threadId,
-          senderAddress: action.senderAddress,
-          source: 'user',
-          actionValue: JSON.stringify({ undoOf: actionId }),
-        }, storage);
-      }
+      await logUndoOf(action, storage);
 
       // The undone action no longer describes the email.
       if (action.source === 'agent_auto' || action.source === 'agent_approved') {
@@ -555,7 +552,7 @@ export function registerAgentHandlers(): void {
 
   ipcMain.handle('agent:autoClassifyContacts', async (_event, userEmail?: string) => {
     try {
-      const count = refreshContactClassifications(userEmail, true);
+      const count = await refreshContactClassifications(userEmail, { rejects: true });
       return { success: true, data: { classified: count } };
     } catch (error) {
       return ipcFailure('agent:autoClassifyContacts', error, 'Could not classify your contacts.');
@@ -564,7 +561,6 @@ export function registerAgentHandlers(): void {
 
   ipcMain.handle('agent:getContactTypeCounts', async () => {
     try {
-      refreshContactClassifications();
       const agentRepo = getAgentRepo();
       const counts = agentRepo.getContactTypeCounts();
       return { success: true, data: counts };

@@ -4,11 +4,15 @@
  * Handles contact management operations.
  */
 
-import { folderLogLabel, accountLogLabel, classifyDomainPhones, classifyDomainUrls, errorDiagnostic, htmlMiningWindow, htmlToPlainText, isSentMailFolder, mineAttributedPhones, mineContactSignals, phoneDomainOf, parseAddresses, type SenderPhones, type SenderUrls, createLogger } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, errorDiagnostic } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { AccountUnavailableError } from '../services/account-target';
-import { refreshContactClassifications } from '../services/contact-classification-service';
+import { refreshContactClassifications, refreshOwnContactNames } from '../services/contact-classification-service';
+import { recentInboundMail, type InboundMailSource } from '../services/contact-inbound-mail';
+import { mailSourcesFor, mineContactPhones } from '../services/contact-phone-mining';
+import { readOwnSignatures, signatureContextOf, signatureText } from '../services/contact-signature';
+import { formerAccountKeys } from '../services/contact-upkeep';
 import { requireStorage, getStorageFor, getAllAccountRuntimes } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 const logger = createLogger('contacts-handlers');
@@ -33,444 +37,27 @@ function storageForAccount(accountId?: string | null): ReturnType<typeof require
   return requireStorage();
 }
 
-// Cap the per-email body length fed to signal extraction (see usage below).
-const MAX_MINE_BODY_CHARS = 64 * 1024;
-// How much of a raw body is converted for mining. html-to-text is CPU-bound and
-// synchronous: converting 64KB x 120 emails x every contact froze the main
-// process for the length of a scan (the spinning cursor). The budget is spent
-// on BOTH ENDS of the body (htmlMiningWindow) rather than the tail alone, so a
-// top-posted reply's signature -- which sits above the quoted chain, not below
-// it -- is inside the window. 12KB comfortably covers two signature blocks.
-const MAX_CONVERT_CHARS = 12 * 1024;
-// Give up on a contact only once we have FOUND something. Signatures repeat, so
-// four hits is plenty and the rest is wasted work — but a contact that has
-// yielded nothing yet is precisely the one worth reading further into, so the
-// budget only applies after success. The hard ceiling exists solely to bound a
-// pathological sender (thousands of mails, no signature anywhere).
-const ENOUGH_SIGNATURE_HITS = 4;
-const MAX_CONVERSIONS_AFTER_HIT = 25;
-const HARD_CONVERSION_CEILING = 120;
-// Hand the event loop back this often. better-sqlite3 and html-to-text are both
-// synchronous, so without this the whole scan runs as one uninterruptible block
-// and every IPC reply — i.e. the entire UI — waits for it.
-// Yield after EVERY contact, and again partway through one contact's own
-// conversion loop. A signature-less sender reads up to HARD_CONVERSION_CEILING
-// emails, so yielding only every 5 contacts could still block ~300ms at a
-// stretch — long enough to show the spinner. Slices are cheap; long ones aren't.
-const YIELD_EVERY_CONTACTS = 1;
-const YIELD_EVERY_CONVERSIONS = 20;
-// How much of a contact's inbound mail mining looks at. Sampled generously (not
-// just the last few): a high-volume sender's own signature may sit in older mail
-// while the recent ones are content-heavy. Applied per account AND to the merged
-// result, so connecting a second account widens what is searched without
-// multiplying what is converted.
-const RECENT_MAIL_PER_CONTACT = 120;
-
 /**
- * Somewhere a contact's mail can be read from. The contact DIRECTORY is shared
- * by every account, but `emails` is not — a person who writes to two of the
- * user's addresses is one row here and two mailboxes' worth of mail, and their
- * signature may only ever have been sent to one of them.
- */
-type MailSource = {
-  getRecentInboundEmailsForContact: (email: string, limit?: number) => Promise<unknown[]>;
-  getNewestEmailDateBySender?: () => Map<string, number>;
-};
-
-/**
- * Every mailbox whose mail can be mined, newest-first per source.
+ * Count the people in ONE mailbox's mail, returning how many emails were read.
  *
- * Before the directory was unified, a scan's contacts and a scan's mail came
- * from the same database and reading one account was self-consistent. Now the
- * contact list is everyone's and the mail is one account's: mining only the
- * active account leaves every contact who writes to a different address of the
- * user's looking like a contact with no signature at all. Falls back to the
- * caller's own storage when no runtimes are registered (the pre-multi-account
- * default slot), which is exactly the old behaviour.
- */
-function mailSourcesFor(storage: ReturnType<typeof requireStorage>): MailSource[] {
-  const runtimes = getAllAccountRuntimes();
-  const sources = runtimes.map(([, rt]) => rt.storage as unknown as MailSource).filter(Boolean);
-  return sources.length > 0 ? sources : [storage as unknown as MailSource];
-}
-
-/**
- * Newest inbound mail per sender across every mailbox, taking the MAX.
+ * The contact directory is shared, but `emails` and `sender_stats` are not: a
+ * scan that read only the active account left every correspondent of the user's
+ * other addresses missing from a list that is supposed to be one list.
  *
- * This is the watermark the incremental skip compares against, and the numbers
- * it guards are stored once in the shared directory. Reading it from one
- * account would park the watermark at that account's newest mail while another
- * account holds newer mail from the same person — whose signature would then
- * never be re-read.
+ * The totals are stated, never added to what is there, and each message counts
+ * once however many folders it is in: see `SQLiteStorage.recountContacts`.
  */
-function newestBySenderAcross(sources: MailSource[]): Map<string, number> {
-  const merged = new Map<string, number>();
-  for (const source of sources) {
-    let one: Map<string, number>;
-    try {
-      one = source.getNewestEmailDateBySender?.() ?? new Map();
-    } catch {
-      continue; // no fast path for this account — its contacts are simply re-mined
-    }
-    for (const [email, newest] of one) {
-      if ((merged.get(email) ?? 0) < newest) merged.set(email, newest);
-    }
+async function scanMailbox(storage: ReturnType<typeof requireStorage>, accountId: string | null): Promise<number> {
+  let formerKeys: string[] = [];
+  try {
+    if (accountId) formerKeys = formerAccountKeys(accountId);
+  } catch (error) {
+    // Unknown is not "none", but the scan itself does not depend on it: an old
+    // share stays until the accounts can be read.
+    logger.warn('[Contacts] Earlier account ids not checked:', errorDiagnostic(error));
   }
-  return merged;
-}
-
-/**
- * Deterministic cross-domain phone classification. Mines phones from each
- * contact's own recent inbound signatures, groups by domain, and splits shared
- * office lines from personal/direct numbers (see @sarvinbox/core phone-classifier).
- * Writes companyPhone/personalPhone into each contact's enrichment. Runs at the
- * end of a scan; returns how many contacts were updated.
- *
- * `storage` owns the contact list and every write (all of it shared, so any
- * account's connection reaches the same rows); the MAIL is read from every
- * account.
- */
-async function classifyContactPhones(storage: ReturnType<typeof requireStorage>): Promise<number> {
-  const contacts = await storage.getContacts({ limit: 20000, offset: 0 });
-  const mailSources = mailSourcesFor(storage);
-  const senders: SenderPhones[] = [];
-  const urlSenders: SenderUrls[] = [];
-  const linkedinByEmail = new Map<string, string>();
-  // Contacts whose mail we actually examined this run. A contact that mined to
-  // ZERO phones must still be written back — otherwise a stale value (a number
-  // that a previous, buggier pass wrongly attributed to them) survives every
-  // future scan, because they never enter `classified` and nothing clears them.
-  const minedEmails = new Set<string>();
-  // author -> phones seen in blocks they wrote but someone else forwarded.
-  const quotedEvidence = new Map<string, Map<string, { display: string; count: number }>>();
-
-  // INCREMENTAL: what mining already saw, and how fresh each contact's mail is.
-  // Re-reading every contact's mail on every scan is the bulk of the cost and
-  // rediscovers numbers that have not changed. Their stored numbers are still
-  // fed to the classifier, so the domain-wide switchboard test is unaffected.
-  const priorState = (storage as any).getPhoneMiningState?.() as
-    Map<string, { through: number; phones: Record<string, number> }> | undefined;
-  const newestBySender = newestBySenderAcross(mailSources);
-  let skipped = 0;
-  let scanned = 0;
-  for (const c of contacts) {
-    if (!c.email) continue;
-    // Yield periodically so the UI stays responsive for the whole scan.
-    if (++scanned % YIELD_EVERY_CONTACTS === 0) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    // NB: getRecentInboundEmailsForContact returns RAW rows (snake_case
-    // clean_body/raw_body), not camelCase EmailRecords — read both to be safe.
-    // Sample generously (not just the last few): a high-volume sender's own
-    // signature may sit in older mail while recent ones are content-heavy (e.g.
-    // a recruiter's latest emails are candidate lists). A recurring signature
-    // number then out-counts one-off content numbers.
-    // Nothing newer than last time? Reuse the stored numbers and skip the read.
-    const key0 = c.email.toLowerCase();
-    const prior = priorState?.get(key0);
-    const newest = newestBySender.get(key0) ?? 0;
-    if (prior && newest > 0 && newest <= prior.through) {
-      const reused = new Map(Object.entries(prior.phones).map(([k, v]) => [k, { display: k, count: v }]));
-      if (reused.size > 0) {
-        senders.push({ email: key0, domain: phoneDomainOf(c.email), phones: reused });
-      }
-      minedEmails.add(key0);
-      skipped += 1;
-      continue;
-    }
-
-    // Newest first ACROSS accounts, not newest-first within each: the
-    // conversion budget below is spent in order, so an unmerged concatenation
-    // would spend it all on the first account and never reach the mailbox the
-    // signature actually arrived in.
-    const perSource = await Promise.all(
-      mailSources.map((source) => source
-        .getRecentInboundEmailsForContact(c.email, RECENT_MAIL_PER_CONTACT)
-        .catch(() => [] as unknown[])),
-    );
-    const emails = (perSource.flat() as Array<{
-      date?: number | null;
-      clean_body?: string | null; raw_body?: string | null; cleanBody?: string | null; rawBody?: string | null;
-    }>)
-      .sort((a, b) => (b.date ?? 0) - (a.date ?? 0))
-      .slice(0, RECENT_MAIL_PER_CONTACT);
-    if (!emails.length) continue;
-    minedEmails.add(c.email.toLowerCase());
-    let converted = 0;
-    let signatureHits = 0;
-    // A plain loop, not .map(): conversion is synchronous CPU work and the event
-    // loop has to be handed back partway through a single contact's mail — a
-    // sender with no signature reads up to HARD_CONVERSION_CEILING emails.
-    const bodies: string[] = [];
-    for (const e of emails) {
-      if (converted > 0 && converted % YIELD_EVERY_CONVERSIONS === 0) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      const clean = e.clean_body ?? e.cleanBody ?? '';
-      const raw = e.raw_body ?? e.rawBody ?? '';
-
-      // MINE THE RAW BODY, NOT THE CLEAN ONE. `clean_body` is stored with the
-      // signature deliberately REMOVED (parser/content-cleaner.ts strips from
-      // the sign-off down), so searching it for signatures is self-defeating —
-      // we only ever succeeded on the malformed html-to-text shapes the cleaner
-      // also failed to detect. Measured here: raw_body is populated for 100% of
-      // rows, and senders with ZERO signatures in clean have several in raw.
-      //
-      // Raw is HTML, and mining it directly scrapes numeric junk out of
-      // attributes (one sender yielded 7 bogus numbers), so convert to text
-      // first. Both ends, not the tail: html-to-text is CPU-bound so the body
-      // is still capped, but a reply is top-posted and the sender's own
-      // signature is at the TOP -- a tail-only window kept the last signature
-      // of the quoted chain, which belongs to somebody else.
-      const rawCapped = htmlMiningWindow(raw, MAX_CONVERT_CHARS);
-      let fromRaw = '';
-      const budgetLeft = signatureHits === 0
-        ? converted < HARD_CONVERSION_CEILING
-        : (signatureHits < ENOUGH_SIGNATURE_HITS && converted < MAX_CONVERSIONS_AFTER_HIT);
-      if (rawCapped && budgetLeft) {
-        try {
-          if (/<[a-z][\s\S]*>/i.test(rawCapped)) {
-            converted += 1;
-            // keepLinkHrefs: a mailto:/tel: href IS the signal being mined here,
-            // unlike the snippet path where a bare URL is noise.
-            fromRaw = htmlToPlainText(rawCapped, { keepLinkHrefs: true });
-          } else {
-            fromRaw = rawCapped;
-          }
-          if (/^\s*--\s*$/m.test(fromRaw)) signatureHits += 1;
-        } catch {
-          fromRaw = ''; // fall through to clean_body
-        }
-      }
-      const body = fromRaw.length > 50 ? fromRaw : (clean || rawCapped);
-      bodies.push(body.length > MAX_MINE_BODY_CHARS ? body.slice(0, MAX_MINE_BODY_CHARS) : body);
-    }
-    // Single extraction pass over the bodies: mineContactSignals runs
-    // extractSignals ONCE per body and returns both phones and LinkedIn (the
-    // old minePhones + mineLinkedIn pair parsed every body twice). The /in/
-    // URL in someone's own signature is theirs (vs a /company/ page, ignored).
-    const { phones, scores, linkedin, twitter, websites, socials } = mineContactSignals(bodies, c.email);
-    const key = c.email.toLowerCase();
-    try {
-      (storage as any).setPhoneMiningState?.(
-        key,
-        newest || Math.floor(Date.now() / 1000),
-        Object.fromEntries([...phones.entries()].map(([k, v]) => [k, v.count])),
-      );
-    } catch { /* watermark is an optimisation; never fail a scan over it */ }
-    if (linkedin.personal) linkedinByEmail.set(key, linkedin.personal);
-    if (phones.size > 0) senders.push({ email: key, domain: phoneDomainOf(c.email), phones, scores });
-    if (twitter.size > 0 || websites.size > 0 || socials.size > 0) {
-      urlSenders.push({ email: key, domain: phoneDomainOf(c.email), twitter, websites, socials });
-    }
-
-    // Credit quoted reply chains to the people who actually wrote them. A
-    // signature quoted inside this contact's mail belongs to the author named
-    // in the quote header, not to this contact — and it is real evidence for
-    // that author. Without it, someone who is quoted more often than they send
-    // loses their own number to whoever quoted them.
-    for (const [author, authorPhones] of mineAttributedPhones(bodies, c.email)) {
-      if (author === key) continue; // own writing already counted above
-      let bucket = quotedEvidence.get(author);
-      if (!bucket) { bucket = new Map(); quotedEvidence.set(author, bucket); }
-      for (const [phoneKey, v] of authorPhones) {
-        const cur = bucket.get(phoneKey) || { display: v.display, count: 0 };
-        cur.count += v.count;
-        bucket.set(phoneKey, cur);
-      }
-    }
-  }
-
-  // Fold the quoted evidence into each author's own tally before classifying,
-  // so ownership reflects everything we saw of that person's signature — their
-  // own mail AND every chain that quoted them.
-  for (const [author, evidence] of quotedEvidence) {
-    const existing = senders.find((x) => x.email === author);
-    const target = existing ?? { email: author, domain: phoneDomainOf(author), phones: new Map() };
-    for (const [phoneKey, v] of evidence) {
-      const cur = target.phones.get(phoneKey) || { display: v.display, count: 0 };
-      cur.count += v.count;
-      target.phones.set(phoneKey, cur);
-    }
-    if (!existing && target.phones.size > 0) senders.push(target);
-  }
-
-  logger.info(`[Contacts] Phone mining: ${senders.length} senders (${skipped} reused from a previous scan)`);
-  const classified = classifyDomainPhones(senders);
-  let updated = 0;
-  const handled = new Set<string>();
-  // Apply for every mined contact (not just those we could classify) so a stale
-  // comma-joined value from the old enricher gets cleared even when the new
-  // classification is empty. Pass the mined LinkedIn alongside (additive).
-  let written = 0;
-  for (const [email, { officePhone, directPhone }] of classified) {
-    if (++written % 25 === 0) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    const linkedin = linkedinByEmail.get(email) ?? null;
-    await storage.applyPhoneClassification(email, officePhone, directPhone, linkedin);
-    handled.add(email);
-    if (officePhone || directPhone || linkedin) updated += 1;
-  }
-  // Everything we examined but could not classify: clear the phones explicitly.
-  // The classifier owns these fields, so "found nothing" must be recorded as
-  // null rather than left at whatever was there before. LinkedIn is additive
-  // inside applyPhoneClassification, so a mined profile still lands.
-  let cleared = 0;
-  for (const email of minedEmails) {
-    if (handled.has(email)) continue;
-    if (++cleared % 25 === 0) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    const linkedin = linkedinByEmail.get(email) ?? null;
-    await storage.applyPhoneClassification(email, null, null, linkedin);
-    if (linkedin) updated += 1;
-  }
-
-  // Same org-vs-personal split, generalized to Twitter / website / socials: a
-  // URL shared across ≥2 of a domain's senders is the COMPANY's (stored once on
-  // the per-domain company record); one unique to a sender is theirs (stored on
-  // the contact). LinkedIn already self-distinguishes (/in/ vs /company/) and is
-  // handled above, so it's excluded here.
-  const { perEmail: urlPerEmail, perDomain: urlPerDomain } = classifyDomainUrls(urlSenders);
-  let urlWrites = 0;
-  for (const [email, u] of urlPerEmail) {
-    if (++urlWrites % 25 === 0) await new Promise((resolve) => setImmediate(resolve));
-    if (u.twitter || u.website || u.socials.length) {
-      await storage.applyPersonalUrls(email, { twitter: u.twitter, website: u.website, socials: u.socials });
-    }
-  }
-  for (const [domain, u] of urlPerDomain) {
-    if (u.twitter || u.website || u.socials.length) {
-      await storage.applyCompanyUrls(domain, { twitter: u.twitter, website: u.website, socials: u.socials });
-    }
-  }
-  logger.info(`[Contacts] URL classification: ${urlPerEmail.size} contacts, ${urlPerDomain.size} company domains`);
-
-  return updated;
-}
-
-/**
- * Extract contacts from every email in ONE mailbox and record that mailbox's
- * sender stats, returning how many emails were read.
- *
- * Split out of the scan handler so a scan can walk EVERY connected account. The
- * contact directory is shared, but `emails` and `sender_stats` are not: a scan
- * that read only the active account left every correspondent of the user's
- * other addresses missing from a list that is supposed to be one list, and they
- * only appeared if the user happened to switch accounts and scan again.
- *
- * Stats stay per-mailbox deliberately. They are counts of THIS mailbox's mail
- * and are written absolutely, so tallying them across accounts would attribute
- * one account's mail to another and make the totals disagree with the folder.
- */
-async function scanMailbox(
-  storage: ReturnType<typeof requireStorage>,
-  label: string,
-): Promise<number> {
-  const folders = await storage.getFolders();
-  let scanned = 0;
-
-  // address -> absolute counts observed during THIS scan.
-  type Tally = {
-    receivedCount: number; readCount: number; deletedCount: number;
-    repliedCount: number; sentToCount: number;
-  };
-  const tallies = new Map<string, Tally>();
-  const tallyFor = (addr: string): Tally => {
-    const key = addr.toLowerCase().trim();
-    let t = tallies.get(key);
-    if (!t) {
-      t = { receivedCount: 0, readCount: 0, deletedCount: 0, repliedCount: 0, sentToCount: 0 };
-      tallies.set(key, t);
-    }
-    return t;
-  };
-
-  for (const folder of folders) {
-    const folderPath = folder.path?.toLowerCase() || '';
-    // The shared rule (special-use Sent, or "sent" as a WORD of the path) —
-    // not a substring, which counted "Presentations" and "Consent" as Sent and
-    // made the recipients of received mail into people the user had emailed.
-    const isSentFolder = isSentMailFolder(folder);
-    const isTrashFolder = folderPath.includes('trash') || folderPath.includes('deleted');
-    const direction = isSentFolder ? 'sent' : 'received';
-
-    let offset = 0;
-    let inFolder = 0;
-    const batchSize = 500;
-    let hasMore = true;
-
-    while (hasMore) {
-      const emails = await storage.getEmailsByFolder(folder.id, { limit: batchSize, offset });
-
-      if (emails.length === 0) {
-        hasMore = false;
-        break;
-      }
-
-      let inBatch = 0;
-      for (const email of emails) {
-        // Same reason as the contact loop: these awaits resolve as
-        // microtasks over synchronous SQLite, so nothing returns to the
-        // event loop until the whole folder is done.
-        if (++inBatch % 100 === 0) {
-          await new Promise((resolve) => setImmediate(resolve));
-        }
-        await storage.extractContactsFromEmail(email, direction);
-
-        // Counts are TALLIED here and written once at the end, not upserted
-        // per email. `upsertSenderStats` ADDS to the stored value, so doing
-        // it inline meant every press of "Scan" stacked a fresh full pass on
-        // top of the previous totals — counters drifted upward without
-        // bound and produced impossible states (read_count 64 against
-        // received_count 62 on a mailbox holding 5 of that sender's mails).
-        // A full scan reads every email, so it can state the totals
-        // absolutely and make re-scanning idempotent.
-        if (isSentFolder && email.toAddress) {
-          const isReply = !!email.inReplyTo || (email.subject || '').match(/^Re:/i) !== null;
-          for (const addr of parseAddresses(email.toAddress)) {
-            const t = tallyFor(addr);
-            t.sentToCount += 1;
-            if (isReply) t.repliedCount += 1;
-          }
-        } else if (!isSentFolder && email.fromAddress) {
-          const t = tallyFor(email.fromAddress);
-          t.receivedCount += 1;
-          if ((email.tags || '').includes('|read|')) t.readCount += 1;
-          if (isTrashFolder) t.deletedCount += 1;
-        }
-      }
-
-      scanned += emails.length;
-      inFolder += emails.length;
-      offset += batchSize;
-
-      if (emails.length < batchSize) {
-        hasMore = false;
-      }
-    }
-
-    // Report what was actually read, not the paging offset — a folder holding
-    // one email used to log "500 emails" because `offset` jumps by batchSize.
-    logger.info(`[Contacts] ${label}: scanned folder ${folderLogLabel(folder.path || folder.name)}: ${inFolder} emails (${direction})`);
-  }
-
-  // Write the tallied totals absolutely, so re-scanning converges instead of
-  // accumulating. Falls back to the additive upsert only on storage impls
-  // without the absolute setter (in which case re-scan drift remains, but
-  // behaviour is unchanged from before).
-  if (typeof (storage as any).setSenderStatsCounts === 'function') {
-    await (storage as any).setSenderStatsCounts(
-      [...tallies.entries()].map(([email, t]) => ({ email, ...t })),
-    );
-  } else {
-    for (const [email, t] of tallies) {
-      await storage.upsertSenderStats({ email, ...t });
-    }
-  }
-  logger.info(`[Contacts] ${label}: recorded sender stats for ${tallies.size} addresses`);
-
+  const { scanned, changed } = await storage.recountContacts({ create: true, formerKeys });
+  logger.info(`[Contacts] Scan of ${accountLogLabel(accountId)}: ${scanned} emails read, ${changed} contacts changed`);
   return scanned;
 }
 
@@ -480,7 +67,8 @@ export function registerContactsHandlers(): void {
    */
   ipcMain.handle('contacts:list', async (_event, options: { limit: number; offset: number; search?: string; sortBy?: string; sortOrder?: 'asc' | 'desc'; contactType?: string }) => {
     try {
-      refreshContactClassifications();
+      // Suggestions in To ask for every few letters typed; opening Contacts does not.
+      if (!options.search) refreshOwnContactNames();
       const storage = requireStorage();
       const contacts = await storage.getContacts(options);
       const total = await storage.getContactsCount(options.search, options.contactType);
@@ -533,16 +121,21 @@ export function registerContactsHandlers(): void {
   /**
    * Recent inbound emails for a contact. Used by the enrichment
    * pipeline in the renderer — signatures come from received mail.
-   * Capped at the caller-supplied limit (default 20).
+   * Capped at the caller-supplied limit (default 20). A named account's mail
+   * only; without one, the mail of every open account, because the contact list
+   * is everybody's. When there is none, `none` says why. `background`: without
+   * the mail the user's filters keep from the AI.
    */
-  ipcMain.handle('contacts:recentInbound', async (_event, contactId: string, limit = 20, accountId?: string) => {
+  ipcMain.handle('contacts:recentInbound', async (_event, contactId: string, limit = 20, accountId?: string, background = false) => {
     try {
       const storage = storageForAccount(accountId);
       const contact = await storage.getContact(contactId);
       if (!contact) {
         return { success: false, error: 'Contact not found' };
       }
-      const emails = await (storage as any).getRecentInboundEmailsForContact(contact.email, limit, true);
+      const own = readOwnSignatures();
+      const sources = (accountId ? [storage] : mailSourcesFor(storage)) as unknown as InboundMailSource[];
+      const { rows: emails, none } = await recentInboundMail(sources, contact.email, limit, new Set(own.people.map((person) => person.address)), background === true);
       // Return just the fields the enricher needs — keeps IPC payload
       // reasonable when a contact has long HTML bodies. The repo returns
       // raw email rows: the only body columns are clean_body (cleaned
@@ -554,15 +147,30 @@ export function registerContactsHandlers(): void {
         subject: e.subject,
         cleanBody: e.clean_body || e.cleanBody || null,
         htmlBody: e.raw_body || e.rawBody || null,
-        // HTML signatures often expose profile URLs only through icon hrefs.
-        // Convert once in Node, bounded, while preserving those evidence links.
-        miningText: (e.raw_body || e.rawBody || e.htmlBody)
-          ? htmlToPlainText(htmlMiningWindow(e.raw_body || e.rawBody || e.htmlBody, MAX_CONVERT_CHARS), { keepLinkHrefs: true })
-          : null,
+        // Converted once here, in Node and bounded.
+        miningText: signatureText({ raw_body: e.raw_body || e.rawBody || e.htmlBody, content_type: e.content_type ?? e.contentType }),
+        // Whose signature it could be instead: the user's, a colleague's, another recipient's.
+        signatureContext: signatureContextOf([e], contact.displayName || contact.name, own),
       }));
-      return { success: true, data: trimmed };
+      return { success: true, data: trimmed, ...(none ? { none } : {}) };
     } catch (error) {
       return ipcFailure('contacts:recentInbound', error, "Could not load this contact's recent emails.");
+    }
+  });
+
+  /**
+   * Look for phone numbers in one contact's mail, for "Review signatures now":
+   * the review itself takes none, because whose number it is shows only beside
+   * their colleagues'. Answers how many contacts got a number they did not have.
+   */
+  ipcMain.handle('contacts:findNumbers', async (_event, contactId: string) => {
+    try {
+      const storage = requireStorage();
+      const contact = await storage.getContact(contactId);
+      const { numbersAdded } = contact ? await mineContactPhones(storage, [contact]) : { numbersAdded: 0 };
+      return { success: true, data: { numbersAdded } };
+    } catch (error) {
+      return ipcFailure('contacts:findNumbers', error, 'Could not look for phone numbers.');
     }
   });
 
@@ -643,38 +251,44 @@ export function registerContactsHandlers(): void {
       // The directory is shared, so any account's connection writes the same
       // rows — but the MAIL to read them out of lives in each account's own DB.
       const runtimes = getAllAccountRuntimes();
-      const mailboxes: Array<[string, ReturnType<typeof requireStorage>]> =
+      const mailboxes: Array<[string | null, ReturnType<typeof requireStorage>]> =
         runtimes.length > 0
           ? runtimes.map(([id, rt]) => [id, rt.storage as ReturnType<typeof requireStorage>])
-          : [['this account', storage]];
+          : [[null, storage]];
       logger.info(`[Contacts] Starting full scan of ${mailboxes.length} mailbox(es)...`);
 
+      const before = await storage.getContactsCount();
       let totalScanned = 0;
+      let unreadMailboxes = 0;
       for (const [accountId, mailbox] of mailboxes) {
         try {
           totalScanned += await scanMailbox(mailbox, accountId);
         } catch (err) {
           // One mailbox failing (a locked DB mid-sync, usually transient) must
           // not cost the scan every OTHER account's contacts.
+          unreadMailboxes += 1;
           logger.error(`[Contacts] Scan skipped mailbox ${accountLogLabel(accountId)}:`, errorDiagnostic(err));
         }
       }
 
-      refreshContactClassifications(undefined, true);
+      await refreshContactClassifications();
       const total = await storage.getContactsCount();
       logger.info(`[Contacts] Scan complete. Total emails scanned: ${totalScanned}, Total contacts: ${total}`);
 
       // Cross-domain phone classification (office vs personal) over the freshly
       // scanned contacts — deterministic, no LLM.
       let phonesClassified = 0;
+      let numbersAdded = 0;
+      let numbersFailed = false;
       try {
-        phonesClassified = await classifyContactPhones(storage);
-        logger.info(`[Contacts] Phone classification updated ${phonesClassified} contacts`);
+        ({ classified: phonesClassified, numbersAdded } = await mineContactPhones(storage));
+        logger.info(`[Contacts] Phone classification updated ${phonesClassified} contacts, ${numbersAdded} with a new number`);
       } catch (err) {
+        numbersFailed = true;
         logger.error('[Contacts] Phone classification failed:', errorDiagnostic(err));
       }
 
-      return { success: true, data: { scanned: true, totalContacts: total, emailsScanned: totalScanned, phonesClassified } };
+      return { success: true, data: { scanned: true, totalContacts: total, newContacts: Math.max(0, total - before), numbersAdded, numbersFailed, unreadMailboxes, emailsScanned: totalScanned, phonesClassified } };
     } catch (error) {
       return ipcFailure('contacts:scan', error, 'Could not scan your mail for contacts.');
     }

@@ -9,13 +9,42 @@
 // (agent-config.json), so this push is what seeds that file on an existing
 // install whose enable-state lived only in renderer localStorage.
 
+import { failureCause } from '@sarvinbox/core/error-diagnostic';
 import { createLogger } from '@sarvinbox/core/logger';
+
+import { storedCategoryLabelChoice } from '../config/category-label-choice';
 
 const log = createLogger('AgentSettings');
 export const AGENT_CONFIG_KEY = 'sarvinbox-agent-config';
 export const AI_ASSIST_CHANGED_EVENT = 'sarvinbox:ai-assist-changed';
-const AGENT_CONFIG_VERSION = 2;
+/**
+ * 4: newest first for everybody, once. Priority order was on by default before
+ *    "Sort by" existed, so a `true` stored under an older version was never the
+ *    user's choice, yet it reordered their mail: All Inboxes read 4:08 PM,
+ *    12:10 PM, 3:26 PM with the newest mail out of sight.
+ * 3: automatic mark-as-read off for everybody, once. It was on by default and
+ *    learned from the user simply opening mail; from here on a stored `true` is
+ *    the user's own choice.
+ *
+ * 2 used to turn a stored AI Assist "off" back on, once, taking it for an old
+ * default. No public release ever wrote that default, but the Email Agent tab
+ * wrote the user's own "off" without this stamp, so all the flip ever did was
+ * undo that choice at the next launch. A stored "off" is now always kept.
+ */
+const AGENT_CONFIG_VERSION = 4;
 const AGENT_CONFIG_VERSION_KEY = 'sarvinbox-agent-config-version';
+/** The first version whose `autoRead` / `autoPrioritize` the user set themselves. */
+const AUTO_READ_CHOSEN_SINCE = 3;
+const ORDER_CHOSEN_SINCE = 4;
+
+const storedVersion = (): number => Number(localStorage.getItem(AGENT_CONFIG_VERSION_KEY) || '1');
+
+/**
+ * Whether the stored list order is the user's choice, not an old default. Asked
+ * wherever the stored order is read directly, so a list drawn before the
+ * settings were migrated is not in an order nobody chose. Throws when storage does.
+ */
+export const isStoredOrderChosen = (): boolean => storedVersion() >= ORDER_CHOSEN_SINCE;
 
 export interface AgentSettings {
   enabled: boolean;
@@ -30,6 +59,7 @@ export interface AgentSettings {
   neverAutoReplyTo: string;
   maxAutoActionsPerHour: number;
   searchWebEnabled: boolean;
+  /** Only a key an older version stored here and that could not be moved to main's protected store yet (web-search-key.ts). */
   tavilyApiKey: string;
   testMode: boolean;
 }
@@ -43,10 +73,12 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   autoActThreshold: 0.85,
   suggestThreshold: 0.5,
   autoTriage: false,
-  autoRead: true,
+  autoRead: false,
   draftReplies: true,
   autoReply: false,
-  autoPrioritize: true,
+  // Newest first until the user asks for priority order (Settings → Inbox →
+  // Sort by). A saved record keeps the order it holds.
+  autoPrioritize: false,
   neverAutoDeleteFrom: '',
   neverAutoReplyTo: '',
   maxAutoActionsPerHour: 50,
@@ -69,8 +101,8 @@ function unreadable(reason: string): AgentSettings {
 }
 
 /**
- * Load agent settings from localStorage, applying the one-time v2 default-on
- * migration.
+ * Load agent settings from localStorage, turning automatic mark-as-read and
+ * priority order off once each (AGENT_CONFIG_VERSION).
  *
  * Nothing stored (a fresh install) is NOT the same as something stored that
  * cannot be read. Nothing stored loads the defaults, AI Assist on: connecting an
@@ -103,16 +135,16 @@ export function loadAgentSettings(): AgentSettings {
       (merged as unknown as Record<string, unknown>)[key] = stored[key];
     }
   }
-  // One-time default-enable migration for installs that predate v2. A config
-  // saved before v2 with enabled:false was the OLD default (the agent
-  // produced zero decisions, so it was never a deliberate choice) — flip it
-  // on once, then stamp the version so a later deliberate "off" is honored.
+  // Old defaults off, once each (see AGENT_CONFIG_VERSION). The switch for AI
+  // Assist itself is never changed here: what is stored is the user's choice.
   try {
-    const storedVersion = Number(localStorage.getItem(AGENT_CONFIG_VERSION_KEY) || '1');
-    if (storedVersion < AGENT_CONFIG_VERSION) {
-      if (merged.enabled === false) merged.enabled = true;
-      localStorage.setItem(AGENT_CONFIG_VERSION_KEY, String(AGENT_CONFIG_VERSION));
+    const version = storedVersion();
+    if (version < AGENT_CONFIG_VERSION) {
+      if (version < AUTO_READ_CHOSEN_SINCE) merged.autoRead = false;
+      if (version < ORDER_CHOSEN_SINCE) merged.autoPrioritize = false;
+      // The settings first: a stamp without them would keep an old `true`.
       localStorage.setItem(AGENT_CONFIG_KEY, JSON.stringify(merged));
+      localStorage.setItem(AGENT_CONFIG_VERSION_KEY, String(AGENT_CONFIG_VERSION));
     }
   } catch { /* storage full / unavailable — the migration retries next load */ }
   return merged;
@@ -148,25 +180,40 @@ export function saveAgentSettings(s: AgentSettings, options: { strict?: boolean 
  */
 /**
  * Push the category-label mirroring setting (from the app settings blob) to the
- * pipeline. Called at boot and whenever the toggle changes. Safe defaults (off)
- * when unset; silently no-ops if the bridge isn't ready.
+ * pipeline. Called at boot, whenever the choice changes, and (from the first
+ * call on) whenever AI Assist does: with AI Assist off nothing is mirrored.
+ * Only a stored "on" turns it on; an existing profile has one, written once by
+ * bootstrap/app-settings-sync. Silently no-ops if the bridge isn't ready.
  */
 export function pushCategoryLabelSetting(): void {
+  // The same function, so the listener is added once however often this runs.
+  (globalThis as { window?: Window }).window?.addEventListener?.(AI_ASSIST_CHANGED_EVENT, pushCategoryLabelSetting);
   try {
-    const raw = localStorage.getItem('sarvinbox-settings');
-    const s = raw ? JSON.parse(raw) : {};
-    // Default ON when unset (fresh install / existing user pre-feature) so it
-    // matches defaultSettings; an explicit stored `false` is respected. Writes
-    // nothing until AI Assist is on, so on-by-default is safe.
-    const cl = (s.categoryLabels && typeof s.categoryLabels === 'object') ? s.categoryLabels : { enabled: true, folderMode: 'copy' };
-    const cfg = { enabled: cl.enabled !== false, folderMode: cl.folderMode === 'move' ? 'move' as const : 'copy' as const };
-    (window.electronAPI as any)?.agent?.setCategoryLabels?.(cfg)?.catch?.(() => {});
-  } catch { /* ignore */ }
+    const choice = storedCategoryLabelChoice(JSON.parse(localStorage.getItem('sarvinbox-settings') ?? 'null'));
+    void window.electronAPI?.agent?.setCategoryLabels?.({
+      enabled: choice?.enabled === true && isAIAssistEnabled(),
+      folderMode: choice?.folderMode ?? 'copy',
+    })?.catch?.(() => {});
+  } catch { /* unreadable settings: main keeps mirroring off, its own default */ }
 }
 
 function backendConfig(s: AgentSettings) {
   const toList = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
-  return { ...s, neverAutoDeleteFrom: toList(s.neverAutoDeleteFrom), neverAutoReplyTo: toList(s.neverAutoReplyTo) };
+  // `assistReady`: these settings are the user's answer, so main may act on them.
+  // It ends the wait `pushAgentSettingsNotReady` started.
+  return { ...s, neverAutoDeleteFrom: toList(s.neverAutoDeleteFrom), neverAutoReplyTo: toList(s.neverAutoReplyTo), assistReady: true };
+}
+
+/**
+ * The window is starting or reconnecting: tell main to WAIT, which is not "off".
+ * Main sends nothing to the AI and leaves new mail waiting; an "off" here made it
+ * close the mail that arrived meanwhile as "AI off", never to be sorted. The
+ * switch itself is not mentioned, so main keeps its own copy of the user's choice.
+ */
+export function pushAgentSettingsNotReady(): void {
+  const api = window.electronAPI?.agent?.setConfig;
+  if (typeof api !== 'function') return;
+  api({ assistReady: false }).catch((error: unknown) => log.warn('could not tell the app to wait for the AI settings', failureCause(error)));
 }
 
 /** Confirm the native pipeline has accepted an explicit onboarding choice. */
@@ -188,5 +235,12 @@ export function pushAgentSettingsToBackend(s: AgentSettings = loadAgentSettings(
   }
   api(backendConfig(s))
     .then(() => log.info('Backend accepted config (enabled:', s.enabled, ')'))
-    .catch((e) => log.warn('setConfig failed:', e?.message || e));
+    .catch((e) => log.warn('setConfig failed:', failureCause(e)));
+}
+
+/** Turn the AI Assist switch from another page than its own: stored, announced and sent to main as there. */
+export function setAIAssistEnabled(enabled: boolean): void {
+  const settings = { ...loadAgentSettings(), enabled };
+  saveAgentSettings(settings);
+  pushAgentSettingsToBackend(settings);
 }

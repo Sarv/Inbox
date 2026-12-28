@@ -50,6 +50,17 @@ const Probe = (props: Parameters<typeof useEmailSecurity>[0]) => {
 const levelOf = (view: ReturnType<typeof render>) => view.find('[data-level]')?.dataset.level as SecurityLevel;
 
 describe('useEmailSecurity', () => {
+  // Breaks: the shield keeps the amber warning of a mail the user marked Not spam.
+  it('follows the user’s Not spam', async () => {
+    const filed = { fromAddress: 'news@shop.example', authStatus: auth('pass'), html: '<p>hi</p>', bodyLoaded: true, spamScore: 6, spamReasons: '[]' };
+    const view = render(<Probe {...filed} />);
+    expect(levelOf(view)).toBe('caution');
+    view.rerender(<Probe {...filed} spamUserVerdict="ham" />);
+    expect(levelOf(view)).toBe('verified');
+    await settle();
+    view.unmount();
+  });
+
   // Failed authentication is danger no matter what else the message says.
   it('reports danger for mail whose authentication failed', async () => {
     const view = render(<Probe fromAddress="billing@bank.example" authStatus={auth('fail')} html="<p>hi</p>" bodyLoaded />);

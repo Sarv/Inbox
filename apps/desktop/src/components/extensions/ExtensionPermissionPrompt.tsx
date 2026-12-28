@@ -49,6 +49,12 @@ export interface PermissionPromptExtension {
 
 interface ExtensionPermissionPromptProps {
   extension: PermissionPromptExtension;
+  /**
+   * The installed copy this would replace, or nothing on a first install. Someone who is
+   * asked about an update has already agreed to most of the list, so the question names
+   * the version it moves to and marks what is new: the part they have to decide about.
+   */
+  replaces?: { version: string; grantedPermissions: readonly string[] };
   /** Set while the install is running, so the dialog can show progress and lock. */
   installing?: boolean;
   error?: string | null;
@@ -56,8 +62,55 @@ interface ExtensionPermissionPromptProps {
   onCancel: () => void;
 }
 
+interface PromptWords {
+  title: string;
+  subtitle: string;
+  confirm: string;
+  confirmHint: string;
+  busy: string;
+}
+
+/** The question, by what pressing the button would do: install, update, or put a copy right. */
+function promptWords(
+  extension: PermissionPromptExtension,
+  replaces: ExtensionPermissionPromptProps['replaces']
+): PromptWords {
+  if (!replaces) {
+    return {
+      title: `Install ${extension.name}?`,
+      subtitle: `v${extension.version} by ${extension.author}`,
+      confirm: 'Install',
+      confirmHint: 'Grant these permissions and install',
+      busy: 'Installing...',
+    };
+  }
+  if (replaces.version === extension.version) {
+    return {
+      title: `Install ${extension.name} again?`,
+      subtitle: `v${extension.version} by ${extension.author}. Part of the installed copy is missing; your settings are kept.`,
+      confirm: 'Install again',
+      confirmHint: 'Grant these permissions and install it again',
+      busy: 'Installing...',
+    };
+  }
+  return {
+    title: `Update ${extension.name} to ${extension.version}?`,
+    subtitle: `v${replaces.version} is installed, by ${extension.author}. Your settings are kept.`,
+    confirm: 'Update',
+    confirmHint: 'Grant these permissions and update',
+    busy: 'Updating...',
+  };
+}
+
+/** Over the list of an extension that is already installed: how much of it is a new question. */
+function describeNewPermissions(count: number): string {
+  if (count === 0) return 'Nothing new: it already has all of these.';
+  return count === 1 ? 'One of these is new, and is marked.' : `${count} of these are new, and are marked.`;
+}
+
 export function ExtensionPermissionPrompt({
   extension,
+  replaces,
   installing = false,
   error,
   onConfirm,
@@ -69,6 +122,12 @@ export function ExtensionPermissionPrompt({
     [extension.permissions]
   );
   const sensitive = hasHighRiskPermission(extension.permissions);
+  const newPermissions = useMemo(() => {
+    if (!replaces) return new Set<string>();
+    const granted = new Set(replaces.grantedPermissions);
+    return new Set(extension.permissions.filter((permission) => !granted.has(permission)));
+  }, [extension.permissions, replaces]);
+  const words = promptWords(extension, replaces);
 
   // Focus lands on Cancel, not Install: the safe choice should be the one a
   // stray Enter takes.
@@ -95,10 +154,10 @@ export function ExtensionPermissionPrompt({
         <div className="flex items-start justify-between gap-3 p-4 border-b border-border">
           <div className="min-w-0">
             <h2 id="extension-permission-title" className="font-semibold truncate">
-              Install {extension.name}?
+              {words.title}
             </h2>
             <p className="text-xs text-muted-foreground mt-0.5 truncate">
-              v{extension.version} by {extension.author}
+              {words.subtitle}
             </p>
           </div>
           <Tooltip content="Cancel" delayMs={40}>
@@ -134,6 +193,9 @@ export function ExtensionPermissionPrompt({
           <h3 className="text-sm font-medium mt-4 mb-2">
             What it asks the app for:
           </h3>
+          {replaces && (
+            <p className="text-sm text-muted-foreground mb-2">{describeNewPermissions(newPermissions.size)}</p>
+          )}
           {permissions.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               No app permissions.
@@ -153,6 +215,11 @@ export function ExtensionPermissionPrompt({
                         {info.risk === 'high' && (
                           <span className="text-[11px] px-1.5 py-0.5 rounded bg-red-500/10 text-red-500">
                             Sensitive
+                          </span>
+                        )}
+                        {newPermissions.has(permission) && (
+                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">
+                            New
                           </span>
                         )}
                       </div>
@@ -202,13 +269,15 @@ export function ExtensionPermissionPrompt({
               catches a damaged download, not a malicious author.
             </p>
           </div>
-
-          {error && (
-            <div className="mt-4 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-sm text-red-500">
-              {error}
-            </div>
-          )}
         </div>
+
+        {/* Outside the scrolling part, beside the button that was pressed: at the end of
+            the list it was below the fold, and pressing Install looked like nothing. */}
+        {error && (
+          <div role="alert" className="mx-4 mt-4 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-sm text-red-500">
+            {error}
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-2 p-4 border-t border-border">
           <Tooltip content="Close without installing" delayMs={40}>
@@ -222,14 +291,14 @@ export function ExtensionPermissionPrompt({
               Cancel
             </button>
           </Tooltip>
-          <Tooltip content="Grant these permissions and install" delayMs={40}>
+          <Tooltip content={words.confirmHint} delayMs={40}>
             <button
               type="button"
               onClick={() => onConfirm(extension.permissions)}
               disabled={installing}
               className="px-3 py-1.5 text-sm rounded-lg bg-purple-500 text-white hover:bg-purple-600 transition-colors disabled:opacity-50"
             >
-              {installing ? 'Installing...' : 'Install'}
+              {installing ? words.busy : words.confirm}
             </button>
           </Tooltip>
         </div>

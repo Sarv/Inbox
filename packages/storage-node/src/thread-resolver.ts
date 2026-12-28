@@ -20,11 +20,16 @@
 //
 // We also handle out-of-order arrival: when a parent shows up AFTER a
 // child has already been threaded standalone, the child's thread_id is
-// merged into the parent's via reattachOrphans().
+// merged into the parent's via reattachOrphans(). And when a mail names
+// messages of two conversations that are here already, joinNamedThreads()
+// makes one of them.
 
-import { angleBracketed, normalizeSubject, createLogger, createLoopYielder, hasReplyPrefix, yieldToEventLoop } from '@sarvinbox/core';
+import {
+  angleBracketed, normalizeSubject, createLogger, createLoopYielder, hasReplyPrefix, quotedListParts, yieldToEventLoop, type ConversationFolders,
+} from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
+import { conversationFoldersIn, threadLastDateSql } from './repositories/thread-sql';
 import { prepared } from './statement-cache';
 const logger = createLogger('thread-resolver');
 
@@ -66,11 +71,12 @@ export const SQL_SUBJECT_CANDIDATES = `
       LIMIT 50
     `;
 
-const REPAIR_ROW_COLUMNS = `e.id, e.message_id, e.thread_id, e.subject, e.from_address,
+const REPAIR_ROW_COLUMNS = `e.rowid AS row_id, e.id, e.message_id, e.thread_id, e.subject, e.from_address,
              e.to_address, e.cc_address, e.date, e.in_reply_to, e."references", e.tags`;
 
 /** One row as both repair queries below select it. */
 type RepairRow = {
+  row_id: number;
   id: string;
   message_id: string;
   thread_id: string;
@@ -85,24 +91,41 @@ type RepairRow = {
 };
 
 /**
- * Full-mailbox repair pass: every row, oldest first.
+ * Full-mailbox repair pass: every row, oldest first, one keyset page at a time.
  *
- * STREAMED with `.iterate()`, never `.all()` — that distinction is the whole
- * difference between a responsive app and a 20-second beachball. `in_reply_to`
- * and `"references"` sit immediately after `raw_body` in the record, so on a
- * mailbox with inline bodies every row read walks that row's overflow chain;
- * `.all()` does all 26,184 of them inside ONE synchronous call, which no amount
- * of yielding in the consuming loop can interrupt. Measured on a production-sized mailbox:
- * `[Backfill] Post-backfill thread repair … 1 iter, 20360ms` against a 19,342ms
- * event-loop block — i.e. the entire freeze was this fetch, before the loop it
- * feeds had run a single iteration.
+ * Never the whole mailbox in one `.all()`: `in_reply_to` and `"references"` sit
+ * immediately after `raw_body` in the record, so on a mailbox with inline bodies
+ * every row read walks that row's overflow chain, and one call for 26,184 of
+ * them was a 20-second freeze that no yield in the consuming loop can interrupt.
  *
- * Ordered in SQL so the consumer never has to buffer to sort. Rows arrive on a
- * read snapshot, so concurrent sync writes cannot corrupt the pass; a row that
- * changes underneath it is simply picked up by the next run, which is safe
- * because the repair is idempotent.
+ * And never `.iterate()`: while an iterator is open, better-sqlite3 refuses
+ * every write on the connection ("database connection is busy"), so a star, a
+ * read mark or newly synced mail failed for as long as the pass ran. Between two
+ * pages the connection is free. A row that changes meanwhile is picked up by the
+ * next iteration or the next run; the repair is idempotent.
+ *
+ * `rowid DESC` within a date is the order the date index gives without a sort.
+ * Exported so a test can pin the plan.
  */
-const SQL_REPAIR_ROWS_ALL = `SELECT ${REPAIR_ROW_COLUMNS} FROM emails e ORDER BY e.date ASC`;
+export const SQL_REPAIR_ROWS_PAGE = `SELECT ${REPAIR_ROW_COLUMNS} FROM emails e
+      WHERE e.date >= @date AND (e.date > @date OR e.rowid < @rowId)
+      ORDER BY e.date ASC, e.rowid DESC
+      LIMIT @limit`;
+/** Small enough that a page of rows with inline bodies stays under a tenth of a second. */
+const REPAIR_PAGE_ROWS = 100;
+
+/** The rows of a full pass, handing the thread (and the connection) back between pages. */
+async function* repairRowsInPages(db: Database.Database): AsyncGenerator<RepairRow> {
+  let after = { date: Number.MIN_SAFE_INTEGER, rowId: Number.MAX_SAFE_INTEGER };
+  for (;;) {
+    const page = prepared(db, SQL_REPAIR_ROWS_PAGE).all({ ...after, limit: REPAIR_PAGE_ROWS }) as RepairRow[];
+    yield* page;
+    if (page.length < REPAIR_PAGE_ROWS) return;
+    const last = page[page.length - 1];
+    after = { date: last.date, rowId: last.row_id };
+    await yieldToEventLoop();
+  }
+}
 
 /**
  * Incremental repair pass. Driven from `email_thread_keys` rather than
@@ -212,11 +235,19 @@ function normalizeMessageId(id: string | null | undefined): string {
   return `<${trimmed.replace(/^<|>$/g, '')}>`;
 }
 
+/** The Message-IDs of a References header, oldest first. */
+function referencedIds(references: string | null | undefined): string[] {
+  return (references ?? '')
+    .split(/\s+/)
+    .map(r => r.trim())
+    .filter(r => r.startsWith('<') && r.endsWith('>'));
+}
+
 function parseAddressList(list: string | null | undefined): string[] {
   if (!list) return [];
-  return list
-    .split(',')
-    .map(s => s.trim())
+  // Cut as people, not at every comma: the surname of "Singh, Neha" is nobody that
+  // two messages have in common.
+  return quotedListParts(list)
     .filter(Boolean)
     // angleBracketed, not /<([^>]+)>/: the regex rescanned to the end from
     // every `<`, quadratic on an entry of many `<` with no `>`.
@@ -270,11 +301,7 @@ export function resolveThreadId(
 
   // Path 2: any ancestor in references chain
   if (email.references) {
-    const refs = email.references
-      .split(/\s+/)
-      .map(r => r.trim())
-      .filter(r => r.startsWith('<') && r.endsWith('>'));
-    for (const ref of refs) {
+    for (const ref of referencedIds(email.references)) {
       const row = prepared(db, SQL_THREAD_BY_MESSAGE_ID)
         .get(ref, email.id) as { thread_id?: string } | undefined;
       if (row?.thread_id) {
@@ -403,6 +430,48 @@ export function resolveThreadId(
 }
 
 /**
+ * After inserting an email: when it names (In-Reply-To, References) messages of
+ * other conversations as well, make them one. {@link resolveThreadId} can only
+ * join it to ONE, so the other stood beside it for good, although this mail
+ * says that the two belong together.
+ *
+ * Only between messages of the same subject (Gmail's rule too: a reply sent
+ * under a new subject, or a digest naming many mails, must not glue unrelated
+ * conversations), and never past {@link THREAD_MESSAGE_CAP}. The smaller one
+ * moves, so the conversation the user knows keeps its identity. Call it inside
+ * the insert's transaction.
+ *
+ * Returns the thread the email is in now, plus the threads that were emptied,
+ * for the caller to recompute.
+ */
+export function joinNamedThreads(
+  db: Database.Database,
+  email: Pick<ResolverEmail, 'threadId' | 'subject' | 'inReplyTo' | 'references'>,
+): { threadId: string; previousThreadIds: string[] } {
+  let threadId = email.threadId;
+  const previousThreadIds: string[] = [];
+  const named = new Set([normalizeMessageId(email.inReplyTo), ...referencedIds(email.references)].filter(Boolean));
+  const subject = normalizeSubject(email.subject || '');
+  // One name leads to one conversation, and the email is in it already.
+  if (named.size < 2 || !subject) return { threadId, previousThreadIds };
+
+  const others = prepared(
+    db,
+    'SELECT DISTINCT thread_id, subject FROM emails WHERE message_id IN (SELECT value FROM json_each(?)) AND thread_id != ?',
+  ).all(JSON.stringify([...named]), threadId) as Array<{ thread_id: string; subject: string | null }>;
+  const joining = new Set(others.filter((o) => normalizeSubject(o.subject || '') === subject).map((o) => o.thread_id));
+  for (const other of joining) {
+    const [mine, theirs] = [threadSize(db, threadId), threadSize(db, other)];
+    if (mine + theirs > THREAD_MESSAGE_CAP) continue;
+    const [from, into] = theirs > mine ? [threadId, other] : [other, threadId];
+    prepared(db, 'UPDATE emails SET thread_id = ? WHERE thread_id = ?').run(into, from);
+    previousThreadIds.push(from);
+    threadId = into;
+  }
+  return { threadId, previousThreadIds };
+}
+
+/**
  * After inserting an email with message_id M, find any other emails
  * whose in_reply_to == M but whose thread_id != mine, and merge them
  * into mine. Handles the out-of-order arrival case where a child was
@@ -464,6 +533,37 @@ export function reattachOrphans(
 }
 
 /**
+ * Write a conversation's own row from its mail, or delete it when it has none
+ * left: a row without mail would be an empty line in All Email, and is queued
+ * for extraction again and again. Pass `folders` when doing many.
+ */
+export function recomputeThreadRow(
+  db: Database.Database, threadId: string, folders: ConversationFolders = conversationFoldersIn(db),
+): void {
+  const stats = prepared(db, `
+    SELECT
+      (SELECT id FROM emails WHERE thread_id = @threadId ORDER BY date ASC LIMIT 1) AS first_id,
+      (SELECT id FROM emails WHERE thread_id = @threadId ORDER BY date DESC LIMIT 1) AS last_id,
+      ${threadLastDateSql('@threadId', folders)} AS last_date,
+      (SELECT COUNT(*) FROM emails WHERE thread_id = @threadId) AS count,
+      (SELECT subject FROM emails WHERE thread_id = @threadId ORDER BY date ASC LIMIT 1) AS subject
+  `).get({ threadId }) as {
+    first_id: string | null; last_id: string; last_date: number; count: number; subject: string | null;
+  };
+  if (!stats.first_id) {
+    db.prepare('DELETE FROM threads WHERE id = ?').run(threadId);
+    return;
+  }
+  prepared(db, `
+    INSERT INTO threads (id, subject, first_message_id, last_message_id, last_message_date, message_count)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      subject = excluded.subject, first_message_id = excluded.first_message_id, last_message_id = excluded.last_message_id,
+      last_message_date = excluded.last_message_date, message_count = excluded.message_count
+  `).run(threadId, stats.subject || '(No Subject)', stats.first_id, stats.last_id, stats.last_date, stats.count);
+}
+
+/**
  * Walk the entire emails table and fix broken thread_id values using
  * the same logic as resolveThreadId. Iterates to fixed-point so a chain
  * of N broken replies collapses in one call.
@@ -519,6 +619,7 @@ export async function repairThreading(
   let totalChanges = 0;
   let iterations = 0;
   const maxIterations = 8;
+  const touchedThreads = new Set<string>();
 
   // Take a working snapshot of the current state. We'll compute updates
   // against this, then either apply or print them. For dry-run we never
@@ -541,17 +642,16 @@ export async function repairThreading(
     // by date in JS below, which is free on a window this small.
     // Oldest-first is load-bearing either way: the group anchor is its oldest
     // member, so processing in date order lets a chain collapse in fewer
-    // iterations. The full pass gets that order from SQL and is STREAMED, so the
-    // multi-GB read is spread across the loop's yields instead of happening in
-    // one uninterruptible call. The incremental window is small and ordered by
-    // created_at, so it can afford to be buffered and re-sorted in JS.
-    const rows: Iterable<RepairRow> = sinceCreatedAt === undefined
-      ? (prepared(db, SQL_REPAIR_ROWS_ALL).iterate() as Iterable<RepairRow>)
+    // iterations. The full pass gets that order from SQL, a page at a time. The
+    // incremental window is small and ordered by created_at, so it can afford to
+    // be buffered and re-sorted in JS.
+    const rows: Iterable<RepairRow> | AsyncIterable<RepairRow> = sinceCreatedAt === undefined
+      ? repairRowsInPages(db)
       : (prepared(db, SQL_REPAIR_ROWS_SINCE).all(sinceCreatedAt) as RepairRow[])
         .sort((a, b) => a.date - b.date);
 
-    const updates: Array<{ id: string; newThread: string; via: string }> = [];
-    for (const r of rows) {
+    const updates: Array<{ id: string; oldThread: string; newThread: string }> = [];
+    for await (const r of rows) {
       await breathe(); // hands the thread back once the time budget is spent
       const result = resolveThreadId(db, {
         id: r.id,
@@ -567,7 +667,7 @@ export async function repairThreading(
         isBulk: (r.tags || '').includes('|bulk|'),
       }, { applyCap: false, selfAddresses: options.selfAddresses });
       if (result.via !== 'unchanged' && result.threadId !== r.thread_id) {
-        updates.push({ id: r.id, newThread: result.threadId, via: result.via });
+        updates.push({ id: r.id, oldThread: r.thread_id, newThread: result.threadId });
         if (sample.length < 30) {
           sample.push({
             id: r.id,
@@ -584,10 +684,16 @@ export async function repairThreading(
     if (updates.length === 0) break;
 
     changesThisIter = apply(() => {
-      const stmt = db.prepare('UPDATE emails SET thread_id = ? WHERE id = ?');
+      // Other writes ran while the plan was made: a message that moved to another
+      // conversation since, or whose new conversation is gone, is left for the
+      // next iteration, which reads it again.
+      const stmt = db.prepare(`UPDATE emails SET thread_id = @newThread
+        WHERE id = @id AND thread_id = @oldThread
+          AND (EXISTS (SELECT 1 FROM threads WHERE id = @newThread) OR EXISTS (SELECT 1 FROM emails WHERE thread_id = @newThread))`);
       let n = 0;
       for (const u of updates) {
-        if (!dryRun) stmt.run(u.newThread, u.id);
+        if (!dryRun && stmt.run(u).changes === 0) continue;
+        touchedThreads.add(u.oldThread).add(u.newThread);
         n++;
         if (n % logEvery === 0) {
           // eslint-disable-next-line no-console
@@ -605,36 +711,18 @@ export async function repairThreading(
     await yieldToEventLoop(); // breathe between iterations too, unconditionally
   }
 
-  // Rebuild the threads table to match — only when applying.
-  if (!dryRun && totalChanges > 0) {
-    const tx = db.transaction(() => {
-      // Drop threads that have no emails left
-      db.prepare(`
-        DELETE FROM threads WHERE id NOT IN (SELECT DISTINCT thread_id FROM emails)
-      `).run();
-      // Insert any newly-collapsed thread_ids that aren't yet in threads
-      db.prepare(`
-        INSERT OR IGNORE INTO threads (id, subject, first_message_id, last_message_id, last_message_date, message_count)
-        SELECT
-          e.thread_id,
-          (SELECT subject FROM emails WHERE thread_id = e.thread_id ORDER BY date ASC LIMIT 1),
-          (SELECT id FROM emails WHERE thread_id = e.thread_id ORDER BY date ASC LIMIT 1),
-          (SELECT id FROM emails WHERE thread_id = e.thread_id ORDER BY date DESC LIMIT 1),
-          (SELECT MAX(date) FROM emails WHERE thread_id = e.thread_id),
-          (SELECT COUNT(*) FROM emails WHERE thread_id = e.thread_id)
-        FROM (SELECT DISTINCT thread_id FROM emails) e
-      `).run();
-      // Recompute stats on every thread (counts may have changed)
-      db.prepare(`
-        UPDATE threads SET
-          last_message_date = (SELECT MAX(date) FROM emails WHERE emails.thread_id = threads.id),
-          message_count = (SELECT COUNT(*) FROM emails WHERE emails.thread_id = threads.id),
-          first_message_id = (SELECT id FROM emails WHERE emails.thread_id = threads.id ORDER BY date ASC LIMIT 1),
-          last_message_id = (SELECT id FROM emails WHERE emails.thread_id = threads.id ORDER BY date DESC LIMIT 1),
-          subject = (SELECT subject FROM emails WHERE emails.thread_id = threads.id ORDER BY date ASC LIMIT 1)
-      `).run();
+  // The rows of the conversations that gave or took mail, to match — only when
+  // applying. Not of every conversation: nothing changed in the others.
+  if (!dryRun && touchedThreads.size > 0) {
+    const threadIds = [...touchedThreads];
+    const folders = conversationFoldersIn(db);
+    const recompute = db.transaction((ids: string[]) => {
+      for (const id of ids) recomputeThreadRow(db, id, folders);
     });
-    tx();
+    for (let i = 0; i < threadIds.length; i += REPAIR_PAGE_ROWS) {
+      recompute(threadIds.slice(i, i + REPAIR_PAGE_ROWS));
+      await yieldToEventLoop();
+    }
   }
 
   const threadsAfter = (db.prepare('SELECT COUNT(DISTINCT thread_id) as c FROM emails').get() as any).c as number;

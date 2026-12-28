@@ -207,6 +207,21 @@ describe('SQLiteStorage insertEmail', () => {
     await expect(storage.updateEmail('no-such-id', { tags: '|INBOX|read|' })).resolves.toBeUndefined();
   });
 
+  // Breaks: a mailbox on an ordinary server drops the category set by hand, with the first answer it gets.
+  it('asks what kind of server this mailbox has at every answer about categories', async () => {
+    const storage = ctx.get();
+    await storage.insertEmail(makeEmail({ id: 'w-kept', tags: '|INBOX|' }));
+    let keeps = false;
+    storage.setServerKeepsCategories(() => keeps);
+    storage.setServerCategories('w-kept', ['promotions']);
+    storage.setEmailManualCategories('w-kept', ['finance']);
+    storage.setServerCategories('w-kept', []);
+    expect((await storage.getEmail('w-kept'))!.tags).toBe('|INBOX|finance|');
+    keeps = true;
+    storage.setServerCategories('w-kept', ['promotions']);
+    expect((await storage.getEmail('w-kept'))!.tags).toBe('|INBOX|promotions|');
+  });
+
   it('batch reads return only the ids that exist, and empty input yields empty output', async () => {
     const storage = ctx.get();
     expect((await storage.getEmailsByIds(['w1', 'w3', 'missing'])).map((e) => e.id).sort()).toEqual(['w1', 'w3']);
@@ -294,6 +309,16 @@ describe('SQLiteStorage thread resolution on insert', () => {
     expect(await storage.getThread('th-parent')).toMatchObject({ messageCount: 2, lastMessageDate: T0 + 100 });
   });
 
+  // Breaks (LT-033): a deleted reply opened from Trash shows the living conversation instead.
+  it('reads a conversation for the Trash folder it is opened from as what is there', async () => {
+    const storage = ctx.get();
+    await storage.insertEmail(makeEmail({ id: 'k1', messageId: '<k1@example.test>', threadId: 'th-kept', tags: '|INBOX|', date: T0 }));
+    await storage.insertEmail(makeEmail({ id: 'k2', messageId: '<k2@example.test>', threadId: 'th-kept', inReplyTo: '<k1@example.test>', tags: '|INBOX|', date: T0 + 60 }));
+    await storage.updateEmail('k2', { tags: '|Trash|' });
+    expect((await storage.getEmailsByThread('th-kept', 'Trash')).map((e) => e.id)).toEqual(['k2']);
+    expect((await storage.getEmailsByThread('th-kept')).map((e) => e.id)).toEqual(['k1']);
+  });
+
   it('unknown thread ids read back as empty rather than throwing', async () => {
     expect(await ctx.get().getEmailsByThread('no-such-thread')).toEqual([]);
   });
@@ -309,6 +334,71 @@ describe('SQLiteStorage thread resolution on insert', () => {
     // The resolver is the same one the insert path used, so a repaired DB is
     // stable — mail must not be re-scattered by a second pass.
     expect((await storage.getEmail('o-child'))!.threadId).toBe('th-parent');
+  });
+});
+
+// A mail that names messages of two conversations says that they are one. Breaks:
+// it joins only one of them, and the other stands beside it in the list for good.
+describe('SQLiteStorage a mail that joins two conversations', () => {
+  const ctx = withStorage();
+  const DAY = 86_400;
+  const threadOf = async (id: string) => (await ctx.get().getEmail(id))?.threadId;
+
+  /** Two conversations with one subject, far apart and between different people, so nothing else joins them. */
+  async function two(name: string, extra = 0): Promise<{ a: EmailRecord; b: EmailRecord }> {
+    const a = makeEmail({ id: `${name}-a`, subject: `Plan ${name}`, fromAddress: `ann-${name}@one.test`, toAddress: 'x@one.test', date: T0 });
+    const b = makeEmail({ id: `${name}-b`, subject: `Re: Plan ${name}`, fromAddress: `ben-${name}@two.test`, toAddress: 'y@two.test', date: T0 + 30 * DAY });
+    await ctx.get().insertEmail(a);
+    await ctx.get().insertEmail(b);
+    for (let i = 0; i < extra; i++) {
+      await ctx.get().insertEmail(makeEmail({ id: `${name}-b${i}`, subject: `Re: Plan ${name}`, inReplyTo: b.messageId, date: T0 + 31 * DAY + i }));
+    }
+    expect(await threadOf(a.id)).not.toBe(await threadOf(b.id));
+    return { a, b };
+  }
+  const joining = (name: string, { a, b }: { a: EmailRecord; b: EmailRecord }, over: Partial<EmailRecord> = {}) => makeEmail({
+    id: `${name}-c`, subject: `Re: Plan ${name}`, inReplyTo: b.messageId, references: `${a.messageId} ${b.messageId}`,
+    fromAddress: `carl-${name}@three.test`, toAddress: 'z@three.test', date: T0 + 60 * DAY, ...over,
+  });
+
+  it('makes them one, and the emptied one is gone', async () => {
+    const pair = await two('one');
+    await ctx.get().insertEmail(joining('one', pair));
+    // The reply was in b's conversation, the larger one by then: a moved.
+    expect([await threadOf('one-a'), await threadOf('one-b'), await threadOf('one-c')]).toEqual(Array(3).fill('thread-one-b'));
+    expect(await ctx.get().getThread('thread-one-a')).toBeNull();
+    expect(await ctx.get().getThread('thread-one-b')).toMatchObject({ messageCount: 3, lastMessageDate: T0 + 60 * DAY });
+    // A repair pass must not take them apart again.
+    await ctx.get().repairThreading({ dryRun: false });
+    expect(await threadOf('one-a')).toBe(await threadOf('one-c'));
+  });
+
+  it('does the same for mail that comes in a batch, and the larger conversation keeps its identity', async () => {
+    const pair = await two('batch', 3);
+    const mail = joining('batch', pair, { inReplyTo: pair.a.messageId });
+    await ctx.get().insertEmailBatch([mail]);
+    expect([await threadOf('batch-a'), await threadOf('batch-c'), mail.threadId]).toEqual(Array(3).fill('thread-batch-b'));
+    expect(await ctx.get().getThread('thread-batch-a')).toBeNull();
+    expect(await ctx.get().getThread('thread-batch-b')).toMatchObject({ messageCount: 6 });
+  });
+
+  // Breaks: a digest or a reply under a new subject glues unrelated conversations together.
+  it('leaves conversations of another subject alone', async () => {
+    const pair = await two('other');
+    await ctx.get().insertEmail(joining('other', pair, { subject: 'Weekly digest' }));
+    await ctx.get().insertEmail(joining('other', pair, { id: 'other-d', messageId: '<other-d@example.test>', subject: '' }));
+    expect(await threadOf('other-a')).toBe('thread-other-a');
+    expect(await threadOf('other-c')).toBe('thread-other-b');
+  });
+
+  // Breaks: a conversation grows past the 100 messages every other way of joining respects.
+  it('never makes a conversation of more than 100 messages', async () => {
+    const pair = await two('full', 97);
+    await ctx.get().insertEmail(joining('full', pair)); // 1 + 99
+    expect(await threadOf('full-a')).toBe('thread-full-b');
+    const wide = await two('over', 98);
+    await ctx.get().insertEmail(joining('over', wide)); // 1 + 100
+    expect(await threadOf('over-a')).toBe('thread-over-a');
   });
 });
 
@@ -368,7 +458,7 @@ describe('SQLiteStorage insertEmailBatch', () => {
 
   it('is a no-op on an empty batch', async () => {
     const storage = ctx.get();
-    await expect(storage.insertEmailBatch([])).resolves.toBeUndefined();
+    await expect(storage.insertEmailBatch([])).resolves.toEqual([]);
     expect(await storage.getAllEmails()).toEqual([]);
   });
 
@@ -1256,5 +1346,32 @@ describe('SQLiteStorage body-prefetch backlog queries', () => {
     await storage.allowSenderImages('');
 
     expect(await storage.getImageAllowedSenders()).toEqual(['trusted@example.test']);
+  });
+});
+
+describe('a page of a folder or a label, with its total', () => {
+  const ctx = withStorage(async (storage) => {
+    for (const [i, id] of ['one', 'two', 'three'].entries()) await storage.insertEmail(makeEmail({ id, uid: i + 1, date: T0 + i, threadId: id === 'three' ? 'thread-two' : `thread-${id}` }));
+  });
+
+  // Breaks: mail that has just arrived or was just moved is missing from the
+  // folder, or the number above the list disagrees with the rows under it.
+  it('has the change made a moment ago, in the rows and in the number', async () => {
+    const storage = ctx.get();
+    const first = await storage.getFolderConversations('INBOX', { limit: 1, offset: 0 });
+    expect(first.emails.map((email) => email.id).sort()).toEqual(['three', 'two']);
+    expect(first.total).toBe(2);
+
+    await storage.updateEmail('one', { folderId: 'f-trash', tags: '|Trash|' });
+    expect((await storage.getFolderConversations('Trash', { limit: 25, offset: 0 })).emails.map((email) => email.id)).toEqual(['one']);
+    expect((await storage.getFolderConversations('INBOX', { limit: 25, offset: 0 })).total).toBe(1);
+  });
+
+  // Breaks: a label's list says a number that counts messages over rows that are conversations.
+  it('counts the conversations of a label', async () => {
+    const storage = ctx.get();
+    for (const id of ['two', 'three']) storage.saveEmailCategories(id, [{ slug: 'receipts', confidence: 1 }], false, '', T0, 1);
+    expect(storage.countEmailsByDynamicCategory('receipts')).toBe(1);
+    expect(storage.countEmailsByDynamicCategory('nothing-has-this')).toBe(0);
   });
 });

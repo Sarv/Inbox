@@ -129,6 +129,25 @@ describe('getSignatureHtml', () => {
     expect(getSignatureHtml('new')).toBe('<p>Advik — Work</p>');
   });
 
+  // Breaks (compose-13): "No signature" is chosen in Settings, and every mail is
+  // signed with the first signature all the same.
+  it('adds none where "No signature" was chosen', () => {
+    writeSettings({ signatureEnabled: true, signatures: sigs, defaultSignatureNew: '', defaultSignatureReply: 'personal' });
+    expect(getSignatureHtml('new')).toBe('');
+    expect(getSignatureHtml('reply')).toBe('<p>Advik</p>');
+  });
+
+  // Breaks (SET-D19): the account's own signature was deleted, Settings shows
+  // "Use default" for it, and its mail goes out without any signature.
+  it('uses the default for an account whose own signature is gone', () => {
+    writeSettings({
+      signatureEnabled: true, signatures: sigs, defaultSignatureNew: 'work', defaultSignatureReply: 'personal',
+      accountSignatures: { 'acct-gmail': { new: 'deleted-id', reply: 'deleted-id' } },
+    });
+    expect(getSignatureHtml('new', 'acct-gmail')).toBe('<p>Advik — Work</p>');
+    expect(getSignatureHtml('reply', 'acct-gmail')).toBe('<p>Advik</p>');
+  });
+
   it('returns nothing when the configured default id no longer exists', () => {
     // A deleted signature must not silently fall back to an arbitrary other
     // signature — that would sign mail with the wrong identity.

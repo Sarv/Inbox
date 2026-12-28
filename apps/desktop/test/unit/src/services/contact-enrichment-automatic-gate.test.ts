@@ -81,6 +81,51 @@ describe('contact enrichment — HTML-only bodies and the renderer session', () 
   });
 });
 
+describe('a filter with "Skip AI checks"', () => {
+  // Breaks: a background review does not say it is one, and reads (then sends) the mail the user kept from the AI.
+  it('is asked for by every background review, and nothing is sent when it keeps all of the mail', async () => {
+    contacts.recentInbound.mockResolvedValueOnce({ success: true, data: [], none: 'kept_from_ai' });
+    const { enrichContact } = await import('../../../../src/services/contact-enrichment-service');
+    expect(await enrichContact({ contactId: 'quiet', accountId: 'acct-a', automatic: true })).toEqual({ ok: false, reason: 'kept_from_ai' });
+    expect(contacts.recentInbound).toHaveBeenLastCalledWith('quiet', 20, 'acct-a', true);
+    expect(ai.makeAICompletion).not.toHaveBeenCalled();
+  });
+});
+
+describe('what a review the user asked for reports', () => {
+  const review = async () => (await import('../../../../src/services/contact-enrichment-service')).enrichContact({ contactId: 'asked', force: true });
+
+  // Breaks: "Up to date" after new details came in, or "updated" when nothing changed.
+  it('tells new details from known ones', async () => {
+    const first = await review();
+    expect(first).toMatchObject({ ok: true, changed: true });
+    contacts.get.mockResolvedValue({ success: true, data: { ...contact, enrichment: contacts.applyEnrichment.mock.calls[0]![0].enrichment } });
+    expect(await review()).toMatchObject({ ok: true, changed: false });
+  });
+
+  // Breaks: a mailbox that could not be read, or mail that is not trusted, is reported as "no mail".
+  it('keeps "not read", "not trusted" and "none" apart', async () => {
+    contacts.recentInbound.mockResolvedValueOnce({ success: false, error: 'locked' });
+    expect(await review()).toEqual({ ok: false, reason: 'mail_unavailable' });
+    contacts.recentInbound.mockResolvedValueOnce({ success: true, data: [], none: 'unverified_mail' });
+    expect(await review()).toEqual({ ok: false, reason: 'unverified_mail' });
+    contacts.recentInbound.mockResolvedValueOnce({ success: true, data: [] });
+    expect(await review()).toEqual({ ok: false, reason: 'no_inbound_mail' });
+    // Read by a named account only when one is named: here every mailbox is asked.
+    expect(contacts.recentInbound).toHaveBeenLastCalledWith('asked', 20, undefined, false);
+  });
+
+  // Breaks: details read from the signature are saved, and the user is told only that a provider is missing; or a failed save counts as saved.
+  it('says without a provider whether something was saved', async () => {
+    ai.getDefaultProvider.mockReturnValue(null);
+    expect(await review()).toEqual({ ok: false, reason: 'no_provider', changed: true });
+    contacts.get.mockResolvedValue({ success: true, data: { ...contact, enrichment: contacts.applyEnrichment.mock.calls[0]![0].enrichment } });
+    expect(await review()).toEqual({ ok: false, reason: 'no_provider', changed: false });
+    contacts.applyEnrichment.mockResolvedValueOnce({ success: false });
+    expect(await review()).toEqual({ ok: false, reason: 'no_provider', saveFailed: true });
+  });
+});
+
 describe('automatic contact enrichment opt-in', () => {
   it('properly reviews a legacy incomplete contact with an already-consumed watermark only once', async () => {
     const state = { ...contact, enrichedThroughEmailAt: 1700000000, enrichment: null as unknown, metadata: {} as Record<string, unknown> };

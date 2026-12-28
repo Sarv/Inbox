@@ -18,6 +18,8 @@
  */
 import {
   assessSpamSignals,
+  domainOfAddress,
+  extractAuthHeaderBlock,
   extractOriginIp,
   headerLookupFromText,
   headerValueFromText,
@@ -28,8 +30,12 @@ import {
 } from '@sarv-in/mailguard';
 
 import type { IMAPMessage } from '../types/imap';
+import { bulkHeaderSignals } from '../utils/bulk-mail';
+import { isBounceAddress } from '../utils/role-address';
 
 import { mapEnvelopeFields } from './envelope-mapper';
+import { receivingAuthserv, writesTopmostAuthResults } from './receiving-authserv';
+import type { ReputationSubject } from './reputation-stage';
 
 /** A Date as unix seconds, or null when absent or unparseable (an invalid Date has a NaN time). */
 function toUnixSeconds(value: Date | string | null | undefined): number | null {
@@ -70,6 +76,37 @@ export function unsubscribeHeaders(rawHeaders: string | null | undefined): Unsub
   };
 }
 
+/** The address of {@link HeaderStageResult.originIp}. */
+function originIpOf(message: IMAPMessage): string | null {
+  return extractOriginIp({
+    authHeaders: message.authHeaders,
+    received: message.rawHeaders ? headerValuesFromText(message.rawHeaders, 'received') : null,
+    // The same server `auth` believes, so the address the blocklists judge
+    // and the verdict the shield shows come from one header.
+    authserv: message.authserv,
+  });
+}
+
+/**
+ * What the blocklists are asked about a message: the machine that delivered it
+ * and the REGISTRABLE domains its sender names, which is what a domain blocklist
+ * lists: `mail.sarv.com` is not an entry, `sarv.com` is. Reply-To too — a clean
+ * From with a notorious Reply-To is where the answers go.
+ */
+export function reputationSubjectOf(message: IMAPMessage): ReputationSubject {
+  const { fromAddress, replyTo } = mapEnvelopeFields(message.envelope);
+  return {
+    ip: originIpOf(message),
+    domains: [
+      ...new Set(
+        [fromAddress, ...(replyTo ?? '').split(',')]
+          .map((address) => domainOfAddress(address))
+          .filter((domain): domain is string => !!domain),
+      ),
+    ],
+  };
+}
+
 export interface HeaderStageResult {
   /**
    * SPF / DKIM / DMARC as the receiving server recorded it; null when the
@@ -90,6 +127,34 @@ export interface HeaderStageResult {
   originIp: string | null;
   /** How to leave the list, verbatim; both null when the sender offered none. */
   unsubscribe: UnsubscribeHeaders;
+  /** Sent by a program (see {@link automaticReplyOf}); null when nobody can say. */
+  automaticReply: boolean | null;
+}
+
+/** What {@link automaticReplyOf} reads beside the bulk headers. Every header fetch asks for these too, or they never say anything. */
+export const AUTOMATIC_MAIL_HEADER_NAMES = ['x-auto-response-suppress', 'return-path'] as const;
+
+/**
+ * Whether a program, not a person, sent this message: a vacation notice, a
+ * delivery failure, a notification. RFC 3834's `Auto-Submitted` says so for
+ * anything but the value `no`; bounces often omit it, but only the mail system
+ * writes from mailer-daemon or postmaster, and a bounce has an empty return path.
+ * Vacation programs older than that rule mark their notices `Precedence:
+ * auto_reply` instead.
+ *
+ * Null when nobody can say: without a header block to read, because "not asked" is
+ * not "a person wrote it", and for mail that wants no automatic answer
+ * (`X-Auto-Response-Suppress`). A help desk sets that on what its people write
+ * too, so the mail is not a program's; but nothing may answer it by itself.
+ */
+function automaticReplyOf(message: IMAPMessage, fromAddress: string | null | undefined): boolean | null {
+  if (isBounceAddress(fromAddress)) return true;
+  if (!message.rawHeaders) return null;
+  const headers = headerLookupFromText(message.rawHeaders);
+  const value = (name: string) => (headers(name) ?? '').trim().toLowerCase();
+  if (bulkHeaderSignals(headers).autoSubmitted || ['auto_reply', 'auto-reply'].includes(value('precedence'))) return true;
+  if (value('return-path') === '<>') return true;
+  return ['', 'none'].includes(value('x-auto-response-suppress')) ? false : null;
 }
 
 /**
@@ -112,7 +177,8 @@ export function headerStage(message: IMAPMessage, opts?: HeaderStageOptions): He
     : assessSpamSignals({
         fromAddress: envelopeFields.fromAddress,
         fromName: envelopeFields.fromName,
-        replyTo: envelopeFields.replyTo,
+        // One address: the rules compare its domain with the sender's.
+        replyTo: message.envelope.replyTo?.[0]?.address || null,
         toAddress: envelopeFields.toAddress,
         ccAddress: envelopeFields.ccAddress,
         subject: envelopeFields.subject,
@@ -130,14 +196,9 @@ export function headerStage(message: IMAPMessage, opts?: HeaderStageOptions): He
   return {
     auth,
     spam,
-    originIp: extractOriginIp({
-      authHeaders: message.authHeaders,
-      received: message.rawHeaders ? headerValuesFromText(message.rawHeaders, 'received') : null,
-      // The same server `auth` believes, so the address the blocklists judge
-      // and the verdict the shield shows come from one header.
-      authserv: message.authserv,
-    }),
+    originIp: originIpOf(message),
     unsubscribe: unsubscribeHeaders(message.rawHeaders),
+    automaticReply: automaticReplyOf(message, envelopeFields.fromAddress),
   };
 }
 
@@ -149,27 +210,118 @@ export interface AutocryptSighting {
   header: string;
   /** UTC ISO-8601: when the message was sent, never later than it arrived. */
   sentAt: string;
+  /**
+   * The From domain vouched for the message (DMARC passed), and the account's
+   * own mail server is known to have written that down
+   * ({@link senderDomainVouched}). SPF or DKIM alone may have passed for any
+   * other domain, so they vouch for nothing here.
+   */
+  vouched: boolean;
 }
 
 /** Receives sightings. Fire-and-forget: ingest never waits on the keyring. */
 export type AutocryptSink = (sighting: AutocryptSighting) => void;
+
+/** A header block as `[name, value]` in its order, names lowercased and folded lines joined, down to the first blank line. */
+function headerFields(block: string): Array<[name: string, value: string]> {
+  const fields: Array<[string, string]> = [];
+  for (const line of block.split(/\r?\n/)) {
+    if (line === '') break;
+    const last = fields[fields.length - 1];
+    if (/^[ \t]/.test(line)) {
+      if (last) last[1] += ` ${line.trim()}`;
+      continue;
+    }
+    const colon = line.indexOf(':');
+    fields.push([line.slice(0, Math.max(colon, 0)).trim().toLowerCase(), line.slice(colon + 1).trim()]);
+  }
+  return fields;
+}
+
+/** A `Received` line about a hand-over inside the receiving system: into the mailbox store, or between its own servers. */
+const isInternalHandover = (received: string): boolean =>
+  /\bwith\s+(?:lmtps?a?|https?)\b/i.test(received) && !/\bwith\s+\w*smtp/i.test(received);
+
+/**
+ * The topmost `Authentication-Results`, when its place shows that the receiving
+ * side wrote it; else null.
+ *
+ * Every server a message passes puts its lines ABOVE what came in. So whatever
+ * stands above the line about the delivery from outside was written after it,
+ * by the receiving side, and whatever stands below may have been typed by the
+ * sender. That line is the first `Received` that is not about an internal
+ * hand-over. A block with no such line, or with From above the result (the
+ * server listed the fields in another order), proves nothing.
+ */
+function resultsAboveDelivery(rawHeaders: string): string | null {
+  let results: string | null = null;
+  for (const [name, value] of headerFields(rawHeaders)) {
+    if (name === 'from') return null;
+    if (name === 'authentication-results') results ??= value;
+    else if (name === 'received' && !isInternalHandover(value)) return results;
+  }
+  return null;
+}
+
+/**
+ * Whether the sender's domain vouched for the message (DMARC passed) AND the
+ * account's own server said so. `Authentication-Results` is plain text, and a
+ * server that writes none leaves one the sender typed on top: enough for a
+ * mark a person weighs beside the rest, not for deciding whose key is whose.
+ */
+function senderDomainVouched(
+  message: Pick<IMAPMessage, 'rawHeaders' | 'authserv' | 'topmostAuthIsServers'>, auth: AuthStatus | null,
+): boolean {
+  if (auth?.dmarc !== 'pass') return false;
+  if (message.authserv?.length || message.topmostAuthIsServers) return true;
+  const results = resultsAboveDelivery(message.rawHeaders ?? '');
+  return results !== null && parseAuthenticationHeaders(`Authentication-Results: ${results}`).dmarc === 'pass';
+}
+
+/** The one Autocrypt header of a block, or null; see {@link autocryptSighting}. */
+function autocryptHeaderIn(rawHeaders: string | null | undefined): string | null {
+  const headers = rawHeaders ? headerValuesFromText(rawHeaders, 'autocrypt') : [];
+  return headers.length === 1 ? headers[0] : null;
+}
+
+/**
+ * The Autocrypt header of a stored message's source, when the sender's domain
+ * vouched for that message; null otherwise. The same rule as
+ * {@link autocryptSighting}, for mail that arrived before the rule existed.
+ * `imapHost` is the server the account reads its mail from.
+ */
+export function vouchedAutocryptHeader(source: string, imapHost: string | null | undefined): string | null {
+  const end = /\r?\n\r?\n/.exec(source);
+  const rawHeaders = end ? source.slice(0, end.index) : source;
+  const header = autocryptHeaderIn(rawHeaders);
+  if (!header) return null;
+  const authserv = receivingAuthserv(imapHost);
+  const auth = parseAuthenticationHeaders(extractAuthHeaderBlock(rawHeaders), { authserv });
+  const facts = { rawHeaders, authserv, topmostAuthIsServers: writesTopmostAuthResults(imapHost) || undefined };
+  return senderDomainVouched(facts, auth) ? header : null;
+}
 
 /**
  * The Autocrypt header on a fetched message, or null. Exactly ONE header is
  * required — the spec treats several as none, since at most one of them can
  * be the sender's. The date is the Date header clamped to the arrival time,
  * the spec's "effective date": a message dated in the future must not win
- * "most recently seen" over every real one.
+ * "most recently seen" over every real one. `auth` is the verdict the header
+ * stage reached for this message.
  */
-export function autocryptSighting(message: IMAPMessage): AutocryptSighting | null {
-  if (!message.rawHeaders) return null;
-  const headers = headerValuesFromText(message.rawHeaders, 'autocrypt');
-  if (headers.length !== 1) return null;
+export function autocryptSighting(message: IMAPMessage, auth: AuthStatus | null): AutocryptSighting | null {
+  const header = autocryptHeaderIn(message.rawHeaders);
+  if (!header) return null;
   const fromAddress = mapEnvelopeFields(message.envelope).fromAddress;
   if (!fromAddress) return null;
   const sent = toUnixSeconds(message.envelope.date);
   const arrived = toUnixSeconds(message.date);
   const effective = [sent, arrived].filter((value): value is number => value !== null);
   if (effective.length === 0) return null;
-  return { fromAddress, header: headers[0], sentAt: new Date(Math.min(...effective) * 1000).toISOString() };
+  return {
+    fromAddress,
+    header,
+    sentAt: new Date(Math.min(...effective) * 1000).toISOString(),
+    vouched: senderDomainVouched(message, auth),
+  };
 }

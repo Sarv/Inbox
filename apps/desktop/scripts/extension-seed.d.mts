@@ -11,5 +11,5 @@ export declare function isSeedableId(id: unknown): id is string;
 /** The seed folder and its temporary archive, both directly inside `outputDir`. Throws for an unsafe id. */
 export declare function seedPaths(outputDir: string, id: string): { target: string; archivePath: string };
 
-/** The archive rule the app installs with (extension-archive-rules.mjs). */
-export { isAllowedArchiveEntry } from '../electron/services/extension-archive-rules.mjs';
+/** The archive rules the app installs with (extension-archive-rules.mjs). */
+export { isAllowedArchiveEntry, missingPanelPages } from '../electron/services/extension-archive-rules.mjs';

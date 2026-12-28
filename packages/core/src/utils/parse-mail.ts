@@ -25,8 +25,12 @@
  * flattened further. `htmlparser2` reads the result in linear time, and for
  * ordinary mail it sends the same events as for the part as written, so
  * `text` is exactly what `simpleParser` gave (test/unit/utils/parse-mail.test.ts
- * pins it, field by field, against `simpleParser` itself). The HTML, the
- * attachments and everything else come from the part as written.
+ * pins it, field by field, against `simpleParser` itself). One difference is
+ * meant: words outside the `<body>` of a page, such as an answer above a quoted
+ * whole page, are in `text`, where `simpleParser` dropped them. The HTML, the
+ * attachments and everything else come from the part as written, with one
+ * difference meant there too: a "cid:…" in the words of a message with pictures
+ * stays words ({@link withoutPictureRefsInWords}).
  *
  * Why not `simpleParser` plus a conversion of `parsed.html` afterwards: only
  * an HTML-only message's `parsed.html` is the part that was converted. Beside
@@ -45,8 +49,11 @@
  * converts nothing (`skipHtmlToText` stays on), so the failure is missing
  * text, never the quadratic parse back.
  */
+import { BoundedParser } from '@sarv-in/mailguard/html';
 import { MailParser, type Attachment, type MailParserOptions, type ParsedMail } from 'mailparser';
 
+import { cidsReferencedIn, isFilePart, listedPartName } from './attachment-parts';
+import { hasNothingToRead } from './empty-body';
 import { htmlForTextConversion } from './html-text';
 import { SIMPLE_PARSER_OPTIONS } from './mail-parse';
 
@@ -175,9 +182,72 @@ function linearTextContent(parser: MailParserInternals, own: () => TextContent):
   return { ...converted, html };
 }
 
+/** Elements whose content is no words of the message. A style's `url(cid:…)` is a real reference. */
+const NOT_WORDS: ReadonlySet<string> = new Set(['style', 'script']);
+
+/**
+ * `html` with the colon of every "cid:" in its WORDS written as `&#58;`: it reads
+ * the same and nothing takes it for a picture any more.
+ *
+ * mailparser puts a picture in place of every `cid:<id>` it finds in the HTML,
+ * words included. A mail that wrote about its picture ("see cid:logo@shop") showed
+ * thousands of characters of picture data instead of those words, and the picture
+ * itself was not listed as a file, because the page seemed to draw it. References
+ * in tags and styles are kept as written. One linear read.
+ */
+function withoutPictureRefsInWords(html: string): string {
+  if (!/\bcid:/i.test(html)) return html;
+  const kept: string[] = [];
+  let from = 0;
+  let notWords = 0;
+  const parser: BoundedParser = new BoundedParser({
+    onopentag(name) {
+      if (NOT_WORDS.has(name)) notWords += 1;
+    },
+    onclosetag(name) {
+      if (NOT_WORDS.has(name)) notWords -= 1;
+    },
+    ontext(text) {
+      if (notWords > 0 || !/\bcid:/i.test(text)) return;
+      // The parser reports where a text ends. A decoded entity is one character, never a "cid:".
+      const end = parser.endIndex + 1;
+      kept.push(html.slice(from, end - text.length), text.replace(/\b(cid):/gi, '$1&#58;'));
+      from = end;
+    },
+  });
+  parser.end(html);
+  return from === 0 ? html : kept.join('') + html.slice(from);
+}
+
+/** What each parsed message's HTML referred to, kept beside the result so its fields stay `simpleParser`'s. */
+const cidsOf = new WeakMap<object, ReadonlySet<string>>();
+const NO_CIDS: ReadonlySet<string> = new Set();
+
+/**
+ * The files the reader lists for a parsed message, in message order, each under
+ * the name it is listed and asked for by. What the page draws is left out
+ * (`isFilePart`), judged by the Content-IDs its HTML referred to as it was
+ * written: `parsed.html` cannot say, because the references in it are already
+ * replaced by the pictures.
+ */
+export function messageFiles(parsed: ParsedMail): Array<{ part: Attachment; name: string; contentType: string }> {
+  let shown: boolean | undefined;
+  const page = {
+    // Read only when a part's place depends on it: it may take the whole page.
+    get shown(): boolean {
+      return (shown ??= Boolean(parsed.html) && !hasNothingToRead('', parsed.html || ''));
+    },
+    cids: cidsOf.get(parsed) ?? NO_CIDS,
+  };
+  return (parsed.attachments || [])
+    .filter((part) => isFilePart(part, page))
+    .map((part) => ({ part, name: listedPartName(part), contentType: part.contentType || 'application/octet-stream' }));
+}
+
 /**
  * Parse a message's source as `simpleParser(source, SIMPLE_PARSER_OPTIONS)`
- * would, field for field, with every HTML-to-text conversion in linear time.
+ * would, field for field, with every HTML-to-text conversion in linear time
+ * and nothing a reader sees left out of `text`.
  * Every parse of mail in the app goes through here; a source guard
  * (test/unit/utils/mail-parse-guard.test.ts) fails on a direct `simpleParser`.
  *
@@ -252,6 +322,10 @@ export function parseMail(source: Buffer | string): Promise<ParsedMail> {
       const headers = mail.headers as ParsedMail['headers'] | undefined;
       for (const [name, key] of COPIED_HEADERS) {
         if (headers && headers.has(name)) mail[key] = headers.get(name);
+      }
+      if (internals.html && mail.attachments.some((attachment) => attachment.cid)) {
+        internals.html = withoutPictureRefsInWords(internals.html);
+        cidsOf.set(mail, cidsReferencedIn(internals.html));
       }
       internals.updateImageLinks(
         (attachment, done) => done(false, `data:${attachment.contentType};base64,${attachment.content.toString('base64')}`),

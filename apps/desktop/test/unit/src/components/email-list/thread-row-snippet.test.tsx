@@ -18,7 +18,7 @@ import { render, settle, type Mounted } from '../../../../helpers/render';
  * `snippetText` alone — the helper can be perfect and the row ignore it.
  */
 const BODY_START = 'A long first line that fills the row.';
-const BODY = `${BODY_START} ${'filler '.repeat(60)}`;
+const BODY = `${BODY_START} ${'filler '.repeat(200)}`;
 
 const thread = () =>
   buildThreads([emailRecord({ id: 'e1', threadId: 't1', subject: 'Production details', cleanBody: BODY })])[0]!;
@@ -95,6 +95,13 @@ describe.each([
     expect(view.container.textContent).toContain('Production details');
   });
 
+  // Breaks (W26, D3): a draft's row reads "(no recipients) , Draft".
+  it('marks a draft right behind the name', () => {
+    const props = rowProps(0);
+    mounted = render(<Row {...props} thread={{ ...props.thread, senderDisplay: '(no recipients)', hasDraft: true }} />);
+    expect(mounted.container.textContent).toContain('(no recipients)Draft');
+  });
+
   it('draws the preview once lines are asked for', async () => {
     const view = await mount(1);
 
@@ -127,7 +134,9 @@ describe('the two layouts show their own number of lines', () => {
 
     const snippet = mounted.container.querySelector('.list-snippet');
     expect(snippet?.textContent).toContain(BODY_START);
-    expect(snippet?.textContent).toHaveLength(SNIPPET_CHARS_PER_LINE * 2);
+    expect(snippet?.textContent?.length).toBeGreaterThan(SNIPPET_CHARS_PER_LINE);
+    expect(snippet?.textContent?.length).toBeLessThanOrEqual(SNIPPET_CHARS_PER_LINE * 2);
+    expect(snippet?.textContent).toMatch(/filler…$/);
   });
 
   // The compact row's height is fixed by the density: it shows one line or
@@ -136,10 +145,12 @@ describe('the two layouts show their own number of lines', () => {
     mounted = render(<CompactThreadRow {...rowProps(2)} />);
     await settle();
 
-    expect(previewText(mounted)).toHaveLength(SNIPPET_CHARS_PER_LINE);
+    expect(previewText(mounted)!.length).toBeLessThanOrEqual(SNIPPET_CHARS_PER_LINE);
+    expect(previewText(mounted)).toMatch(/filler…$/);
     expect(mounted.container.querySelector('.list-snippet')).toBeNull();
     const preview = [...mounted.container.querySelectorAll('span')]
       .find((element) => element.textContent?.startsWith(BODY_START));
-    expect(preview?.className).toContain('truncate');
+    // Cut as one text with the subject.
+    expect(preview?.parentElement?.className).toContain('truncate');
   });
 });

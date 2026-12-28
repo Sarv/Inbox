@@ -6,7 +6,7 @@
 // where it goes: console for local dev, and Sentry for field telemetry from
 // real users' big mailboxes (the ones we can't see the logs of). No PII is
 // carried — only a query label, timing, row/mailbox counts, and safe meta like
-// the folder path.
+// the folder's log label (`folderLogLabel`, applied where the event is made).
 
 export interface SlowQueryEvent {
   /** Stable query name, e.g. 'getSectionByThreads' — used to group in Sentry. */
@@ -18,7 +18,7 @@ export interface SlowQueryEvent {
   /** Total emails in the DB — captured only on the slow path, to correlate
    *  cost with mailbox size. */
   totalEmails?: number;
-  /** Extra non-PII context (folder path, filter, etc.). */
+  /** Extra non-PII context (folder log label, filter, etc.). */
   meta?: Record<string, unknown>;
 }
 

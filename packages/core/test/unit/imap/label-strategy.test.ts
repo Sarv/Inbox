@@ -9,6 +9,7 @@ import {
   resolveLabelStrategy,
 } from '../../../src/imap/label-strategy';
 import { FakeImapServer, type FakeImapServerOptions } from '../../../src/test-support/fake-imap-server';
+import { IMAPError } from '../../../src/types/imap';
 import { setLogLevel } from '../../../src/utils/logger';
 
 
@@ -24,8 +25,8 @@ import { setLogLevel } from '../../../src/utils/logger';
 //   - Gmail = COPY to the label mailbox (Gmail reads that as "add label"), and
 //     removal via STORE -X-GM-LABELS, never a delete
 //   - folder = CREATE + MOVE or COPY per the user's setting
-//   - label provisioning is idempotent and survives "already exists" / denied /
-//     absent-optional-method, because it runs opportunistically on every apply
+//   - a category's mailbox is created with the first mail filed into it, once,
+//     and never before there is mail for it
 //
 // Where the label LIVES matters too, and the two answers are deliberate: on OUR
 // host the keyword IS the label, so NOTHING is created and NO prefix is sent —
@@ -37,7 +38,7 @@ import { setLogLevel } from '../../../src/utils/logger';
 // registration folders on Sarv too; `migrate()` prunes them, WITHOUT ever
 // deleting a mailbox the server hasn't confirmed is empty.
 
-setLogLevel('error'); // provisioning logs an INFO line per CREATE
+setLogLevel('error');
 
 const FINANCE = { slug: 'finance', name: 'Finance' };
 
@@ -128,7 +129,7 @@ describe('resolveLabelStrategy — whose server is it', () => {
 
       expect(strategy.kind).toBe('folder');
 
-      await strategy.ensure(FINANCE);
+      await strategy.apply('INBOX', [1], FINANCE);
       expect(await server.listMailboxPaths()).toContain('Sarv Inbox/Finance');
     },
   );
@@ -165,7 +166,7 @@ describe('resolveLabelStrategy — whose server is it', () => {
     const server = await makeServer({ keywords: true });
     server.addFolder('Sarv Inbox/Finance');
     const strategy = await resolveLabelStrategy(server as any, '', 'copy');
-    await strategy.ensure(FINANCE);
+    await strategy.apply('INBOX', [1], FINANCE);
 
     expect(strategy.kind).toBe('folder');
     expect(strategy.migrate).toBeUndefined();
@@ -253,7 +254,6 @@ describe('keyword strategy — in place, no duplication', () => {
     const strategy = await resolveLabelStrategy(server as any, 'imap.sarv.com', 'copy');
 
     await strategy.apply('INBOX', [1], FINANCE);
-    await strategy.ensure(FINANCE); // the provisioning pass asks too
 
     expect(server.flagsOf('INBOX', 1)).toEqual(['finance']); // the bare category name
     expect(server.callCount('createMailbox')).toBe(0);
@@ -309,7 +309,6 @@ describe('keyword strategy — in place, no duplication', () => {
     (server as any).deleteMailbox = undefined;
     const strategy = await resolveLabelStrategy(server as any, 'sarv.com', 'copy');
 
-    await expect(strategy.ensure(FINANCE)).resolves.toBeUndefined();
     await expect(strategy.migrate!(FINANCE)).resolves.toBeUndefined();
     expect(await server.listMailboxPaths()).toContain('Sarv Inbox/Finance');
   });
@@ -547,23 +546,12 @@ describe('gmail strategy — COPY means "add label", not duplicate', () => {
     expect(server.callCount('deleteMessages')).toBe(0);
   });
 
-  it('ensure creates the empty label without touching any message', async () => {
-    const server = await makeServer({ gmailLabels: true });
-    const strategy = await resolveLabelStrategy(server as any, 'imap.gmail.com', 'copy');
-
-    await strategy.ensure(FINANCE);
-
-    expect(await server.listMailboxPaths()).toEqual(expect.arrayContaining(['Sarv Inbox', 'Sarv Inbox/Finance']));
-    expect(server.callCount('copyMessages')).toBe(0);
-    expect(server.messageCount('Sarv Inbox/Finance')).toBe(0);
-  });
-
   it('defaults the delimiter to "/" when the client cannot report one', async () => {
     const server = await makeServer({ gmailLabels: true, hierarchyDelimiter: '.' });
     (server as any).getHierarchyDelimiter = undefined;
     const strategy = await resolveLabelStrategy(server as any, 'imap.gmail.com', 'copy');
 
-    await strategy.ensure(FINANCE);
+    await strategy.apply('INBOX', [1], FINANCE);
 
     expect(await server.listMailboxPaths()).toContain('Sarv Inbox/Finance');
   });
@@ -571,7 +559,7 @@ describe('gmail strategy — COPY means "add label", not duplicate', () => {
   it('rename moves the label mailbox, and no-ops when the client cannot rename', async () => {
     const server = await makeServer({ gmailLabels: true });
     const strategy = await resolveLabelStrategy(server as any, 'imap.gmail.com', 'copy');
-    await strategy.ensure(FINANCE);
+    await strategy.apply('INBOX', [1], FINANCE);
 
     await strategy.rename(FINANCE, { slug: 'finance', name: 'Money' });
     expect(await server.listMailboxPaths()).toContain('Sarv Inbox/Money');
@@ -605,6 +593,20 @@ describe('folder strategy — the move-vs-copy trade-off the user picked', () =>
     expect(server.callCount('moveMessages')).toBe(0);
   });
 
+  // Breaks: a category picked in the app makes folders and second copies on a server the user keeps free of them.
+  it('mode "none" makes no folder and no copy there, and still marks the message on Gmail and on our own server', async () => {
+    const folders = await makeServer({ keywords: true });
+    await (await resolveLabelStrategy(folders as any, 'imap.somewhere.test', 'none')).apply('INBOX', [1], FINANCE);
+    expect(folders.callCount('createMailbox') + folders.callCount('copyMessages') + folders.callCount('moveMessages')).toBe(0);
+    expect(folders.uidsIn('INBOX')).toEqual([1, 2]);
+    const ours = await makeServer({ keywords: true });
+    await (await resolveLabelStrategy(ours as any, 'sarv.com', 'none')).apply('INBOX', [1], FINANCE);
+    expect(ours.flagsOf('INBOX', 1)).toEqual(['finance']);
+    const gmail = await makeServer({ gmailLabels: true });
+    await (await resolveLabelStrategy(gmail as any, 'imap.gmail.com', 'none')).apply('INBOX', [1], FINANCE);
+    expect(gmail.messageCount('Sarv Inbox/Finance')).toBe(1);
+  });
+
   it('removal is a documented no-op in v1 — it must not delete or move anything', async () => {
     const server = await makeServer({ keywords: false });
     const strategy = await resolveLabelStrategy(server as any, 'imap.somewhere.test', 'move');
@@ -622,33 +624,140 @@ describe('folder strategy — the move-vs-copy trade-off the user picked', () =>
     (server as any).getHierarchyDelimiter = undefined;
     const strategy = await resolveLabelStrategy(server as any, 'imap.somewhere.test', 'copy');
 
-    await strategy.ensure(FINANCE);
+    await strategy.apply('INBOX', [1], FINANCE);
 
     expect(await server.listMailboxPaths()).toContain('Sarv Inbox/Finance');
-  });
-
-  it('ensure provisions parent + label with no message commands', async () => {
-    const server = await makeServer({ keywords: false });
-    const strategy = await resolveLabelStrategy(server as any, 'imap.somewhere.test', 'move');
-
-    await strategy.ensure(FINANCE);
-
-    expect(await server.listMailboxPaths()).toEqual(expect.arrayContaining(['Sarv Inbox', 'Sarv Inbox/Finance']));
-    expect(server.callCount('moveMessages')).toBe(0);
-    expect(server.callCount('copyMessages')).toBe(0);
-    expect(server.messageCount('INBOX')).toBe(2);
   });
 
   it('rename moves the label folder, and no-ops without renameMailbox', async () => {
     const server = await makeServer({ keywords: false });
     const strategy = await resolveLabelStrategy(server as any, 'imap.somewhere.test', 'copy');
-    await strategy.ensure(FINANCE);
+    await strategy.apply('INBOX', [1], FINANCE);
 
     await strategy.rename(FINANCE, { slug: 'finance', name: 'Money' });
     expect(await server.listMailboxPaths()).toContain('Sarv Inbox/Money');
 
     (server as any).renameMailbox = undefined;
     await expect(strategy.rename(FINANCE, { slug: 'finance', name: 'Cash' })).resolves.toBeUndefined();
+  });
+});
+
+// A category mailbox used to be created for every category on every connect. What
+// breaks if this block goes red: a new account gets a "Sarv Inbox" folder and one
+// folder per category on its mail server before the user has filed anything.
+describe.each([
+  ['gmail', 'imap.gmail.com', { gmailLabels: true } as FakeImapServerOptions, 'copyMessages'],
+  ['folder', 'imap.somewhere.test', {} as FakeImapServerOptions, 'copyMessages'],
+] as const)('category mailboxes on a %s server are created only for mail', (_kind, host, options, command) => {
+  const TRAVEL = { slug: 'travel', name: 'Travel' };
+  const label = async (server: FakeImapServer) => resolveLabelStrategy(server as any, host, 'copy');
+
+  // Breaks if knowing a category is enough to create its folder again.
+  it('creates nothing until mail is filed, then only that category', async () => {
+    const server = await makeServer(options);
+    const strategy = await label(server);
+    expect('ensure' in strategy).toBe(false);
+    await strategy.rename(FINANCE, TRAVEL).catch(() => undefined); // nothing there to rename: refused
+    await strategy.remove('INBOX', [1], FINANCE);
+    expect(server.callCount('createMailbox')).toBe(0);
+
+    await strategy.apply('INBOX', [1], TRAVEL);
+    expect(await server.listMailboxPaths()).toEqual(['INBOX', 'Sarv Inbox', 'Sarv Inbox/Travel']);
+  });
+
+  // Breaks if every filed message sends CREATE for a folder that is there.
+  it('creates the parent and each category once, over any number of messages', async () => {
+    const server = await makeServer(options);
+    for (const uid of [1, 2]) {
+      await (await label(server)).apply('INBOX', [uid], FINANCE);
+      await (await label(server)).apply('INBOX', [uid], TRAVEL);
+    }
+    expect(server.callCount('createMailbox')).toBe(3);
+    expect(server.messageCount('Sarv Inbox/Travel')).toBe(2);
+  });
+
+  // Breaks if deleting a category folder in webmail stops that category from
+  // ever being mirrored again until the app restarts.
+  it('creates the mailbox again when the user deleted it meanwhile', async () => {
+    const server = await makeServer(options);
+    await (await label(server)).apply('INBOX', [1], FINANCE);
+    await server.deleteMailbox('Sarv Inbox/Finance');
+    const send = server.copyMessages.bind(server);
+    server.copyMessages = async (uids, dest) => {
+      if (!(await server.listMailboxPaths()).includes(dest)) throw new IMAPError('NO [TRYCREATE]', 'COPY_FAILED');
+      return send(uids, dest);
+    };
+
+    await (await label(server)).apply('INBOX', [2], FINANCE);
+    expect(server.messageCount('Sarv Inbox/Finance')).toBe(1);
+  });
+
+  // Breaks if a lost connection is answered with a second COPY: the server may
+  // have done the first, and the mail would then be filed twice.
+  it('does not repeat the command after a lost connection', async () => {
+    const server = await makeServer(options);
+    await (await label(server)).apply('INBOX', [1], FINANCE);
+    const send = vi.spyOn(server, command).mockRejectedValue(new Error('Connection not available'));
+
+    await expect((await label(server)).apply('INBOX', [2], FINANCE)).rejects.toThrow('Connection not available');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks if a refusal is answered with a second COPY while the mailbox is
+  // there (or nobody can say): what was filed in the first is filed twice.
+  it.each([
+    ['is still there', {}],
+    ['cannot be looked up', { listMailboxPaths: async () => { throw new Error('NO try later'); } }],
+    ['cannot be asked for', { listMailboxPaths: undefined }],
+  ])('does not repeat a refused command when the mailbox %s', async (_why, client) => {
+    const server = await makeServer(options);
+    await (await label(server)).apply('INBOX', [1], FINANCE);
+    Object.assign(server, client);
+    const send = vi.spyOn(server, command).mockRejectedValue(new IMAPError('NO over quota', 'COPY_FAILED'));
+
+    await expect((await label(server)).apply('INBOX', [2], FINANCE)).rejects.toThrow('over quota');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks if a server that always refuses is asked again without end.
+  it('gives up when the server refuses a mailbox that was just created', async () => {
+    const server = await makeServer(options);
+    const send = vi.spyOn(server, command).mockRejectedValue(new IMAPError('NO over quota', 'COPY_FAILED'));
+
+    await expect((await label(server)).apply('INBOX', [1], FINANCE)).rejects.toThrow('over quota');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks if one account's folders are taken for another's: its first message
+  // would be sent to a folder that does not exist there.
+  it('remembers mailboxes per account', async () => {
+    const [first, second] = [await makeServer(options), await makeServer(options)];
+    await (await label(first)).apply('INBOX', [1], FINANCE);
+    await (await label(second)).apply('INBOX', [1], FINANCE);
+    expect(await second.listMailboxPaths()).toContain('Sarv Inbox/Finance');
+  });
+});
+
+describe('folder strategy, "move" on a server without the MOVE command', () => {
+  // Regression: there a move is COPY and then a delete. Where only the delete is
+  // refused, the command was sent once more at once and the mail was filed twice.
+  it.each(['/', '.'])('files the mail once when the server copies it and refuses the delete (delimiter %s)', async (delimiter) => {
+    const server = await makeServer({ hierarchyDelimiter: delimiter });
+    const finance = `Sarv Inbox${delimiter}Finance`;
+    const strategy = await resolveLabelStrategy(server as any, 'imap.somewhere.test', 'move');
+    await strategy.apply('INBOX', [1], FINANCE);
+    if (delimiter === '.') { // a server that keeps every folder under INBOX lists ours there too
+      const list = server.listMailboxPaths.bind(server);
+      server.listMailboxPaths = async () => (await list()).map((path) => (path === 'INBOX' ? path : `INBOX.${path}`));
+    }
+    server.moveMessages = async (uids, dest) => {
+      await server.copyMessages(uids, dest);
+      throw new IMAPError('NO delete refused', 'MOVE_FAILED');
+    };
+
+    await expect(strategy.apply('INBOX', [2], FINANCE)).rejects.toThrow('delete refused');
+    expect(server.messageCount(finance)).toBe(2); // message 1 and message 2, each once
+    expect(server.messageCount('INBOX')).toBe(1);
   });
 });
 
@@ -681,12 +790,12 @@ describe('native Important remains independent of category label strategies', ()
     expect(server.callCount('moveMessages')).toBe(0);
     expect(server.messageCount('INBOX')).toBe(2);
   });
-  it.each(providers)('never provisions, migrates, or renames Importance folders on $host', async ({ host, options }) => {
+  it.each(providers)('never creates, migrates, or renames Importance folders on $host', async ({ host, options }) => {
     const server = await makeServer(options);
     server.addFolder('Sarv Inbox');
     server.addFolder('Sarv Inbox/Important');
     const strategy = await resolveLabelStrategy(server, host, 'copy');
-    await strategy.ensure(IMPORTANT);
+    await strategy.apply('INBOX', [1], IMPORTANT);
     await strategy.migrate?.(IMPORTANT);
     await strategy.rename(IMPORTANT, { slug: 'important', name: 'Priority' });
     await strategy.rename(FINANCE, IMPORTANT);

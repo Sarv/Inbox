@@ -36,6 +36,8 @@ export interface CatalogItem {
   sourceUrl: string;
   state: 'available' | 'installed' | 'update-available' | 'incompatible';
   installedVersion?: string;
+  /** The installed copy has a file missing: installing this version again puts it right. */
+  incomplete?: boolean;
   incompatibleReason?: string;
 }
 

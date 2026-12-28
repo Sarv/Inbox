@@ -313,12 +313,13 @@ describe('ReputationStage', () => {
   // no opinion, and nothing about it is remembered.
   it('reads a provider that throws as no opinion, and remembers nothing', async () => {
     const cache = memoryCache();
-    const thrower: ReputationProvider = { name: 'broken', lookup: async () => { throw new Error('ECONNRESET'); } };
+    const thrower: ReputationProvider = { name: 'broken', lookup: async () => { throw Object.assign(new Error('read ECONNRESET 10.9.8.7 SENTINEL'), { code: 'ECONNRESET' }); } };
     const stage = new ReputationStage(thrower, cache);
 
     expect(await stage.assess({ ip: SENDER_IP })).toBeNull();
     const result = await stage.lookup({ ips: [], domains: ['x.example'] });
-    expect(result.domains.get('x.example')).toMatchObject({ status: 'unknown', note: 'Lookup failed: ECONNRESET' });
+    // Changed deliberately (1.5.5, CASA 6.2.1): the failure's code, never its text, which can name a host.
+    expect(result.domains.get('x.example')).toEqual({ status: 'unknown', hits: [], note: 'Lookup failed: ECONNRESET' });
     expect(cache.writes).toEqual([]);
   });
 

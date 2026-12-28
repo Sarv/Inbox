@@ -20,6 +20,7 @@ const signature = (over: Partial<PgpSignatureView> = {}): PgpSignatureView => ({
   signerEmails: ['gee@example.org'],
   signerFingerprint: '0123456789ABCDEF0123456789ABCDEF01234567',
   fromMatches: true,
+  signerTrust: 'vouched',
   ...over,
 });
 
@@ -37,6 +38,20 @@ describe('pgpBadge', () => {
       label: 'Signed by another key',
       detail: expect.stringContaining('gee@example.org'),
     });
+  });
+
+  // Breaks (LT-006): a forged mail that brings its own key along is shown as signed by the contact,
+  // or the reader is not told how to find out whose key it is.
+  it.each(['unproven', 'conflicting', undefined] as const)('is never good for a key nobody vouched for (%s)', (signerTrust) => {
+    for (const wasEncrypted of [false, true]) {
+      const badge = pgpBadge(wasEncrypted, signature({ signerTrust }))!;
+      expect(badge.tone).toBe('neutral');
+      expect(badge.label).toBe(wasEncrypted ? 'Encrypted · Signed, unverified' : 'Signed, unverified');
+      expect(badge.detail).toContain('89AB CDEF 0123 4567');
+      expect(badge.detail).toContain('gee@example.org');
+      expect(badge.detail).toContain('Settings → Encryption');
+      expect(badge.detail.includes('not the key you know')).toBe(signerTrust === 'conflicting');
+    }
   });
 
   // Breaks: a tampered message shows no warning.

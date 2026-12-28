@@ -1,7 +1,7 @@
 import type { SMTPConfig } from '@sarvinbox/core';
 import { resolveConnectionSecurity, type ConnectionSecurity } from '@sarvinbox/core/connection-security';
 import { Loader2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { defaultPort } from '../config/email-providers';
 import { useEmailStore } from '../store/email-store';
@@ -19,26 +19,35 @@ interface SmtpConfigFormProps {
 }
 
 /**
- * Collect + VERIFY SMTP (sending) settings. Prefilled from the saved SMTP config
- * or best-effort-derived from IMAP, but always editable — the derived guess is
- * often wrong (host/port/TLS vary per provider). connectSmtp runs the server's
- * verify() step; only on success is the account marked send-ready.
+ * Collect + VERIFY SMTP (sending) settings of the account on screen. One form per
+ * account: when another one is opened meanwhile it starts over with that one's
+ * settings, so nothing typed for the first can be saved for the second.
  */
-export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Continue' }: SmtpConfigFormProps) {
+export function SmtpConfigForm(props: SmtpConfigFormProps) {
+  // The vault key connectSmtp writes under: the active account id, or — when it's
+  // null (legacy / single-account) — the id DERIVED from the IMAP login. The
+  // password field must read the secret under the SAME id, otherwise it looks
+  // under `null` and reports "no saved password" even though one is stored
+  // (that's why the eye showed only "Show password", never the Touch-ID reveal).
+  const accountId = useEmailStore((s) => s.activeAccountId
+    ?? (s.imapConfig ? accountIdFor(s.imapConfig.username, s.imapConfig.host) : null));
+  return <AccountSmtpForm key={accountId} accountId={accountId} {...props} />;
+}
+
+/**
+ * Prefilled from the saved SMTP config or best-effort-derived from IMAP, but
+ * always editable — the derived guess is often wrong (host/port/TLS vary per
+ * provider). connectSmtp runs the server's verify() step; only on success is the
+ * account marked send-ready.
+ */
+function AccountSmtpForm({ accountId, onVerified, onBack, submitLabel = 'Verify & Continue' }: SmtpConfigFormProps & { accountId: string | null }) {
   const imapConfig = useEmailStore((s) => s.imapConfig);
   const smtpConfig = useEmailStore((s) => s.smtpConfig);
   const connectSmtp = useEmailStore((s) => s.connectSmtp);
-  const markSmtpConfigured = useEmailStore((s) => s.markSmtpConfigured);
-  const activeAccountId = useEmailStore((s) => s.activeAccountId);
-  // The vault key connectSmtp writes under: the active account id, or — when it's
-  // null (legacy / single-account) — the id DERIVED from the IMAP login. The
-  // field must read the secret under the SAME id, otherwise it looks under `null`
-  // and reports "no saved password" even though one is stored (that's why the eye
-  // showed only "Show password", never the Touch-ID reveal).
-  const vaultAccountId = activeAccountId
-    ?? (imapConfig ? accountIdFor(imapConfig.username, imapConfig.host) : null);
 
-  const initial = smtpConfig ?? (imapConfig ? deriveSmtpFromImap(imapConfig) : null);
+  // Settings the setup tried without success come before a guess.
+  const draft = useEmailStore((s) => s.accounts.find((account) => account.id === s.activeAccountId)?.smtpDraft);
+  const initial = smtpConfig ?? draft ?? (imapConfig ? deriveSmtpFromImap(imapConfig) : null);
   const isOAuth = imapConfig?.authMethod === 'oauth2' || smtpConfig?.authMethod === 'oauth2';
 
   // Default the SMTP login to the account email (from IMAP); editable so a
@@ -57,9 +66,22 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
   // masked display, keychain check, and Touch-ID reveal). Blank on submit =
   // "keep current" (connectSmtp rehydrates it from the vault).
   const [password, setPassword] = useState('');
+  // Main uses the saved password only for the server it was saved for, so a
+  // blank field means "keep it" while the server is still that one. With no
+  // server on record (sending was removed) nobody here knows which one that was.
+  const [passwordStored, setPasswordStored] = useState(false);
+  const savedHost = smtpConfig?.host ?? '';
+  const otherServer = host.trim().toLowerCase() !== savedHost.trim().toLowerCase();
+  const keepsSaved = passwordStored && !otherServer;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-
+  // A check can outlast its form (closed, or another account opened). It then
+  // closes nothing: the window open by that time is not the one it was started in.
+  const shown = useRef(false);
+  useEffect(() => {
+    shown.current = true;
+    return () => { shown.current = false; };
+  }, []);
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,10 +102,11 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
       };
       // The user asked to verify: this connect (only) may ask about an
       // untrusted certificate, in main's dialog. Not for OAuth: never asks.
-      if (!isOAuth) allowCertificateReview(vaultAccountId, 'smtp');
-      await connectSmtp(config); // verifies via nodemailer transporter.verify()
-      markSmtpConfigured(true);
-      onVerified();
+      if (!isOAuth) allowCertificateReview(accountId, 'smtp');
+      // Verifies via nodemailer transporter.verify(), and marks the account it
+      // was for as set up, whichever one is open by the time it ends.
+      await connectSmtp(config);
+      if (shown.current) onVerified();
     } catch (err) {
       setError((err as Error).message || 'Could not connect to the SMTP server. Check host, port, and credentials.');
     } finally {
@@ -102,10 +125,12 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
             <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="user@example.com" required className={inputCls} />
           </div>
           <VaultPasswordField
-            accountId={vaultAccountId}
+            accountId={accountId}
             kind="smtp"
             value={password}
             onChange={setPassword}
+            onStored={setPasswordStored}
+            savedUnusable={otherServer ? `${savedHost ? `The saved password is for ${savedHost}. ` : ''}Enter the password for this server.` : undefined}
             firstTimeHint="Your SMTP (sending) password can be different from your IMAP password."
           />
         </>
@@ -125,8 +150,9 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
       <ConnectionSecuritySelect
         server="smtp"
         host={host}
+        port={port}
         value={security}
-        onChange={(value, defaultPortFor) => { setSecurity(value); setPort(String(defaultPortFor)); }}
+        onChange={(value, portToShow) => { setSecurity(value); setPort(portToShow); }}
         className={inputCls}
       />
 
@@ -152,7 +178,7 @@ export function SmtpConfigForm({ onVerified, onBack, submitLabel = 'Verify & Con
         )}
         <button
           type="submit"
-          disabled={loading || !host || (!isOAuth && (!username || !password))}
+          disabled={loading || !host || (!isOAuth && (!username || (!password && !keepsSaved)))}
           className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-medium"
         >
           {loading ? (<><Loader2 className="h-4 w-4 animate-spin" /> Verifying…</>) : submitLabel}

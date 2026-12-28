@@ -27,12 +27,24 @@ const RECEIVING_AUTHSERV: ReadonlyMap<string, readonly string[]> = new Map([
 ]);
 
 /**
+ * Microsoft 365 and Outlook.com put their own result on top of every message
+ * they receive, but with no name on it, and rename a sender's
+ * (`Authentication-Results-Original`). So their topmost header is their own.
+ */
+const WRITES_ITS_OWN_ON_TOP: ReadonlySet<string> = new Set(['outlook.office365.com', 'imap-mail.outlook.com']);
+
+const plainHost = (imapHost: string | null | undefined): string => (imapHost ?? '').trim().toLowerCase().replace(/\.$/, '');
+
+/**
  * The authserv-id(s) the provider behind `imapHost` stamps on the mail it
  * receives, or undefined when it is not known — which means "believe the
  * topmost header", never "believe nothing".
  */
 export function receivingAuthserv(imapHost: string | null | undefined): readonly string[] | undefined {
-  if (!imapHost) return undefined;
-  const host = imapHost.trim().toLowerCase().replace(/\.$/, '');
-  return RECEIVING_AUTHSERV.get(host);
+  return RECEIVING_AUTHSERV.get(plainHost(imapHost));
+}
+
+/** Whether the provider behind `imapHost` is known to write the topmost `Authentication-Results` itself, on every message. */
+export function writesTopmostAuthResults(imapHost: string | null | undefined): boolean {
+  return WRITES_ITS_OWN_ON_TOP.has(plainHost(imapHost));
 }

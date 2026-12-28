@@ -7,7 +7,11 @@ import { captureLogs } from '../../../../../../packages/core/src/test-support/lo
 import { AntivirusScanService, AttachmentScanBlockedError, type AntivirusDependencies, type ScannerConfiguration, type ScanSource } from '../../../../electron/services/antivirus-scan-service';
 import { consentFingerprint, type ScannerCapabilities } from '../../../../electron/services/antivirus-transport';
 import { AttachmentOperationProtection, type AttachmentOperationDependencies } from '../../../../electron/services/attachment-download-protection';
+import { scanMessageSource } from '../../../../electron/services/message-source-file';
 import { isTransientScanFailure, SCAN_FAILURE_DOWNLOAD_MESSAGES } from '../../../../src/utils/attachment-scan-failures';
+
+// Only the message save asks for an account's storage; the scan never does.
+vi.mock('../../../../electron/services/account-target', () => ({}));
 
 const services: AntivirusScanService[] = [];
 afterEach(async () => { for (const service of services.splice(0)) await service.dispose(); });
@@ -406,6 +410,44 @@ describe('trusted scan before attachment download', () => {
     await expect(receipt.assertCurrent()).rejects.toThrow(/could not be fully scanned/);
   });
 
+  // Breaks: a message with a logo in its page cannot be saved once a scanner is
+  // set up, a script shown as text goes unscanned, or the text of the mail is
+  // sent to the scanner without its own consent.
+  it('scans the files of a whole message from its own bytes, and none of its words', async () => {
+    const f = fixture();
+    const eml = Buffer.from(['Subject: x', 'Content-Type: multipart/mixed; boundary=B', '',
+      '--B', 'Content-Type: text/html', '', '<p>PRIVATE WORDS</p><img src="cid:logo">',
+      '--B', 'Content-Type: image/png; name="logo.png"', 'Content-Disposition: inline', 'Content-ID: <logo>', '', 'PNG bytes',
+      '--B', 'Content-Type: text/plain; name="update.vbs"', '', 'MsgBox 1', '--B--', ''].join('\r\n'));
+    const sent: string[] = [];
+    const answer = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (url, init) => {
+      if (init?.method === 'PUT') sent.push(Buffer.from(init.body as Uint8Array).toString());
+      return answer(url, init);
+    });
+    const scan = scanMessageSource(eml, (id, message, account, name, options) => f.service.scanAttachmentForDownload(id, message, account, name, options));
+
+    const receipt = await scan('clamav-scan', 'message-b', 'account-b', 'x.eml', { signal: new AbortController().signal, onProgress: () => {} });
+
+    expect(sent).toEqual(['PNG bytes', 'MsgBox 1']);
+    expect(f.sourceRead).not.toHaveBeenCalled(); expect(f.read).not.toHaveBeenCalled();
+    expect(receipt.content).toBe(eml);
+    await receipt.assertCurrent();
+    await f.service.onExtensionDisabled('clamav-scan');
+    await expect(receipt.assertCurrent()).rejects.toThrow(/settings changed/);
+    receipt.dispose();
+    expect(eml.toString()).toContain('PNG bytes'); // the message is not wiped with the copies
+  });
+
+  // Breaks: bytes handed over by the app skip the scanner's size limit or the account's consent.
+  it('holds given bytes to the same limits and consent', async () => {
+    const f = fixture();
+    await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-b', 'big.bin', { content: Buffer.alloc(f.cap.maxItemBytes + 1) }))
+      .rejects.toThrow(SCAN_FAILURE_DOWNLOAD_MESSAGES['too-large']);
+    await expect(f.service.scanAttachmentForDownload('clamav-scan', 'message-b', 'account-a', 'a.bin', { content: Buffer.from('x') })).rejects.toThrow(/not approved/);
+    expect(f.uploaded.size).toBe(0);
+  });
+
   it('reports uploading until the server acknowledges the bytes and never invents scan percentages', async () => {
     const f = fixture(); const onProgress = vi.fn();
     const original = f.request.getMockImplementation()!;
@@ -631,7 +673,7 @@ const download = (f: ReturnType<typeof fixture>, accountId = 'account-b', filena
 // refused sign-in, a dead connection and an unreadable mailbox all look alike and nobody can act on it.
 describe('why a scan before viewing failed', () => {
   it.each([
-    ['the scanner refuses the credential (401)', 'sign-in-rejected', false, /scanner sign-in is no longer valid\. Sign in again in Security → Attachment scanning/,
+    ['the scanner refuses the credential (401)', 'sign-in-rejected', false, /scanner sign-in is no longer valid\. Sign in again in Security → Antivirus/,
       (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(401))],
     ['the scanner refuses the request under its policy (403)', 'forbidden-by-policy', false, /operator’s policy refused this request/,
       (f: ReturnType<typeof fixture>) => failRequest(f, capabilitiesCall, status(403))],

@@ -1,22 +1,31 @@
 import { CalendarDays, ChevronLeft, ChevronRight, Clock3, Loader2, Menu, Plus, Settings2, Upload, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 
+import { OWN_KEYS } from '../../hooks/useEscapeOutsidePanel';
+import { leaveForms } from '../../hooks/useUnsavedText';
 import type { LocalCalendar, LocalCalendarOccurrence, LocalCalendarOpenEvent, LocalCalendarPreferences, LocalCalendarRange, LocalCalendarSnapshot } from '../../types/local-calendar';
-import { dateInTimeZone } from '../../utils/local-calendar';
+import { dateInTimeZone, dateRange } from '../../utils/local-calendar';
 import { trapDialogTab } from '../../utils/modal-focus';
+import { currentTimeZoneName } from '../../utils/time-zone-names';
 
-import { dateLabel, moveDate, viewDates, viewRange, type CalendarView } from './calendar-view';
+import { newEventStart } from './calendar-new-event';
+import { dateLabel, eventSource, moveDate, viewDates, viewRange, type CalendarView } from './calendar-view';
+import { CalendarEventDetails } from './CalendarEventDetails';
 import { CalendarEventEditor } from './CalendarEventEditor';
 import { CalendarMiniMonth } from './CalendarMiniMonth';
 import { CalendarSettings, type CalendarSettingsSection } from './CalendarSettings';
 import { CalendarViews } from './CalendarViews';
 import './calendar.css';
 
-interface CalendarProps { initialEvent?: LocalCalendarOpenEvent | null; onEventOpened?: (event: LocalCalendarOpenEvent) => void }
+interface CalendarProps {
+  initialEvent?: LocalCalendarOpenEvent | null; onEventOpened?: (event: LocalCalendarOpenEvent) => void;
+  /** Opened by the link in Settings: show the preferences once they are loaded. */
+  openPreferences?: boolean; onPreferencesOpened?: () => void;
+}
 const browserTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const defaultPreferences = (timeZone: string): LocalCalendarPreferences => ({ timeZone, workingDays: [1, 2, 3, 4, 5], workingStart: '09:00', workingEnd: '17:00', durationMinutes: 30, bufferBeforeMinutes: 0, bufferAfterMinutes: 0, minimumNoticeMinutes: 0, slotIntervalMinutes: 15 });
 
-export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
+export function Calendar({ initialEvent, onEventOpened, openPreferences, onPreferencesOpened }: CalendarProps) {
   const [timeZone, setTimeZone] = useState(browserTimeZone);
   const [date, setDate] = useState(() => dateInTimeZone(Date.now(), browserTimeZone()));
   const [view, setView] = useState<CalendarView>('month');
@@ -26,6 +35,8 @@ export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [narrow, setNarrow] = useState(() => window.innerWidth < 980);
   const [eventEditor, setEventEditor] = useState<{ date: string; startMinute?: number; allDay?: boolean; occurrence?: LocalCalendarOccurrence } | null>(null);
+  // An event is read first; the editor opens over it.
+  const [details, setDetails] = useState<LocalCalendarOccurrence | null>(null);
   const [snapshotRange, setSnapshotRange] = useState<LocalCalendarRange | null>(null);
   const [settings, setSettings] = useState<{ section: CalendarSettingsSection; calendar?: LocalCalendar } | null>(null);
   const [calendarBusy, setCalendarBusy] = useState<string | null>(null);
@@ -40,6 +51,8 @@ export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
   const sidebarToggle = useRef<HTMLButtonElement>(null);
   const closeSidebar = useCallback(() => { setSidebarOpen(false); sidebarToggle.current?.focus(); }, []);
   const range = viewRange(view, date, timeZone);
+  // The keys named on the buttons work from the start: the focus was still on the button that opened the calendar.
+  useEffect(() => { if (!document.activeElement?.closest(OWN_KEYS)) container.current?.focus({ preventScroll: true }); }, []);
   const rangeKey = `${range.startMs}:${range.endMs}`;
   const preferences = snapshot?.preferences ?? defaultPreferences(timeZone);
 
@@ -81,24 +94,36 @@ export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
       unsubscribe?.();
     };
   }, [load]);
+  // An answer still in the Outbox can be sent, given up on or discarded there while the calendar is open.
+  const answerInOutbox = Object.values(snapshot?.sources ?? {}).some(source => source.unsentResponse);
   useEffect(() => {
-    const unsubscribe = window.electronAPI?.calendar?.onOpenEvent(event => { setPendingEvent(event); setEventEditor(null); setEventLinkError(null); setDate(dateInTimeZone(event.startMs, timeZone)); });
+    if (!answerInOutbox) return undefined;
+    return window.electronAPI?.outbox?.onChanged?.(() => void load());
+  }, [answerInOutbox, load]);
+  // An event opened from outside (a reminder, the Inbox Agent) takes the place of the one on screen, and of a form being filled in.
+  const showLinked = useEffectEvent((event: LocalCalendarOpenEvent) => leaveForms(
+    () => { setPendingEvent(event); setEventEditor(null); setDetails(null); setEventLinkError(null); setDate(dateInTimeZone(event.startMs, timeZone)); },
+    () => onEventOpened?.(event),
+  ));
+  useEffect(() => {
+    const unsubscribe = window.electronAPI?.calendar?.onOpenEvent(event => showLinked(event));
     return () => unsubscribe?.();
-  }, [timeZone]);
-  useEffect(() => {
-    if (initialEvent) { setPendingEvent(initialEvent); setEventEditor(null); setEventLinkError(null); setDate(dateInTimeZone(initialEvent.startMs, timeZone)); }
-  }, [initialEvent, timeZone]);
+  }, []);
+  useEffect(() => { if (initialEvent) showLinked(initialEvent); }, [initialEvent]);
   useEffect(() => {
     if (!pendingEvent || loading || !snapshot || loadedRange.current !== rangeKey) return;
     const occurrence = snapshot.occurrences.find(item => (item.eventId === pendingEvent.eventId || item.event.id === pendingEvent.eventId || item.event.parentEventId === pendingEvent.eventId)
       && item.startMs === pendingEvent.startMs && (!pendingEvent.occurrenceId || item.occurrenceId === pendingEvent.occurrenceId));
     if (occurrence) {
       const eventDate = dateInTimeZone(occurrence.startMs, occurrence.event.allDay ? occurrence.event.timeZone : timeZone);
-      setDate(eventDate); setEventEditor({ date: eventDate, occurrence }); setPendingEvent(null); onEventOpened?.(pendingEvent);
+      setDate(eventDate); setDetails(occurrence); setPendingEvent(null); onEventOpened?.(pendingEvent);
     } else { setEventLinkError('This event is no longer available.'); setPendingEvent(null); onEventOpened?.(pendingEvent); }
   }, [pendingEvent, loading, snapshot, rangeKey, timeZone, onEventOpened]);
+  useEffect(() => {
+    if (openPreferences && snapshot) { setSettings({ section: 'preferences' }); onPreferencesOpened?.(); }
+  }, [openPreferences, snapshot, onPreferencesOpened]);
 
-  const saved = () => { setEventEditor(null); setSettings(null); void load(); };
+  const saved = () => { setEventEditor(null); setDetails(null); setSettings(null); void load(); };
   const toggleCalendar = async (calendar: LocalCalendar, visible: boolean) => {
     if (calendarBusy) return;
     setCalendarBusy(calendar.id); setError(null);
@@ -109,8 +134,17 @@ export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
     } catch (cause) { if (mounted.current) setError(cause instanceof Error ? cause.message : 'Could not change calendar visibility.'); }
     finally { if (mounted.current) setCalendarBusy(null); }
   };
-  const createEvent = (day: string, startMinute?: number, allDay?: boolean) => { setEventEditor({ date: day, startMinute, allDay }); setSidebarOpen(false); };
   const calendars = snapshot?.calendars ?? [];
+  const createEvent = (day: string, startMinute?: number, allDay?: boolean) => {
+    setEventEditor(startMinute !== undefined || allDay ? { date: day, startMinute, allDay } : newEventStart(day, { nowMs: Date.now(), preferences, calendars, occurrences: snapshot?.occurrences ?? [] }));
+    setSidebarOpen(false);
+  };
+  // The event as it is now: it may be changed or deleted while the user reads it.
+  const shownDetails = details && (snapshot?.occurrences.find(item => item.occurrenceId === details.occurrenceId)
+    ?? snapshot?.occurrences.find(item => !item.event.recurrence && item.event.id === details.event.id));
+  // For the keyboard shortcut, whose listener outlives a render.
+  const createLatest = useRef(createEvent);
+  createLatest.current = createEvent;
   const today = dateInTimeZone(Date.now(), timeZone);
   const hasCanvas = !!snapshot && !!snapshotRange && snapshotRange.startMs <= range.startMs && snapshotRange.endMs >= range.endMs;
   const title = (() => {
@@ -118,30 +152,27 @@ export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
     if (view === 'week') {
       const days = viewDates('week', date);
       const first = days[0]!; const last = days[6]!;
-      // Available in the supported Electron/Node runtimes; this project's
-      // older Intl type library does not declare formatRange yet.
-      const format = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) as Intl.DateTimeFormat & { formatRange(start: Date, end: Date): string };
-      return format.formatRange(new Date(`${first}T12:00:00Z`), new Date(`${last}T12:00:00Z`));
+      return dateRange(Date.parse(`${first}T12:00:00Z`), Date.parse(`${last}T12:00:00Z`), { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
     }
     return dateLabel(date, { month: 'long', year: 'numeric' });
   })();
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || eventEditor || settings) return;
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || eventEditor || details || settings) return;
       const target = event.target;
-      if (target instanceof Element && (target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]') || (target !== document.body && !container.current?.contains(target)))) return;
+      if (target instanceof Element && (target.closest(OWN_KEYS) || (target !== document.body && !container.current?.contains(target)))) return;
       const views: Record<string, CalendarView> = { d: 'day', w: 'week', m: 'month', a: 'agenda' };
       const key = event.key.toLowerCase();
       if (views[key]) { event.preventDefault(); setView(views[key]); }
       else if (key === 't') { event.preventDefault(); setDate(dateInTimeZone(Date.now(), timeZone)); }
-      else if (key === 'n' && !loading && calendars.length) { event.preventDefault(); setEventEditor({ date }); setSidebarOpen(false); }
+      else if (key === 'n' && !loading && calendars.length) { event.preventDefault(); createLatest.current(date); }
       else if (key === 'arrowleft' || key === 'arrowright') { event.preventDefault(); setDate(current => moveDate(view, current, key === 'arrowleft' ? -1 : 1)); }
       else if (key === 'escape') closeSidebar();
     };
     document.addEventListener('keydown', keydown);
     return () => document.removeEventListener('keydown', keydown);
-  }, [view, date, timeZone, eventEditor, settings, loading, calendars.length, closeSidebar]);
-  return <section ref={container} aria-label="Calendar" className="calendar-workspace relative flex h-full min-h-0 w-full min-w-0 overflow-hidden">
+  }, [view, date, timeZone, eventEditor, details, settings, loading, calendars.length, closeSidebar]);
+  return <section ref={container} tabIndex={-1} aria-label="Calendar" className="calendar-workspace relative outline-none flex h-full min-h-0 w-full min-w-0 overflow-hidden">
     {narrow && sidebarOpen && <button type="button" tabIndex={-1} aria-label="Close calendar navigation" className="calendar-mobile-backdrop" onClick={closeSidebar} />}
     <nav ref={sidebar} aria-label="Local calendars" role={narrow && sidebarOpen ? 'dialog' : undefined} aria-modal={narrow && sidebarOpen ? true : undefined} onKeyDown={event => { if (!narrow || !sidebarOpen) return; trapDialogTab(event, event.currentTarget); if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeSidebar(); } }} className={`calendar-sidebar shrink-0 ${narrow ? sidebarOpen ? 'absolute inset-y-0 left-0 z-20 flex shadow-xl' : 'hidden' : 'flex'}`}>
       <div className="calendar-sidebar-heading"><span><CalendarDays size={20} strokeWidth={1.7} />Calendar</span>{narrow && <button type="button" aria-label="Close calendar sidebar" onClick={closeSidebar} className="calendar-icon-button"><X size={17} /></button>}</div>
@@ -158,7 +189,7 @@ export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="calendar-toolbar">
         {narrow && <button ref={sidebarToggle} type="button" aria-label="Show calendar sidebar" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(open => !open)} className="calendar-icon-button"><Menu size={19} /></button>}
-        <div className="calendar-toolbar-title"><h1>{title}</h1><button type="button" onClick={() => setSettings({ section: 'preferences' })} title="Change calendar time zone"><Clock3 size={11} />{timeZone}</button></div>
+        <div className="calendar-toolbar-title"><h1>{title}</h1><button type="button" onClick={() => setSettings({ section: 'preferences' })} title="Change calendar time zone"><Clock3 size={11} />{currentTimeZoneName(timeZone)}</button></div>
         <div className="calendar-period-nav"><button type="button" onClick={() => setDate(today)} title="Go to today (T)" className="calendar-today-button">Today</button><button type="button" aria-label="Previous calendar period" title="Previous period (←)" onClick={() => setDate(current => moveDate(view, current, -1))} className="calendar-icon-button"><ChevronLeft size={18} /></button><button type="button" aria-label="Next calendar period" title="Next period (→)" onClick={() => setDate(current => moveDate(view, current, 1))} className="calendar-icon-button"><ChevronRight size={18} /></button></div>
         <div role="group" aria-label="Calendar view" className="calendar-view-switch">{(['day', 'week', 'month', 'agenda'] as const).map(mode => <button key={mode} type="button" aria-pressed={view === mode} title={`${mode.charAt(0).toUpperCase()}${mode.slice(1)} view (${mode.charAt(0).toUpperCase()})`} onClick={() => setView(mode)}>{mode.charAt(0).toUpperCase()}{mode.slice(1)}</button>)}</div>
         <input type="date" aria-label="Calendar date" title="Jump to date" value={date} onChange={change => { if (change.target.value) setDate(change.target.value); }} className="calendar-date-control" />
@@ -168,10 +199,11 @@ export function Calendar({ initialEvent, onEventOpened }: CalendarProps) {
       {error && <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-4 py-3 text-sm text-destructive"><p>{error}</p><button type="button" onClick={() => void load()} className="font-medium underline">Try again</button></div>}
       <div className="relative min-h-0 flex-1" aria-busy={loading}>
         {loading && hasCanvas && <div role="status" aria-label="Updating calendar" className="calendar-updating" />}
-        {loading && !hasCanvas ? <p role="status" className="calendar-loading"><Loader2 size={16} className="animate-spin" />Loading calendar…</p> : !error && snapshot ? <CalendarViews view={view} date={date} timeZone={timeZone} calendars={calendars} occurrences={snapshot.occurrences} onOpen={occurrence => setEventEditor({ date: dateInTimeZone(occurrence.startMs, timeZone), occurrence })} onCreate={createEvent} onDateSelect={day => { setDate(day); setView('day'); }} /> : null}
+        {loading && !hasCanvas ? <p role="status" className="calendar-loading"><Loader2 size={16} className="animate-spin" />Loading calendar…</p> : !error && snapshot ? <CalendarViews view={view} date={date} timeZone={timeZone} calendars={calendars} occurrences={snapshot.occurrences} sources={snapshot.sources} onOpen={setDetails} onCreate={createEvent} onDateSelect={day => { setDate(day); setView('day'); }} /> : null}
       </div>
     </div>
-    {eventEditor && <CalendarEventEditor key={eventEditor.occurrence?.occurrenceId ?? `new:${eventEditor.date}:${eventEditor.startMinute ?? 'default'}:${!!eventEditor.allDay}`} calendars={calendars} preferences={preferences} date={eventEditor.date} startMinute={eventEditor.startMinute} initialAllDay={eventEditor.allDay} occurrence={eventEditor.occurrence} onClose={() => setEventEditor(null)} onSaved={saved} />}
+    {details && <CalendarEventDetails key={`details:${details.occurrenceId}`} occurrence={shownDetails ?? details} outdated={!shownDetails} calendar={calendars.find(calendar => calendar.id === (shownDetails ?? details).event.calendarId)} timeZone={timeZone} source={eventSource(shownDetails ?? details, snapshot?.sources)} covered={!!eventEditor} onEdit={() => shownDetails && setEventEditor({ date: dateInTimeZone(shownDetails.startMs, timeZone), occurrence: shownDetails })} onClose={() => setDetails(null)} />}
+    {eventEditor && <CalendarEventEditor key={eventEditor.occurrence?.occurrenceId ?? `new:${eventEditor.date}:${eventEditor.startMinute ?? 'default'}:${!!eventEditor.allDay}`} calendars={calendars} preferences={preferences} date={eventEditor.date} startMinute={eventEditor.startMinute} initialAllDay={eventEditor.allDay} occurrence={eventEditor.occurrence} source={eventEditor.occurrence && eventSource(eventEditor.occurrence, snapshot?.sources)} onClose={() => setEventEditor(null)} onSaved={saved} />}
     {settings && <CalendarSettings key={`${settings.section}:${settings.calendar?.id ?? 'new'}`} section={settings.section} calendar={settings.calendar} calendars={calendars} preferences={preferences} onClose={() => setSettings(null)} onSaved={saved} />}
   </section>;
 }

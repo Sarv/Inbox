@@ -1,4 +1,7 @@
+import { useState } from 'react';
+
 import { useEmailStore } from '../store/email-store';
+import { listsAllInboxes } from '../store/inbox-scope';
 import type { StoredAccount } from '../store/types';
 
 interface SendingAccountInput {
@@ -38,12 +41,18 @@ export function resolveInlineSendingAccount(input: SendingAccountInput): {
   return { accountId, fromAccount, sendingEmail };
 }
 
-/** {@link resolveInlineSendingAccount} over the live store. */
+/**
+ * {@link resolveInlineSendingAccount} over the live store, with the account
+ * fixed when the composer opens. Without that a reply in the ordinary inbox
+ * named no account ("the active one"), and switching account closed it with its
+ * text saved into, or sent from, the mailbox switched to.
+ */
 export function useInlineSendingAccount(email: { accountId?: string } | null | undefined) {
   const accounts = useEmailStore((s) => s.accounts);
   const activeAccountId = useEmailStore((s) => s.activeAccountId);
   const viewAccountId = useEmailStore((s) => s.viewAccountId);
-  const isUnifiedView = useEmailStore((s) => s.selectedVirtualFolder === 'virtual-unified');
+  const isUnifiedView = useEmailStore(listsAllInboxes);
+  const [openedAccountId] = useState(() => viewAccountId ?? activeAccountId);
   return {
     accounts,
     activeAccountId,
@@ -51,7 +60,7 @@ export function useInlineSendingAccount(email: { accountId?: string } | null | u
     isUnifiedView,
     ...resolveInlineSendingAccount({
       emailAccountId: email?.accountId,
-      viewAccountId,
+      viewAccountId: openedAccountId,
       activeAccountId,
       isUnifiedView,
       accounts,

@@ -3,8 +3,11 @@
  * tone decision is tested without a DOM.
  *
  * The one rule that matters: a green "signed" is only ever shown for a valid
- * signature by a key that names the From address. A good signature by some
- * other key is real but proves nothing about the sender, so it reads neutral.
+ * signature by a key that names the From address AND that somebody vouched for
+ * (`signerTrust`): imported or confirmed by the user, from a key directory, or
+ * from a mail the sender's domain vouched for. A good signature by some other
+ * key, or by a key that only an unproven mail brought along, is real but proves
+ * nothing about the sender, so it reads neutral.
  */
 import type { PgpSignatureView, PgpViewResult } from '../../../electron/services/pgp-reader';
 
@@ -28,6 +31,24 @@ export const shortFingerprint = (fingerprint?: string): string => {
 const signerOf = (signature: PgpSignatureView): string =>
   signature.signerEmails?.[0] ?? (signature.signerFingerprint ? `key ${shortFingerprint(signature.signerFingerprint)}` : 'an unknown key');
 
+/** Where the user confirms a key, for the two lines below. */
+const CONFIRM_KEY = 'Compare the key with them, then confirm it in Settings → Encryption.';
+
+/** A valid signature that names From, by how far the key itself can be believed. */
+function signedByFrom(signature: PgpSignatureView, join: (part: string) => string): PgpBadge {
+  if (signature.signerTrust === 'vouched') {
+    return { tone: 'good', label: join('Signed'), detail: `Signed by ${signerOf(signature)}. The message has not been changed since.` };
+  }
+  const key = shortFingerprint(signature.signerFingerprint);
+  return {
+    tone: 'neutral',
+    label: join('Signed, unverified'),
+    detail: signature.signerTrust === 'conflicting'
+      ? `Signed with the key ${key}. This is not the key you know for ${signerOf(signature)}, and nothing confirms that it is theirs. ${CONFIRM_KEY}`
+      : `Signed with the key ${key}, which came with a mail. Nothing confirms that it belongs to ${signerOf(signature)}. ${CONFIRM_KEY}`,
+  };
+}
+
 /** The badge for an opened message. Null when there is nothing to say (plain, unsigned). */
 export function pgpBadge(wasEncrypted: boolean, signature: PgpSignatureView): PgpBadge | null {
   const lock = wasEncrypted ? 'Encrypted' : null;
@@ -35,7 +56,7 @@ export function pgpBadge(wasEncrypted: boolean, signature: PgpSignatureView): Pg
   switch (signature.status) {
     case 'valid':
       return signature.fromMatches
-        ? { tone: 'good', label: join('Signed'), detail: `Signed by ${signerOf(signature)}. The message has not been changed since.` }
+        ? signedByFrom(signature, join)
         : {
             tone: 'neutral',
             label: join('Signed by another key'),

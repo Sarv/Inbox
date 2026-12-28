@@ -28,6 +28,11 @@ const available: AvailablePanel = {
 };
 
 const panelRequest = vi.fn();
+const failures = new Set<(payload: { extensionId: string }) => void>();
+const onPanelFailed = (listener: (payload: { extensionId: string }) => void) => {
+  failures.add(listener);
+  return () => failures.delete(listener);
+};
 let mounted: ReturnType<typeof render> | null = null;
 
 beforeEach(() => {
@@ -41,7 +46,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   panelRequest.mockReset().mockResolvedValue({ requestId: 'r1', ok: true, value: 'stored' });
   (window as unknown as Record<string, unknown>).electronAPI = {
-    extensions: { panelRequest },
+    extensions: { panelRequest, onPanelFailed },
   };
 });
 
@@ -75,6 +80,21 @@ async function deliver(source: unknown, data: unknown) {
 }
 
 describe('ExtensionPanelFrame', () => {
+  // Breaks (LT-015): a panel that did not load is an empty area that says nothing; or one
+  // extension's failure takes another's panel away; or a new page keeps the old message.
+  it('says so when its page did not load', () => {
+    const { frame } = mountFrame();
+    act(() => { for (const listener of failures) listener({ extensionId: 'com.example.other' }); });
+    expect(mounted!.find('iframe')).toBe(frame);
+    act(() => { for (const listener of failures) listener({ extensionId: 'com.example.notes' }); });
+    expect(mounted!.find('iframe')).toBeNull();
+    expect(mounted!.find('[role="alert"]')?.textContent).toContain('install Notes again under Extensions');
+    mounted!.rerender(<ExtensionPanelFrame available={{ ...available, url: 'sarv-extension://com.example.notes/other.html' }} />);
+    expect(mounted!.find('iframe')).not.toBeNull();
+    mounted!.unmount();
+    expect(failures.size).toBe(0);
+  });
+
   // A request from anything but this panel's own frame must not be attributed
   // to the extension: origin is "null" for a sandboxed frame, so the window
   // identity is the only check standing between the app and a forged request.

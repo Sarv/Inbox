@@ -1,23 +1,30 @@
 import type { SendFollowUpRequest } from '@sarvinbox/core';
-import { Bell, BellDot, ChevronDown, Loader2, Lock, Paperclip, PenLine, Send, Trash2, Wand2, BellRing } from 'lucide-react';
+import { Bell, BellDot, ChevronDown, Loader2, Lock, MailCheck, Paperclip, PenLine, Send, Trash2, Wand2 } from 'lucide-react';
 import { useCallback, useRef, useState } from 'react';
 
+import { MOD_KEY } from '../config/keyboard-shortcuts';
 import { useClickAway } from '../hooks/useClickAway';
+import { useEscapeToClose } from '../hooks/useEscapeToClose';
 import type { PgpComposeControls } from '../hooks/usePgpCompose';
 import { useSendLaterDraft } from '../hooks/useSendLaterDrafts';
 import { describeFollowUp } from '../utils/follow-up-presets';
 import { encryptToggleText, signToggleText } from '../utils/pgp-compose';
+import type { SendProblem } from '../utils/send-check';
 
 import { FollowUpDropdown } from './FollowUpDropdown';
 import { SendLaterDropdown } from './SendLaterDropdown';
-import { Tooltip } from './Tooltip';
+import { IconButton, Tooltip } from './Tooltip';
+
 export interface ComposeToolbarProps {
     sending: boolean;
     /** Original forward files are still loading, or need a retry. */
     sendBlocked?: boolean;
     hasAIProvider: boolean;
     plainBody: string;
-    hasRecipients: boolean;
+    /** Why the message cannot be sent as it is (send-check.ts); null when it can. */
+    sendProblem: SendProblem | null;
+    /** Send was asked for all the same: the reason is shown over the buttons. */
+    showSendProblem?: boolean;
     onSend: () => void;
     /** Schedule the message instead of sending it now; UTC epoch SECONDS.
      *  Omitted (inline reply/forward) hides the Send-later affordance. */
@@ -29,7 +36,6 @@ export interface ComposeToolbarProps {
      *  spinner on the bin and blocks repeat clicks. */
     discarding?: boolean;
     isInline?: boolean;
-    isForward?: boolean;
     /** Read-receipt (MDN) toggle. Only rendered when a handler is provided. */
     readReceipt?: boolean;
     onToggleReadReceipt?: () => void;
@@ -40,15 +46,13 @@ export interface ComposeToolbarProps {
     pgp?: PgpComposeControls;
 }
 
-// OS specific modifier key for tooltips
-const MOD_KEY = navigator.platform.toLowerCase().includes('mac') ? '⌘' : 'Ctrl';
-
 export function ComposeToolbar({
     sending,
     sendBlocked = false,
     hasAIProvider,
     plainBody,
-    hasRecipients,
+    sendProblem,
+    showSendProblem = false,
     onSend,
     onSendLater,
     onAttach,
@@ -56,7 +60,6 @@ export function ComposeToolbar({
     onDiscard,
     discarding = false,
     isInline = false,
-    isForward = false,
     readReceipt = false,
     onToggleReadReceipt,
     followUp = null,
@@ -73,6 +76,8 @@ export function ComposeToolbar({
 
     // Click-away, so the menu can't be left open behind the composer.
     useClickAway(sendLaterRef, showSendLater, closeSendLater);
+    // Escape closes the menu, not the message behind it.
+    useEscapeToClose(showSendLater, closeSendLater);
 
     const [showFollowUp, setShowFollowUp] = useState(false);
     // Its own draft, so a half-typed reminder date never shows up as a delivery time.
@@ -80,19 +85,30 @@ export function ComposeToolbar({
     const followUpRef = useRef<HTMLDivElement>(null);
     const closeFollowUp = useCallback(() => setShowFollowUp(false), []);
     useClickAway(followUpRef, showFollowUp, closeFollowUp);
+    useEscapeToClose(showFollowUp, closeFollowUp);
     const followUpSummary = describeFollowUp(followUp);
 
-    const sendDisabled = sending || sendBlocked || (!isForward && !plainBody.trim()) || !hasRecipients;
+    // Off, and the tooltip says why. With a wrong address Send stays on: pressed, it says which.
+    const offReason = sendProblem && !sendProblem.wrong ? sendProblem.text : null;
+    const sendDisabled = sending || sendBlocked || offReason !== null;
+    // The line over the buttons says what is wrong: a tooltip would lie on its first words.
+    const problemShown = showSendProblem && sendProblem !== null;
 
     return (
-        <div className={`flex items-center justify-between px-3 py-2 border-t border-border ${isInline ? 'bg-muted/30' : 'bg-muted/50'}`}>
+        <div className={`flex-shrink-0 border-t border-border ${isInline ? 'bg-muted/30' : 'bg-muted/50'}`}>
+        {problemShown && (
+            <p role="alert" className="px-3 pt-2 text-xs text-red-600 dark:text-red-400 break-words">{sendProblem.text}</p>
+        )}
+        <div className="flex items-center justify-between px-3 py-2">
             <div className="flex items-center gap-2">
                 <div className="flex items-stretch" ref={sendLaterRef}>
-                    <Tooltip content="Send" shortcut={`${MOD_KEY}+Enter`} position="top">
+                    {/* A button that is off gets no pointer: the tooltip around it does, and says the reason. */}
+                    <Tooltip content={offReason ?? 'Send'} shortcut={offReason ? undefined : `${MOD_KEY}+Enter`} position="top" hidden={problemShown}>
                         <button
+                            type="button"
                             onClick={onSend}
                             disabled={sendDisabled}
-                            className={`flex items-center gap-2 px-4 py-1.5 bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium ${onSendLater ? 'rounded-l-md' : 'rounded-md'}`}
+                            className={`disabled:pointer-events-none flex items-center gap-2 px-4 py-1.5 bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium ${onSendLater ? 'rounded-l-md' : 'rounded-md'}`}
                         >
                             <Send className="h-4 w-4" />
                             {sending ? 'Sending...' : 'Send'}
@@ -102,13 +118,13 @@ export function ComposeToolbar({
                     {onSendLater && (
                         <div className="relative flex">
                             {/* Icon-only control: tooltip + aria-label, 40ms so it reads as instant. */}
-                            <Tooltip content="Send later" position="top" delayMs={40} hidden={showSendLater}>
+                            <Tooltip content={offReason ?? 'Send later'} position="top" delayMs={40} hidden={showSendLater || problemShown}>
                                 <button
                                     onClick={() => setShowSendLater((open) => !open)}
                                     disabled={sendDisabled}
                                     aria-label="Send later"
                                     aria-expanded={showSendLater}
-                                    className="flex items-center px-1.5 rounded-r-md bg-primary text-primary-foreground hover:bg-primary/90 border-l border-primary-foreground/20 disabled:opacity-50 disabled:cursor-not-allowed"
+                                    className="disabled:pointer-events-none flex items-center px-1.5 rounded-r-md bg-primary text-primary-foreground hover:bg-primary/90 border-l border-primary-foreground/20 disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
                                     <ChevronDown className="h-4 w-4" />
                                 </button>
@@ -154,8 +170,10 @@ export function ComposeToolbar({
                 {pgp?.state.available && <PgpToggles pgp={pgp} />}
 
                 {hasAIProvider && (
-                    <Tooltip content="Polish with AI" position="top">
+                    <Tooltip content="Polish with AI" position="top" delayMs={40}>
                         <button
+                            type="button"
+                            aria-label="Polish with AI"
                             onClick={onPolish}
                             disabled={!plainBody.trim()}
                             className="p-1.5 hover:bg-accent rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed group relative"
@@ -169,38 +187,38 @@ export function ComposeToolbar({
 
             <div className="flex items-center gap-2">
                 {onToggleReadReceipt && (
-                    <Tooltip content={readReceipt ? 'Read receipt requested' : 'Request read receipt'} position="top">
-                        <button
-                            onClick={onToggleReadReceipt}
-                            aria-pressed={readReceipt}
-                            className={`p-1.5 rounded-md transition-colors ${readReceipt ? 'bg-primary/15 text-primary' : 'hover:bg-accent text-muted-foreground'}`}
-                        >
-                            <BellRing className="h-4 w-4" />
-                        </button>
-                    </Tooltip>
+                    <IconButton
+                        tooltip={readReceipt ? 'Read receipt requested' : 'Request read receipt'}
+                        // Not another bell: the reminder beside Send has that.
+                        icon={<MailCheck className="h-4 w-4" />}
+                        pressed={readReceipt}
+                        size="sm"
+                        variant="bare"
+                        className={toggleClass(readReceipt)}
+                        onClick={onToggleReadReceipt}
+                    />
                 )}
 
-                <Tooltip content="Attach files" position="top">
-                    <button
-                        onClick={onAttach}
-                        className="p-1.5 hover:bg-accent rounded-md transition-colors"
-                    >
-                        <Paperclip className="h-4 w-4 text-muted-foreground" />
-                    </button>
-                </Tooltip>
+                <IconButton
+                    tooltip="Attach files"
+                    icon={<Paperclip className="h-4 w-4 text-muted-foreground" />}
+                    size="sm"
+                    onClick={onAttach}
+                />
 
-                <Tooltip content={discarding ? "Discarding…" : (isInline ? "Discard drafting" : "Discard message")} position="top">
-                    <button
-                        onClick={onDiscard}
-                        disabled={discarding}
-                        className="p-1.5 hover:bg-destructive/10 rounded-md transition-colors group disabled:cursor-not-allowed"
-                    >
-                        {discarding
-                            ? <Loader2 className="h-4 w-4 text-destructive animate-spin" />
-                            : <Trash2 className="h-4 w-4 text-muted-foreground group-hover:text-destructive transition-colors" />}
-                    </button>
-                </Tooltip>
+                <IconButton
+                    tooltip={discarding ? 'Discarding…' : 'Discard message'}
+                    icon={discarding
+                        ? <Loader2 className="h-4 w-4 text-destructive animate-spin" />
+                        : <Trash2 className="h-4 w-4 text-muted-foreground group-hover:text-destructive transition-colors" />}
+                    disabled={discarding}
+                    size="sm"
+                    variant="bare"
+                    className="hover:bg-destructive/10 rounded-md transition-colors group disabled:cursor-not-allowed"
+                    onClick={onDiscard}
+                />
             </div>
+        </div>
         </div>
     );
 }

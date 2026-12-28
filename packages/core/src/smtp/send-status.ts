@@ -20,8 +20,38 @@ export interface SendRowLike {
   /** UTC epoch SECONDS before which the drain must not touch this row. */
   nextRetryAt?: number | null;
   retryCount?: number;
+  /** What the last attempt left behind; set, the send has been attempted. */
+  lastError?: string | null;
   /** True once SMTP accepted the message — it is with the server for good. */
   smtpAccepted?: boolean;
+}
+
+/**
+ * The row's status from the moment the server has the whole message until its
+ * answer has come. Written in that moment, so an app that ends in it still knows
+ * at the next start that this message may have been delivered: it is never sent
+ * again by itself, where a send stopped any earlier ('executing') is.
+ */
+export const HANDED_OVER_STATUS = 'handed_over';
+
+/** Whether this send is being transmitted right now: too late to change it, or to take it back. */
+export function isBeingSent(send: Pick<SendRowLike, 'status'>): boolean {
+  return send.status === 'executing' || send.status === HANDED_OVER_STATUS;
+}
+
+/**
+ * What an Outbox row says for a message the server has got and never answered
+ * for: the connection broke, or the app ended, in that moment. Also how such a
+ * row is known again ({@link mayHaveBeenSent}), so change it only with that.
+ */
+export const SEND_MAYBE_SENT_MESSAGE = 'This message may already have been sent: the mail server got it but did not confirm it. Retry sends it again. Discard only removes it from the Outbox.';
+
+/**
+ * Whether this failed send may have reached its recipients. Only the user may
+ * send it again, and only one at a time: they can look in Sent, or ask.
+ */
+export function mayHaveBeenSent(send: Pick<SendRowLike, 'status' | 'lastError'>): boolean {
+  return send.status === 'failed' && !!send.lastError?.startsWith(SEND_MAYBE_SENT_MESSAGE);
 }
 
 export type SendKind =
@@ -49,17 +79,17 @@ export function classifySend(send: SendRowLike, nowSeconds: number): SendKind {
   // and tells the user a message they have already received hasn't gone out.
   if (send.smtpAccepted || send.status === 'append_pending') return 'sent';
   if (send.status === 'failed') return 'failed';
-  // 'executing' = the drain has it mid-transmission; too late to change.
-  if (send.status === 'executing') return 'sending';
+  if (isBeingSent(send)) return 'sending';
 
   const waitsUntil = send.nextRetryAt ?? null;
   if (waitsUntil === null || waitsUntil <= nowSeconds) return 'queued';
 
   // A scheduled send that has started retrying is no longer "scheduled": its
   // delivery time passed and the wait is now the backoff. clearSendHold drops
-  // scheduled_at at release for exactly this reason; the retry check is the
-  // belt to that braces, for rows written before it did.
-  return send.scheduledAt != null && !send.retryCount ? 'scheduled' : 'waiting';
+  // scheduled_at at release for exactly this reason; the check here is for a
+  // send the timer took at its time. The count alone does not say it: a try
+  // that never reached the server leaves an error and no count.
+  return send.scheduledAt != null && !send.retryCount && !send.lastError ? 'scheduled' : 'waiting';
 }
 
 /** True when the user can still cancel or move this send's delivery time. */

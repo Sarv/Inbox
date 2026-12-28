@@ -79,7 +79,41 @@ export function addAlias(accountEmail: string | undefined, existing: string[], c
     return { ok: false, error: 'That is already this account’s own address.' };
   }
   if (existing.some((alias) => alias.toLowerCase() === key)) {
-    return { ok: false, error: 'That alias is already added.' };
+    return { ok: false, error: 'That address is already added.' };
   }
   return { ok: true, aliases: [...existing, trimmed] };
+}
+
+/** What the window and main each record of an account's name and send-as addresses. */
+interface NamedAccount {
+  id: string;
+  email: string;
+  name?: string;
+  identities?: string[];
+}
+
+/**
+ * The window's accounts next to main's copy of them, at startup. The window is
+ * where a name and aliases are edited, so what it has wins; what it does not have
+ * (its copy was lost, and the account added again) is taken from main. `changed`
+ * is true when something was taken, or when main's copy is not what the window
+ * has: the list then has to be saved again (names and aliases set before main
+ * kept them get there this way).
+ */
+export function withSavedNamesAndAliases<T extends NamedAccount>(
+  accounts: T[],
+  saved: readonly NamedAccount[],
+): { accounts: T[]; changed: boolean } {
+  let changed = false;
+  const next = accounts.map((account) => {
+    const copy = saved.find((row) => row?.id === account.id);
+    if (!copy) return account;
+    const own = aliasesOf(account.email, account.identities);
+    const theirs = aliasesOf(account.email, copy.identities);
+    const name = account.name ?? copy.name;
+    if ((name ?? '') === (copy.name ?? '') && name === account.name && own.join('\n') === theirs.join('\n')) return account;
+    changed = true;
+    return { ...account, name, identities: normalizeIdentities(account.email, own.length ? own : theirs) };
+  });
+  return { accounts: next, changed };
 }

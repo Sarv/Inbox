@@ -130,13 +130,20 @@ export function bodySelectColumns(alias = 'emails'): string {
 }
 
 /**
+ * How much of a body a list row carries: more than its preview ever shows (two
+ * lines of a wide window, `SNIPPET_CHARS_PER_LINE` in the renderer), so the row
+ * can tell that there is more.
+ */
+export const LIST_BODY_CHARS = 640;
+
+/**
  * A bounded preview of `clean_body` for LIST views, plus the full `raw_body`
  * suppressed to a presence flag by the caller.
  *
  * `SUBSTR` on the side table still reads the body page chain, but it no longer
  * ships the whole value into JS — which was 12 MB per 50-row page.
  */
-export function cleanBodySnippetColumn(alias = 'emails', chars = 256): string {
+export function cleanBodySnippetColumn(alias = 'emails', chars = LIST_BODY_CHARS): string {
   return `SUBSTR(${cleanBodyExpression(alias)}, 1, ${chars}) AS clean_body`;
 }
 

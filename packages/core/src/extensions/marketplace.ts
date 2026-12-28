@@ -623,6 +623,8 @@ export interface CatalogItem extends RegistryEntry {
   installedVersion?: string;
   /** Whether the installed copy is switched on. */
   enabled?: boolean;
+  /** The installed copy lacks a file it needs, so installing this version again is worth offering. */
+  incomplete?: boolean;
   /** Why it cannot be installed, when `state` is 'incompatible'. */
   incompatibleReason?: string;
 }
@@ -631,6 +633,8 @@ export interface InstalledSummary {
   id: string;
   version: string;
   enabled: boolean;
+  /** The copy on disk lacks a file its manifest names (a panel page): see {@link CatalogItem.incomplete}. */
+  incomplete?: boolean;
 }
 
 export interface BuildCatalogOptions {
@@ -664,11 +668,16 @@ export function buildCatalog({ entries, installed, appVersion }: BuildCatalogOpt
       }
       if (!local) return { ...entry, state: 'available' };
 
+      // A copy with a file missing works no better for being up to date, so the same
+      // version is an update for it. Never an older one.
+      const mend =
+        local.incomplete === true && compatible && compareExtensionVersions(entry.version, local.version) >= 0;
       return {
         ...entry,
-        state: isNewerCompatibleRelease(entry, local.version, appVersion) ? 'update-available' : 'installed',
+        state: mend || isNewerCompatibleRelease(entry, local.version, appVersion) ? 'update-available' : 'installed',
         installedVersion: local.version,
         enabled: local.enabled,
+        ...(mend ? { incomplete: true } : {}),
       };
     })
     .sort((left, right) => {

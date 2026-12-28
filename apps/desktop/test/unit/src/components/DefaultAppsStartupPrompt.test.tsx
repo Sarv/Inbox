@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DefaultAppsStartupPrompt } from '../../../../src/components/DefaultAppsStartupPrompt';
+import { useUnsentMessages } from '../../../../src/store/unsent-messages';
 import type { DefaultAppResult, DefaultAppsAPI, DefaultAppsState } from '../../../../src/types/default-apps';
 import { act, cleanup, fire, render, settle, toggle } from '../../../helpers/render';
 
@@ -34,7 +35,7 @@ beforeEach(() => {
   api.setPromptSuppressed.mockImplementation(async suppressed => { state = { ...state, suppressPrompt: suppressed, shouldPrompt: !suppressed }; return ok(state); });
   Object.assign(window, { electronAPI: { defaultApps: api } });
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); useUnsentMessages.setState({ onOffer: false }); });
 
 describe('default app startup opt-in', () => {
   it('only reads defaults on startup and never registers anything without an explicit action', async () => {
@@ -45,6 +46,15 @@ describe('default app startup opt-in', () => {
     expect(api.getStatus).toHaveBeenCalledOnce(); expect(api.requestDefault).not.toHaveBeenCalled(); expect(api.openSettings).not.toHaveBeenCalled(); expect(api.setPromptSuppressed).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(view.find('#default-apps-title'));
     fire(document.activeElement, 'keydown', { key: 'Enter' }); expect(api.requestDefault).not.toHaveBeenCalled();
+  });
+
+  // Breaks (W30): it lies over the card that gives back an unsent message, at every start.
+  it('waits until the card with unsent messages is answered', async () => {
+    useUnsentMessages.setState({ onOffer: true });
+    const view = await mount();
+    expect(view.find('[role="dialog"]')).toBeNull();
+    act(() => useUnsentMessages.setState({ onOffer: false }));
+    expect(view.find('[role="dialog"]')).not.toBeNull();
   });
 
   it('honors stored suppression and the backend decision that no prompt is needed', async () => {

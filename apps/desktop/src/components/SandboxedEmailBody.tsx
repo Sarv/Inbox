@@ -1,9 +1,9 @@
 import {
+  TABLE_REFLOW_CLASS,
   WIDE_TABLE_CSS,
   documentSurfaceCss,
   fitDocumentSurfaces,
   fitWideTables,
-  measureFrameHeight,
 } from '@sarv-in/email-chat-view';
 import { ImageOff } from 'lucide-react';
 import { useRef, useEffect, useMemo, useState } from 'react';
@@ -22,8 +22,10 @@ import { DARK_PAPER, applyEmailDarkMode } from '../utils/email-dark-mode';
 import { withLeadingCsp } from '../utils/email-frame-csp';
 import { collapseExcessBlankSpace, htmlLooksDesigned, trimTrailingWindowed } from '../utils/email-html';
 import { replaceUpToLastClose, stripBlockingResources, sweepActiveTags } from '../utils/email-strip';
+import { createFrameGrowth, FRAME_PAGE_CSS, messageFrameHeight, withFixedWindowHeights } from '../utils/message-frame-height';
+import { oncePerFrame, type FrameWork } from '../utils/once-per-frame';
 import { openExternalLink, opensExternally } from '../utils/open-external';
-import { rememberSenderImagesAllowed, useRemoteImageAutoLoad, type RemoteImageMessage } from '../utils/remote-images';
+import { canRememberSenderImages, rememberSenderImagesAllowed, useRemoteImageAutoLoad, type RemoteImageMessage } from '../utils/remote-images';
 // Shared with Chat View rather than kept in a second copy here: the two
 // renderers had the same two-step fit written twice, and the measurement is the
 // part that is easy to get subtly wrong. The library owns it and its tests.
@@ -85,12 +87,24 @@ interface SandboxedEmailBodyProps {
    * The received message these bytes belong to — its sender, tags, stored
    * authentication and account (`remoteImageFactsOf`). Decides whether remote
    * images auto-load (the ONE rule, `shouldAutoLoadRemoteImages`, kept current
-   * as the reader's trust lists load or change), and "Load images" remembers
-   * its sender in its own account so their future mail auto-loads too (not
-   * for mail in Spam or mail that failed its sender check).
+   * as the reader's trust lists load or change), and "Always from this sender"
+   * remembers its sender in its own account so their future mail auto-loads too
+   * (not offered for mail in Spam or mail that failed its sender check).
    */
   remoteImagesFrom?: RemoteImageMessage | null;
 }
+
+/**
+ * The library's wrapping step also lets a word break anywhere, so a table of ten
+ * columns "fits" as columns of three letters and never gets to scroll. In a row
+ * of three cells or more, which is a table of data, words stay whole: if that
+ * is too wide, the library's next step makes the table scroll. A row of one or
+ * two cells is usually page layout, where one long link must not make the
+ * whole message scroll sideways.
+ */
+const WHOLE_WORDS_IN_TABLES_CSS = ['', ' *']
+  .map((inside) => `.${TABLE_REFLOW_CLASS} tr:has(> :nth-child(3)) > *${inside}`)
+  .join(',') + '{word-break:normal;overflow-wrap:normal;}';
 
 /**
  * Build the theming CSS we inject into the iframe head. This is the
@@ -239,6 +253,7 @@ export function buildIframeCss(
       overflow-x: hidden;
     }
     html, body { max-width: 100%; }
+    ${FRAME_PAGE_CSS}
     /* Force uniform body text size on every common inline + block tag.
        With normalize=true (Chat View) we !important this so inline
        \`<span style="font-size:10pt">\` from Outlook / pasted Word
@@ -370,6 +385,7 @@ export function buildIframeCss(
        clipped by the body. Standard view only: the normalized path above
        already restructures every table. */
     ${WIDE_TABLE_CSS}
+    ${WHOLE_WORDS_IN_TABLES_CSS}
     `}
     pre, code {
       white-space: pre-wrap;
@@ -592,7 +608,8 @@ export function buildSrcdoc(html: string, themeCss: string, normalize: boolean, 
   // normalize pass (typography/class/spacing strip) is opt-in via the
   // `normalize` prop — chat bubbles want it for visual consistency,
   // standard single-email view wants the raw rendering.
-  const safe = stripBlockingResources(html);
+  // Window-relative heights go first, so the strip has the last word on the text.
+  const safe = stripBlockingResources(withFixedWindowHeights(html));
   // Full typography/spacing normalize is opt-in (chat bubbles). The raw view
   // still gets two spacing passes, because "render it as the sender sent it"
   // was never meant to include the sender's dead space:
@@ -830,13 +847,17 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
   // to happen on every thread open.
   const estimatedHeight = useMemo(() => estimateInitialHeight(html), [html]);
   const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
+  const recheckRef = useRef<(() => void) | null>(null);
   // Content fades in (~150ms) once the first real measurement lands,
   // so the estimate→measured resize happens while invisible.
   const [revealed, setRevealed] = useState(false);
   // Remote images are blocked (tracking-pixel protection) until the user opts in
   // per-message. `hasRemoteImages` drives the "Load images" banner; a remote
   // <img src> or a CSS url(http…) counts.
-  const [imagesLoaded, setImagesLoaded] = useState(false);
+  // Kept as the html they were allowed FOR, so another message can never start
+  // with this one's answer, not even for the moment before an effect resets it.
+  const [imagesAllowedFor, setImagesAllowedFor] = useState<string | null>(null);
+  const imagesLoaded = imagesAllowedFor === html;
   // The remote-image setting can opt OUT of blocking so users aren't clicking
   // "Load images" on every mail (see utils/remote-images for the modes). The
   // answer is SUBSCRIBED, not computed once: it flips the moment a trust list
@@ -855,10 +876,14 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
   useEffect(() => {
     setMeasuredHeight(null);
     setRevealed(false);
-    setImagesLoaded(false);
+    setImagesAllowedFor(null);
   }, [html]);
 
-  // Render → srcdoc. We rebuild whenever html/styledTables/theme changes.
+  // Render → srcdoc, then measure body height + intercept link clicks in the
+  // document that makes. ONE effect, because every new srcdoc is a new document:
+  // when the two were apart, "Load images", a theme change or a reading setting
+  // replaced the document while the observers stayed on the old one, and the
+  // frame kept the height of a mail without its pictures. The end was cut off.
   useEffect(() => {
     const iframe = iframeRef.current;
     if (!iframe) return;
@@ -883,22 +908,19 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
     // received mail loads only once the user clicks "Load images".
     const doc = buildSrcdoc(fixed, themeCss, normalize, !effectiveBlock || imagesLoaded);
 
-    // Setting srcdoc resets the iframe and re-fires onload.
+    // Setting srcdoc resets the iframe and re-fires onload. The frame still
+    // holds the document it had until the new one is there.
+    const replaced = iframe.contentDocument;
     iframe.srcdoc = doc;
-  }, [dark, resolvedTheme, styledTables, normalize, transparentCanvas, imagesLoaded, effectiveBlock, reading]);
 
-  // Measure body height + intercept link clicks. Don't wait for the
-  // iframe `load` event — it fires only after every subresource (images,
-  // background images, etc.) finishes, which can take 30+ seconds for
-  // a designed marketing email even with lazy-loading. Instead, poll
-  // for the inner document body to appear (within milliseconds of
-  // srcdoc being set) and start measuring from there.
-  useEffect(() => {
-    const iframe = iframeRef.current;
-    if (!iframe) return;
-
+    // Don't wait for the iframe `load` event — it fires only after every
+    // subresource (images, background images, etc.) finishes, which can take
+    // 30+ seconds for a designed marketing email even with lazy-loading.
+    // Instead, poll for the inner document body to appear (within milliseconds
+    // of srcdoc being set) and start measuring from there.
     let resizeObserver: ResizeObserver | null = null;
     let mutationObserver: MutationObserver | null = null;
+    let remeasure: FrameWork | null = null;
     let pollHandle: number | null = null;
     let onWindowResize: (() => void) | null = null;
     let clickHost: HTMLElement | null = null;
@@ -908,10 +930,13 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
     const attach = () => {
       if (attached) return;
       const idoc = iframe.contentDocument;
-      if (!idoc || !idoc.body || !idoc.body.firstChild) return;
+      if (!idoc || idoc === replaced || !idoc.body || !idoc.body.firstChild) return;
       attached = true;
 
+      const growth = createFrameGrowth();
       const measure = () => {
+        // A follow-up timer can outlive its document.
+        if (iframe.contentDocument !== idoc) return;
         // Before measuring: a table wider than the body would otherwise be
         // clipped away. Letting it reflow (and scrolling it if that isn't
         // enough) changes the height, so it has to happen first.
@@ -929,9 +954,11 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
         // `documentElement.scrollHeight`, which is never less than the iframe's
         // own height, so the measurement could grow but never shrink and a
         // short mail kept a screenful of empty space under its last line.
-        const h = measureFrameHeight(idoc);
+        const h = messageFrameHeight(idoc);
         if (h > 0) {
-          setMeasuredHeight(h + heightPadding);
+          if (idoc.readyState === 'loading') growth.messageChanged();
+          const { clientHeight, clientWidth } = idoc.documentElement;
+          if (growth.allows(h + heightPadding, clientHeight, clientWidth)) setMeasuredHeight(h + heightPadding);
           // First real measurement → safe to fade the content in.
           setRevealed(true);
         }
@@ -941,28 +968,41 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
       // laid out. Lazy-loaded remote images may still be coming, but the
       // ResizeObserver below catches their reflows.
       measure();
+      // Everything after that only ASKS for a measurement: each one lays the
+      // whole message out, and a mail with thousands of pictures asks thousands
+      // of times.
+      remeasure = oncePerFrame(measure);
+      const { request } = remeasure;
+      const requestForChange = () => { growth.messageChanged(); request(); };
+      recheckRef.current = () => { if (growth.isRepeating()) request(); };
       // A few follow-ups in case fonts (we strip @font-face but inline
       // <style> may still affect layout) or first-paint images shift things.
-      requestAnimationFrame(measure);
-      setTimeout(measure, 50);
-      setTimeout(measure, 200);
-      setTimeout(measure, 800);
+      request();
+      setTimeout(request, 50);
+      setTimeout(request, 200);
+      setTimeout(request, 800);
 
       // Observe body resize for dynamic content (e.g. lazy images loading).
       try {
-        resizeObserver = new ResizeObserver(measure);
+        resizeObserver = new ResizeObserver(request);
         resizeObserver.observe(idoc.body);
       } catch { /* ignore */ }
 
+      // Each picture that arrives, or fails: a sender's `body { height: 100% }`
+      // hides that growth from the observer above. `load` does not bubble, so
+      // it is caught on the way down.
+      idoc.addEventListener('load', requestForChange, true);
+      idoc.addEventListener('error', requestForChange, true);
+
       // Observe DOM mutations.
       try {
-        mutationObserver = new MutationObserver(measure);
+        mutationObserver = new MutationObserver(request);
         mutationObserver.observe(idoc.body, { childList: true, subtree: true, attributes: true });
       } catch { /* ignore */ }
 
       // Re-measure on window resize since @media queries inside the
       // iframe may change content height at viewport breakpoints.
-      onWindowResize = () => measure();
+      onWindowResize = request;
       window.addEventListener('resize', onWindowResize);
 
       // Intercept anchor clicks → openExternal in default browser. Keep the
@@ -1010,17 +1050,19 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
       iframe.removeEventListener('load', onLoad);
       if (pollHandle != null) clearTimeout(pollHandle);
       clearTimeout(revealTimer);
+      remeasure?.stop();
+      recheckRef.current = null;
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
       if (onWindowResize) window.removeEventListener('resize', onWindowResize);
       if (clickHost && onBodyClick) clickHost.removeEventListener('click', onBodyClick);
     };
-    // `transparentCanvas` too: with `normalize` it decides whether the page
-    // under the message is the sender's tint, which is the whole question
-    // `fitDocumentSurfaces` is asked inside the measurement below. `dark`
-    // because a re-coloured message is a NEW srcdoc, and the observers below
-    // are attached to the document the old one left behind.
-  }, [dark, styledTables, normalize, transparentCanvas]);
+  }, [dark, resolvedTheme, styledTables, normalize, transparentCanvas, imagesLoaded, effectiveBlock, reading]);
+
+  // The frame has its new height. One that was raised more than once is measured
+  // again in it, so that a message that grows by itself is not taken for one
+  // that only follows its frame.
+  useEffect(() => { recheckRef.current?.(); }, [measuredHeight]);
 
   // Theme change: re-render so our injected <style> picks up new colors.
   useEffect(() => {
@@ -1054,24 +1096,41 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
   return (
     <>
       {effectiveBlock && hasRemoteImages && !imagesLoaded && (
-        <div className="flex items-center justify-between gap-2 px-3 py-1.5 mb-1.5 rounded-md border border-border bg-muted/40 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-1.5 mb-1.5 rounded-md border border-border bg-muted/40 text-xs text-muted-foreground">
           <span className="flex items-center gap-1.5 min-w-0">
             <ImageOff className="h-3.5 w-3.5 flex-shrink-0" />
             <span className="truncate">Remote images blocked to protect your privacy</span>
           </span>
-          <button
-            type="button"
-            onClick={() => {
-              // Remembered in the message's own account — unless it sits in
-              // Spam or failed its sender check, where the From is what a
-              // forger copies: those load this once and are not remembered.
-              rememberSenderImagesAllowed(remoteImagesFrom);
-              setImagesLoaded(true);
-            }}
-            className="font-medium text-primary hover:underline whitespace-nowrap flex-shrink-0"
-          >
-            Load images
-          </button>
+          {canRememberSenderImages(remoteImagesFrom) ? (
+            // Two buttons, because one of them is remembered (in the message's
+            // own account) and listed under Security: a click must say so.
+            <span role="group" aria-label="Load images" className="flex items-center gap-2 whitespace-nowrap flex-shrink-0">
+              Load images:
+              <button type="button" onClick={() => setImagesAllowedFor(html)} className="font-medium text-primary hover:underline">
+                Only this time
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  rememberSenderImagesAllowed(remoteImagesFrom);
+                  setImagesAllowedFor(html);
+                }}
+                className="font-medium text-primary hover:underline"
+              >
+                Always from this sender
+              </button>
+            </span>
+          ) : (
+            // Nobody to remember: no sender, or mail in Spam or that failed its
+            // sender check, where the From is what a forger copies.
+            <button
+              type="button"
+              onClick={() => setImagesAllowedFor(html)}
+              className="font-medium text-primary hover:underline whitespace-nowrap flex-shrink-0"
+            >
+              Load images
+            </button>
+          )}
         </div>
       )}
       <iframe
@@ -1083,8 +1142,8 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
       sandbox="allow-same-origin allow-popups"
       // The iframe is sized to its full content height, so it should never
       // show its OWN scrollbar — a single email expands fully and the outer
-      // page scrolls. (Height is a max of Range + scrollHeight, so content is
-      // never clipped by this.)
+      // page scrolls. (`messageFrameHeight` counts everything the message
+      // draws, its own margins included, so nothing is clipped by this.)
       scrolling="no"
       // loading="lazy" keeps off-screen iframes from spending CPU on
       // parse/layout until they scroll near the viewport. In chat

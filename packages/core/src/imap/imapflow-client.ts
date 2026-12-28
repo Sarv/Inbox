@@ -15,6 +15,7 @@ import { extractAuthHeaderBlock, SPAM_HEADER_NAMES } from '@sarv-in/mailguard';
 import type {
   ImapFlowOptions,
   FetchMessageObject,
+  FetchQueryObject,
   MessageStructureObject,
   MessageAddressObject,
   ListResponse,
@@ -24,6 +25,7 @@ import type {
   FlagsEvent,
 } from 'imapflow';
 import { ImapFlow } from 'imapflow';
+import parseAddressHeader from 'nodemailer/lib/addressparser';
 
 import { TOKEN_REQUEST_TIMEOUT_MS } from '../oauth/token-refresher';
 import type {
@@ -53,7 +55,7 @@ import {
   resolveConnectionSecurity,
   starttlsUnavailableMessage,
 } from '../utils/connection-security';
-import { failureCause } from '../utils/error-diagnostic';
+import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
 import { GMAIL_CLASSIFICATION_CATEGORY_SLUGS } from '../utils/gmail-labels';
 import { folderLogLabel, labelLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
@@ -64,11 +66,13 @@ import { CERTIFICATE_UNTRUSTED, certificateUntrustedMessage, resolveTlsOptions, 
 
 import { AttachmentSizeLimitError } from './attachment-size-limit';
 import { acquireConnectionSlot, type ConnectionPriority } from './connection-budget';
+import { preferRawHeader, withHeaderNames } from './envelope-mapper';
 import { expungeExactly } from './expunge-exactly';
 import { GMAIL_NATIVE_CATEGORY_SLUGS, modifyGmailNativeCategories, type GmailNativeCategory } from './gmail-category-api';
+import { AUTOMATIC_MAIL_HEADER_NAMES } from './header-stage';
 import { isConnectionError, isAuthError, STARTTLS_UNAVAILABLE } from './imap-errors';
 import { isSarvHost } from './label-strategy';
-import { receivingAuthserv } from './receiving-authserv';
+import { receivingAuthserv, writesTopmostAuthResults } from './receiving-authserv';
 
 // Max time to wait for the OAuth bearer resolver (token refresh) during connect.
 // It runs before any socket opens; a hung DNS/OAuth window must fail fast into the
@@ -147,6 +151,31 @@ function isImapFlowStarttlsRefusal(err: unknown): boolean {
     && (err as { tlsFailed?: unknown }).tlsFailed === true
     && /does not support STARTTLS/i.test(err.message);
 }
+
+/** A FETCH answer that carries none of what a message fetch always asks for: only flags changed. */
+const isFlagNotice = (m: FetchMessageObject): boolean =>
+  !m.envelope && !m.headers && !m.source && !m.bodyStructure && m.size === undefined && m.internalDate === undefined;
+
+/**
+ * The messages a fetch asked for. A server may tell of any message's flags in
+ * between (RFC 3501, 7.4.2): taken for the message, that notice hid the text of
+ * a new mail, and in a range it would be stored as a mail without a sender.
+ * `uids`: what was asked for by number; null for a range.
+ */
+function askedFor(messages: FetchMessageObject[], uids: number[] | null): FetchMessageObject[] {
+  if (!uids) return messages.filter((m) => !isFlagNotice(m));
+  const requested = new Set(uids);
+  const answered = new Set(messages.filter((m) => !isFlagNotice(m)).map((m) => m.uid));
+  return messages.filter((m) => requested.has(m.uid) && (!isFlagNotice(m) || !answered.has(m.uid)));
+}
+
+/**
+ * How long the connection that watches a mailbox waits after its last command
+ * before it listens again (IDLE). A server tells of new mail only then, and the
+ * library's 15 s made mail wait that long after every action or arrival. Longer
+ * than the gaps inside one piece of work, so that is not cut up by an IDLE.
+ */
+export const WATCH_IDLE_DELAY_MS = 1_500;
 
 /**
  * A bearer that could not be minted, re-thrown under this client's own code.
@@ -314,6 +343,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // the TCP path + NAT mapping warm, and matches how Apple Mail/Thunderbird
       // pace their refresh.
       maxIdleTime: 10 * 60 * 1000,
+      ...(this.role === 'foreground' ? { autoIdleDelay: WATCH_IDLE_DELAY_MS } : {}),
       // Backstop for a dead socket: no bytes from the server for this long tears
       // the connection down so ConnectionManager rebuilds it. Must exceed
       // maxIdleTime (10 min) so a healthy IDLE refresh always resets it first;
@@ -347,9 +377,9 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
         // reconnects (logging its own attempt) — log concisely at debug rather
         // than an ERROR + stack. Genuine (non-connection) errors stay loud.
         if (isConnectionError(err)) {
-          logger.debug(`IMAP connection error (reconnecting): ${err.message}`);
+          logger.debug(`IMAP connection error (reconnecting): ${failureCause(err)}`);
         } else {
-          logger.error('IMAP error (ImapFlow):', err);
+          logger.error('IMAP error (ImapFlow):', errorDiagnostic(err));
         }
         this.connectionState = 'error';
         this.emit('error', new IMAPError(err.message, 'CONNECTION_ERROR', err.message));
@@ -613,6 +643,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     void wrapped.catch((err) => {
       if (this.shuttingDown || this.connectionState === 'disconnected') return;
       if (!isTimeoutError(err)) return;
+      // Our own timeout, worded by op/opStreaming: never a server's text.
       logger.warn(`${(err as Error).message} — recycling the wedged connection`);
       try { this.client?.close(); } catch { /* socket already gone */ }
     });
@@ -640,6 +671,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       throttleReset?: number;
       authenticationFailed?: boolean;
       serverResponseCode?: string;
+      mailboxMissing?: boolean;
     };
     const detail = [
       e?.responseStatus ? `${e.responseStatus}` : null,
@@ -671,6 +703,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     if (typeof e?.serverResponseCode === 'string' && e.serverResponseCode) {
       imapError.serverResponseCode = e.serverResponseCode.toUpperCase();
     }
+    if (e?.mailboxMissing === true) imapError.mailboxMissing = true;
     return imapError;
   }
 
@@ -686,7 +719,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       await this.client.noop();
       return true;
     } catch (err) {
-      logger.warn('NOOP failed:', (err as Error).message);
+      logger.warn(`NOOP failed: ${failureCause(err)}`);
       return false;
     }
   }
@@ -710,8 +743,14 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
 
   async listFolders(): Promise<IMAPFolder[]> {
     this.ensureConnected();
-    const list = await this.op('LIST', this.client!.list());
-    return this.buildFolderTree(list);
+    return this.buildFolderTree(await this.listMailboxes('LIST'));
+  }
+
+  /** Every mailbox of the account, or a throw: "no answer" is not "no folders". */
+  private async listMailboxes(label: string): Promise<ListResponse[]> {
+    const list: unknown = await this.op(label, this.client!.list());
+    if (!Array.isArray(list)) throw this.commandFailed(label, 'LIST_FAILED');
+    return list as ListResponse[];
   }
 
   private buildFolderTree(list: ListResponse[]): IMAPFolder[] {
@@ -908,12 +947,14 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // whole STATUS.
       highestModseq: true,
     }), ImapFlowClient.META_OP_TIMEOUT_MS);
-    if (!st) {
+    // An answer without the count is not an answer of 0: a caller deletes a
+    // folder, or takes local mail for gone, on "the server says it is empty".
+    if (!st || typeof st.messages !== 'number') {
       throw new IMAPError('STATUS returned no mailbox data', 'STATUS_ERROR');
     }
     return {
       uidNext: st.uidNext ?? 0,
-      messages: st.messages ?? 0,
+      messages: st.messages,
       uidValidity: Number(st.uidValidity ?? 0),
       unseen: st.unseen ?? 0,
       // BigInt on the wire; narrowed to number for parity with the rest of the
@@ -1074,6 +1115,8 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
             // SPF headers above do not name it — see spam-signals / origin-ip.
             ...SPAM_HEADER_NAMES,
             'received',
+            // Whether an automatic answer may go back (see header-stage's automaticReplyOf).
+            ...AUTOMATIC_MAIL_HEADER_NAMES,
             // The sender's OpenPGP key (Autocrypt Level 1). Only messages that
             // carry one pay for it; the keyring learns the key from here.
             'autocrypt',
@@ -1096,7 +1139,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     }
 
     this.ensureCurrentFolder(selected);
-    const rawMapped = messages.map((m) => this.toIMAPMessage(m));
+    const rawMapped = askedFor(messages, useUid && Array.isArray(range) ? range : null).map((m) => this.toIMAPMessage(m));
     const mapped = options?.discoverCategories === false ? rawMapped : await this.attachGmailCategories(rawMapped, selected, uidValidity);
 
     // ImapFlow has no markSeen option on fetch, so emulate it by adding \Seen.
@@ -1111,7 +1154,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
           if (!m.flags.includes('\\Seen')) m.flags.push('\\Seen');
         });
       } catch (err) {
-        logger.warn('markSeen failed:', (err as Error).message);
+        logger.warn(`markSeen failed: ${failureCause(err)}`);
       }
     }
 
@@ -1163,19 +1206,28 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     const env = m.envelope || {};
     const headers = m.headers;
 
-    // Envelope-first, with a raw-header fallback for the fields ImapFlow drops
-    // when it can't parse a server's ENVELOPE. Names/subject stay raw here —
-    // message-processor decodes RFC2047 encoded-words downstream.
-    let from = env.from?.length ? this.mapAddresses(env.from) : this.headerAddresses(headers, 'from');
+    // Addresses envelope-first, with a raw-header fallback for the fields
+    // ImapFlow drops when it can't parse a server's ENVELOPE. The subject and
+    // the names are TEXT, and come from the raw header wherever it has them:
+    // see preferRawHeader for what a server's ENVELOPE does to them.
+    const rawFrom = this.headerValue(headers, 'from');
     // Recover a display name that an unquoted comma split across ENVELOPE entries
     // (e.g. `From: Google Cloud Platform, and APIs <addr>`), the way Gmail/webmail
     // do — from the RAW From header. See recoverFromDisplayName.
-    from = this.recoverFromDisplayName(this.headerValue(headers, 'from'), from);
-    const to = env.to?.length ? this.mapAddresses(env.to) : this.headerAddresses(headers, 'to');
-    const cc = env.cc?.length ? this.mapAddresses(env.cc) : this.headerAddresses(headers, 'cc');
-    const bcc = env.bcc?.length ? this.mapAddresses(env.bcc) : this.headerAddresses(headers, 'bcc');
-    const replyTo = env.replyTo?.length ? this.mapAddresses(env.replyTo) : this.headerAddresses(headers, 'reply-to');
-    const envDate = env.date ? new Date(env.date) : this.headerDate(headers);
+    const from = withHeaderNames(
+      this.recoverFromDisplayName(rawFrom, env.from?.length ? this.mapAddresses(env.from) : this.headerAddresses(headers, 'from')),
+      rawFrom,
+    );
+    const addressField = (list: MessageAddressObject[] | undefined, name: string): EmailAddress[] =>
+      list?.length ? withHeaderNames(this.mapAddresses(list), this.headerValue(headers, name)) : this.headerAddresses(headers, name);
+    const to = addressField(env.to, 'to');
+    const cc = addressField(env.cc, 'cc');
+    const bcc = addressField(env.bcc, 'bcc');
+    const replyTo = addressField(env.replyTo, 'reply-to');
+    const rawSubject = this.headerValue(headers, 'subject');
+    const subject = preferRawHeader(rawSubject, env.subject);
+    const serverSubject = env.subject ?? rawSubject;
+    const envDate = this.readableDate(env.date) ?? this.readableDate(this.headerValue(headers, 'date'));
     const authserv = receivingAuthserv(this.connectedHost);
 
     return {
@@ -1193,6 +1245,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // Whose verdict in that block to believe: the receiving server's, when
       // this provider's authserv-id is known (see receiving-authserv).
       ...(authserv ? { authserv } : {}),
+      ...(writesTopmostAuthResults(this.connectedHost) ? { topmostAuthIsServers: true as const } : {}),
       // The fetched header fields, verbatim, for the header-only stages that
       // run at ingest (spam signals, origin IP). Only the fields asked for
       // above — a few hundred bytes — never the whole message.
@@ -1205,7 +1258,10 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
         messageId: env.messageId || this.headerValue(headers, 'message-id') || '',
         inReplyTo: this.resolveInReplyTo(env.inReplyTo, headers),
         references: this.parseReferences(headers),
-        subject: env.subject ?? this.headerValue(headers, 'subject'),
+        subject,
+        // Only where they differ: the id made up for a message without a
+        // Message-ID is a hash over this, and must stay the one stored.
+        ...(serverSubject && serverSubject !== subject ? { serverSubject } : {}),
         from,
         replyTo,
         to,
@@ -1273,10 +1329,11 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
    * Guarded: only fires for a single `<addr>` whose address matches the
    * envelope's sender (or when the envelope found no address at all), so a
    * genuine multi-address From (rare) is left untouched. The name is kept RAW —
-   * envelope-mapper RFC2047-decodes it downstream.
+   * envelope-mapper RFC2047-decodes it downstream. A header that is not UTF-8
+   * is left alone too: its name is lost, the ENVELOPE's may not be.
    */
   private recoverFromDisplayName(rawFrom: string | null, envFrom: EmailAddress[]): EmailAddress[] {
-    if (!rawFrom) return envFrom;
+    if (!rawFrom || rawFrom.includes('\uFFFD')) return envFrom;
     const firstLt = rawFrom.indexOf('<');
     const lastLt = rawFrom.lastIndexOf('<');
     if (firstLt < 0 || firstLt !== lastLt) return envFrom; // 0 or >1 addresses → leave as-is
@@ -1327,26 +1384,13 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
   private headerAddresses(headers: Buffer | undefined, name: string): EmailAddress[] {
     const value = this.headerValue(headers, name);
     if (!value) return [];
-    return value
-      .split(',')
-      .map((part) => this.parseSingleAddress(part))
-      .filter((a): a is EmailAddress => a !== null);
+    return parseAddressHeader(value, { flatten: true })
+      .filter(({ address }) => !!address)
+      .map(({ name: person, address }) => ({ name: person || null, address }));
   }
 
-  private parseSingleAddress(raw: string): EmailAddress | null {
-    const s = raw.trim();
-    if (!s) return null;
-    const withName = s.match(/^(.*?)<([^>]+)>\s*$/);
-    if (withName) {
-      const name = withName[1].trim().replace(/^"|"$/g, '').trim();
-      return { name: name || null, address: withName[2].trim() };
-    }
-    if (s.includes('@')) return { name: null, address: s.replace(/^"|"$/g, '').trim() };
-    return null;
-  }
-
-  private headerDate(headers?: Buffer): Date | null {
-    const value = this.headerValue(headers, 'date');
+  /** ImapFlow hands over a Date header it cannot parse as its text: that is no date, never an Invalid Date. */
+  private readableDate(value: Date | string | null | undefined): Date | null {
     if (!value) return null;
     const d = new Date(value);
     return isNaN(d.getTime()) ? null : d;
@@ -1568,7 +1612,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
         // ("Command failed" on a range) is isolated: skip it, keep what lands.
         if (isConnectionError(err)) throw err;
         failedBatches++;
-        logger.warn(`Batched FLAGS fetch failed for UID range ${range}: ${(err as Error)?.message ?? err}`);
+        logger.warn(`Batched FLAGS fetch failed for UID range ${range}: ${failureCause(err)}`);
       }
     }
 
@@ -1659,7 +1703,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // SEARCH was REJECTED (some servers don't implement SEARCH ALL). Fall back to
       // FETCH, but CHUNK by UID range so no single command enumerates the whole
       // (possibly huge) mailbox in one 60s-bounded op.
-      logger.warn(`UID SEARCH ALL failed (rejected) — falling back to chunked UID FETCH: ${msg}`);
+      logger.warn(`UID SEARCH ALL failed (rejected) — falling back to chunked UID FETCH: ${failureCause(searchErr)}`);
       return await this.fetchAllUidsChunked(selected);
     }
     // OUTSIDE the catch, deliberately. The connection can be recycled and
@@ -1674,9 +1718,28 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // missing from this set, so abort and retry on the next cycle.
       throw new IMAPError('UID SEARCH ALL returned no result', 'FETCH_UIDS_ERROR');
     }
-    if (Array.isArray(uids)) return uids.filter((u) => u > 0);
-    // search() returns false when nothing matches an open-but-empty mailbox.
-    return [];
+    const found = Array.isArray(uids) ? uids.filter((u) => u > 0) : [];
+    if (found.length > 0 || (Array.isArray(uids) && this.mailboxIsEmpty())) return found;
+    // ImapFlow answers a refused SEARCH with false, and one that found nothing
+    // with an empty list. Neither says that a mailbox with messages is empty.
+    logger.warn(`UID SEARCH ALL ${uids === false ? 'was refused' : 'found nothing in a mailbox that has messages'} — falling back to chunked UID FETCH`);
+    return await this.fetchAllUidsChunked(selected);
+  }
+
+  /** Whether the server itself reports 0 messages for the selected mailbox: the only proof of an empty one. */
+  private mailboxIsEmpty(): boolean {
+    return this.getCurrentMailboxState()?.exists === 0;
+  }
+
+  /**
+   * The messages of a range, or a throw: an answer that is not a list, or an
+   * empty one for a mailbox that has messages, would tell callers that mail is
+   * gone from the server, and they delete local rows on that.
+   */
+  private async listRange(label: string, range: string, query: FetchQueryObject, uid: boolean): Promise<FetchMessageObject[]> {
+    const list: unknown = await this.op(label, this.client!.fetchAll(range, query, { uid }));
+    if (!Array.isArray(list)) throw this.commandFailed(label, 'FETCH_UIDS_ERROR');
+    return list as FetchMessageObject[];
   }
 
   /** Enumerate every UID via ranged `UID FETCH` chunks (bounded per op), for
@@ -1688,20 +1751,33 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     const hi = typeof uidNext === 'number' && uidNext > 1 ? uidNext - 1 : 0;
     if (hi <= 0) {
       // No known upper bound — one bounded attempt at the whole range.
-      const list = await this.op('FETCH uids', this.client!.fetchAll('1:*', { uid: true }, { uid: false }));
-      return list.map((m) => m.uid).filter((u) => u > 0);
+      const list = await this.listRange('FETCH uids', '1:*', { uid: true }, false);
+      this.ensureCurrentFolder(expectedPath);
+      return this.uidsOf(list);
     }
     const CHUNK = 3000;
-    const out: number[] = [];
+    const listed: FetchMessageObject[] = [];
     for (let lo = 1; lo <= hi; lo += CHUNK) {
       const range = `${lo}:${Math.min(lo + CHUNK - 1, hi)}`;
-      const list = await this.op(`FETCH uids ${range}`, this.client!.fetchAll(range, { uid: true }, { uid: true }));
+      const list = await this.listRange(`FETCH uids ${range}`, range, { uid: true }, true);
       // Per chunk, not just once: a mid-enumeration re-select would otherwise
       // splice another mailbox's UIDs into this folder's set.
       this.ensureCurrentFolder(expectedPath);
-      for (const m of list) if (m.uid > 0) out.push(m.uid);
+      listed.push(...list);
     }
-    return out;
+    return this.uidsOf(listed);
+  }
+
+  private uidsOf(list: FetchMessageObject[]): number[] {
+    const uids = list.map((m) => m.uid).filter((u) => u > 0);
+    this.requireAnyOrEmptyMailbox(uids.length);
+    return uids;
+  }
+
+  /** "Nothing listed" is believed only of a mailbox that itself reports 0 messages. */
+  private requireAnyOrEmptyMailbox(listed: number): void {
+    if (listed > 0 || this.mailboxIsEmpty()) return;
+    throw new IMAPError('The server listed no messages in a mailbox that has some', 'FETCH_UIDS_ERROR');
   }
 
   /**
@@ -1727,9 +1803,9 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
       // reconciliation; leave local mail intact and retry later.
       throw new IMAPError('UID SEARCH SINCE returned no result', 'FETCH_UIDS_SINCE_ERROR');
     }
-    if (Array.isArray(uids)) return uids.filter((u) => u > 0);
-    // search() returns false when nothing matches (empty window).
-    return [];
+    // false is a refused SEARCH; a window with no mail in it is an empty list.
+    if (!Array.isArray(uids)) throw this.commandFailed('UID SEARCH SINCE', 'FETCH_UIDS_SINCE_ERROR');
+    return uids.filter((u) => u > 0);
   }
 
   /**
@@ -1753,19 +1829,38 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     expectedPath?: string,
     options?: { recent?: number },
   ): Promise<Map<string, number>> {
+    const listed = await this.listUidsByMessageId(expectedPath, options?.recent);
+    return new Map([...listed].map(([mid, uids]) => [mid, uids[uids.length - 1]]));
+  }
+
+  /**
+   * The same with every UID of a Message-ID: two messages can carry the same id,
+   * and a caller that acts on "the" message must be able to see that there is no
+   * such thing.
+   */
+  async fetchMessageIdToUidsMap(
+    expectedPath?: string,
+    options?: { recent?: number },
+  ): Promise<Map<string, number[]>> {
+    return this.listUidsByMessageId(expectedPath, options?.recent);
+  }
+
+  private async listUidsByMessageId(expectedPath?: string, recent?: number): Promise<Map<string, number[]>> {
     const selected = this.ensureCurrentFolder(expectedPath);
-    const range = this.recentSequenceRange(options?.recent);
-    const list = await this.op(
-      `FETCH msgid-map ${range}`,
-      this.client!.fetchAll(range, { uid: true, envelope: true }, { uid: false }),
-    );
+    const range = this.recentSequenceRange(recent);
+    const list = await this.listRange(`FETCH msgid-map ${range}`, range, { uid: true, envelope: true }, false);
     // Callers use this map to EXPUNGE on the server — a UID resolved against the
     // wrong mailbox would delete an unrelated message.
     this.ensureCurrentFolder(selected);
-    const map = new Map<string, number>();
+    // And a "not there" from it uploads a second copy, so nothing listed must mean nothing there.
+    this.requireAnyOrEmptyMailbox(list.length);
+    const map = new Map<string, number[]>();
     for (const m of list) {
       const mid = messageIdKey(m.envelope?.messageId);
-      if (mid && m.uid > 0) map.set(mid, m.uid);
+      if (!mid || !(m.uid > 0)) continue;
+      const uids = map.get(mid);
+      if (!uids) map.set(mid, [m.uid]);
+      else if (uids[uids.length - 1] !== m.uid) uids.push(m.uid);
     }
     return map;
   }
@@ -1911,10 +2006,59 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
 
   // ========== Message Flags ==========
 
-  async addFlags(uids: number[], flags: string[]): Promise<void> {
+  /**
+   * Send a flag STORE for `uids`, and answer the ones this mailbox does not hold.
+   *
+   * A server answers OK to a STORE whose UIDs name no message, and that happens in
+   * two ways: another client moved the message away, or this session has not been
+   * told yet of a message another connection already saw arrive (a pooled session
+   * learns of new mail with its next command). The messages it did change it names in
+   * untagged FETCH answers. For one it did not name: look whether it is there, and if
+   * not, catch the session up and look again. The STORE then goes out once more for
+   * those that are there: the look itself may be what told this session of them, and
+   * a mark that is set already is not harmed. Counting them as done left the reply of
+   * a conversation opened the moment it came unread on the server.
+   */
+  private async storeFlags(label: string, uids: number[], send: (uids: number[]) => Promise<boolean>): Promise<{ done: boolean; missing: number[] }> {
+    const client = this.client!;
+    // A connection that reports no answers gives nothing to compare with.
+    if (typeof client.on !== 'function') return { done: await this.op(label, send(uids)) === true, missing: [] };
+    const named = new Set<number>();
+    const onFlags = (event: { uid?: number }) => { if (event.uid) named.add(event.uid); };
+    client.on('flags', onFlags);
+    try {
+      if (await this.op(label, send(uids)) !== true) return { done: false, missing: [] };
+      const unnamed = uids.filter((uid) => !named.has(uid));
+      let missing = await this.notInMailbox(unnamed);
+      if (missing.length > 0 && await this.noop()) missing = await this.notInMailbox(missing);
+      const there = unnamed.filter((uid) => !missing.includes(uid));
+      if (there.length > 0 && await this.op(label, send(there)) !== true) return { done: false, missing: [] };
+      return { done: true, missing };
+    } finally {
+      client.off('flags', onFlags);
+    }
+  }
+
+  /**
+   * Those of `uids` that name no message in the selected mailbox. A server that
+   * will not say (it refused the SEARCH) has still accepted the STORE this is
+   * asked after, so none is called missing then.
+   */
+  private async notInMailbox(uids: number[]): Promise<number[]> {
+    if (uids.length === 0) return [];
+    try {
+      const there = new Set(await this.search({ uid: uids }));
+      return uids.filter((uid) => !there.has(uid));
+    } catch (error) {
+      if (isConnectionError(error)) throw error;
+      return [];
+    }
+  }
+
+  async addFlags(uids: number[], flags: string[]): Promise<number[]> {
     this.ensureConnected();
-    if (uids.length === 0 || flags.length === 0) return;
-    const matched = await this.op('STORE +FLAGS', this.client!.messageFlagsAdd(uids, flags, { uid: true }));
+    if (uids.length === 0 || flags.length === 0) return [];
+    const { done: matched, missing } = await this.storeFlags('STORE +FLAGS', uids, (targets) => this.client!.messageFlagsAdd(targets, flags, { uid: true }));
     // Custom-keyword (category-label) STOREs only — log the exact command and the
     // server's tagged result so keyword-label application is visible. The filter
     // skips the hot system-flag path (\Seen/\Deleted during sync), so this never
@@ -1931,20 +2075,22 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
           const back = list.map((m: any) => `uid ${m.uid}: [${[...(m.flags ?? [])].map(flagLogText).join(' ')}]`);
           logger.info(`[IMAP] server FLAGS after STORE → ${back.join('; ') || '(no messages returned)'}`);
         } catch (e) {
-          logger.warn(`[IMAP] keyword verify FETCH failed: ${(e as Error).message}`);
+          logger.warn(`[IMAP] keyword verify FETCH failed: ${failureCause(e)}`);
         }
       }
     }
     // `false` is a refused (or never sent: a flag the mailbox does not accept)
     // STORE, never a done one — see commandFailed.
     if (matched !== true) throw this.commandFailed('STORE +FLAGS', 'STORE_FAILED');
+    return missing;
   }
 
-  async removeFlags(uids: number[], flags: string[]): Promise<void> {
+  async removeFlags(uids: number[], flags: string[]): Promise<number[]> {
     this.ensureConnected();
-    if (uids.length === 0 || flags.length === 0) return;
-    const done = await this.op('STORE -FLAGS', this.client!.messageFlagsRemove(uids, flags, { uid: true }));
+    if (uids.length === 0 || flags.length === 0) return [];
+    const { done, missing } = await this.storeFlags('STORE -FLAGS', uids, (targets) => this.client!.messageFlagsRemove(targets, flags, { uid: true }));
     if (done !== true) throw this.commandFailed('STORE -FLAGS', 'STORE_FAILED');
+    return missing;
   }
 
   /**
@@ -2073,11 +2219,12 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     return res.uidMap ? res.uidMap : null;
   }
 
-  async copyMessages(uids: number[], destinationFolder: string): Promise<void> {
+  async copyMessages(uids: number[], destinationFolder: string): Promise<Map<number, number> | null> {
     this.ensureConnected();
-    if (uids.length === 0) return;
+    if (uids.length === 0) return null;
     const copied = await this.op('COPY', this.client!.messageCopy(uids, destinationFolder, { uid: true }));
     if (!copied) throw this.commandFailed('COPY', 'COPY_FAILED');
+    return copied.uidMap ?? null;
   }
 
   /**
@@ -2118,7 +2265,10 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
   async deleteMailbox(path: string): Promise<void> {
     this.ensureConnected();
     try {
-      await this.op('DELETE mailbox', this.client!.mailboxDelete(path));
+      // ImapFlow answers with nothing, and no error, when it sent no DELETE.
+      if (!await this.op('DELETE mailbox', this.client!.mailboxDelete(path))) {
+        throw this.commandFailed('DELETE mailbox', 'DELETE_FAILED');
+      }
     } catch (e: any) {
       if (!/not.*exist|no.*such|nonexistent/i.test(e?.message || '')) throw e;
     }
@@ -2127,8 +2277,7 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
   /** Flat list of every mailbox path (for finding a label subtree). */
   async listMailboxPaths(): Promise<string[]> {
     this.ensureConnected();
-    const list = await this.op('LIST paths', this.client!.list());
-    return list.map((m: any) => m.path).filter(Boolean);
+    return (await this.listMailboxes('LIST paths')).map((m) => m.path).filter(Boolean);
   }
 
   /** True when the server speaks the Gmail IMAP extension (native labels). */
@@ -2151,9 +2300,9 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
   async getHierarchyDelimiter(): Promise<string> {
     this.ensureConnected();
     try {
-      const list = await this.op('LIST delimiter', this.client!.list());
-      const inbox = list.find((m: any) => (m.path || '').toUpperCase() === 'INBOX') ?? list[0];
-      return (inbox as any)?.delimiter || '/';
+      const list = await this.listMailboxes('LIST delimiter');
+      const inbox = list.find((m) => (m.path || '').toUpperCase() === 'INBOX') ?? list[0];
+      return inbox?.delimiter || '/';
     } catch {
       return '/';
     }
@@ -2225,11 +2374,15 @@ export class ImapFlowClient extends EventEmitter implements IIMAPClient {
     // Replace any prior handlers to avoid accumulation.
     this.detachIdleHandlers();
 
+    // Without a pool this connection does the other jobs, too, and says what goes
+    // from the folder it is in then. That UID is another mail's in the watched
+    // folder, which would leave the list for it: only the watched folder's counts.
+    const watched = this.getCurrentMailboxState()?.path;
     const handlers: IdleHandlers = {
       exists: (data) => callback({ type: 'new', uid: data.count }),
       flags: (data) =>
         callback({ type: 'update', seqNo: data.seq, uid: data.uid, flags: [...data.flags] }),
-      expunge: (data) => callback({ type: 'expunge', seqNo: data.seq, uid: data.uid }),
+      expunge: (data) => callback({ type: 'expunge', seqNo: data.seq, uid: data.path === watched ? data.uid : undefined }),
     };
     this.idleHandlers = handlers;
 

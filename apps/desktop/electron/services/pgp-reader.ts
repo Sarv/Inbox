@@ -23,7 +23,7 @@ import {
 
 import { logPgpFailure, pgpFlowCode } from './pgp-failure';
 import { normalizeEmail } from './pgp-key-store';
-import type { PgpKeyring } from './pgp-keyring';
+import type { PgpKeyring, PgpSignerTrust } from './pgp-keyring';
 
 const logger = createLogger('pgp-reader');
 
@@ -41,6 +41,11 @@ export interface PgpSignatureView {
    * address in From. A good signature by someone else is shown as such.
    */
   fromMatches: boolean;
+  /**
+   * What stands behind the signing key, for a valid signature that names From.
+   * Green needs `vouched`: a forged mail can bring its own key along.
+   */
+  signerTrust?: PgpSignerTrust;
 }
 
 export interface PgpViewAttachment {
@@ -105,10 +110,12 @@ export interface StoredSource {
   /** Lossless latin1 raw source, as the sync engine returns it. */
   raw: string;
   fromAddress: string | null;
+  /** The Autocrypt header it carries, when the sender's domain vouched for this very message. */
+  vouchedAutocrypt?: string;
 }
 
 export interface PgpReaderDeps {
-  keyring: () => Pick<PgpKeyring, 'openingKeys'>;
+  keyring: () => Pick<PgpKeyring, 'openingKeys' | 'signerTrust' | 'proveHeldKey'>;
   source: (emailId: string, accountId?: string) => Promise<StoredSource | null>;
 }
 
@@ -133,22 +140,28 @@ export class PgpReader {
       return pgpOpenFailure();
     }
     try {
-      const keys = await this.deps.keyring().openingKeys(source.fromAddress);
+      const ring = this.deps.keyring();
+      await this.learnFrom(ring, source, emailId);
+      const keys = await ring.openingKeys(source.fromAddress);
       const result = await openStoredPgp(Buffer.from(source.raw, 'latin1'), keys);
       // The verdict is all the renderer gets, and all the log gets: the library's reason is not kept.
       if (result.signature.status === 'invalid') logger.warn(`OpenPGP signature on ${emailId} did not verify`);
       const content = await readOpenedContent(result.content);
       this.remember(cacheKey(emailId, accountId), content);
       const from = source.fromAddress ? normalizeEmail(source.fromAddress) : null;
+      const { status, signerFingerprint, signerEmails, signedAt } = result.signature;
+      const fromMatches = from !== null && (signerEmails ?? []).includes(from);
       return {
         ok: true,
         wasEncrypted: result.wasEncrypted,
         signature: {
-          status: result.signature.status,
-          signerFingerprint: result.signature.signerFingerprint,
-          signerEmails: result.signature.signerEmails,
-          signedAt: result.signature.signedAt,
-          fromMatches: from !== null && (result.signature.signerEmails ?? []).includes(from),
+          status,
+          signerFingerprint,
+          // The address the message claims first: a key can name several, and the badge names one.
+          signerEmails: fromMatches ? [from, ...signerEmails!.filter((email) => email !== from)] : signerEmails,
+          signedAt,
+          fromMatches,
+          ...(status === 'valid' && fromMatches && signerFingerprint ? { signerTrust: ring.signerTrust(from, signerFingerprint) } : {}),
         },
         contentType: content.contentType,
         body: content.body,
@@ -158,6 +171,16 @@ export class PgpReader {
       // One answer for every cause; which one it was is the logged class and code.
       logPgpFailure(logger, `Could not open OpenPGP message ${emailId}`, error);
       return pgpOpenFailure(pgpFlowCode(error) === 'locked' ? 'locked' : 'failed');
+    }
+  }
+
+  /** What the message itself proves about its sender's key. The message opens whether or not that can be written down. */
+  private async learnFrom(ring: Pick<PgpKeyring, 'proveHeldKey'>, source: StoredSource, emailId: string): Promise<void> {
+    if (!source.vouchedAutocrypt || !source.fromAddress) return;
+    try {
+      await ring.proveHeldKey({ fromAddress: source.fromAddress, header: source.vouchedAutocrypt });
+    } catch (error) {
+      logPgpFailure(logger, `Could not weigh the key of OpenPGP message ${emailId}`, error);
     }
   }
 

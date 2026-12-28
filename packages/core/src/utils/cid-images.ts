@@ -89,12 +89,12 @@ export function hasCidRefs(html: string | null | undefined): boolean {
 }
 
 /** `<logo@host>` / ` logo@host ` → `logo@host`, lowercased for lookup. */
-function normalizeCid(cid: string): string {
+export function normalizeCid(cid: string): string {
   return cid.trim().replace(/^<|>$/g, '').toLowerCase();
 }
 
 /** Percent-decode a reference (RFC 2392 allows it); unparseable escapes stay literal. */
-function decodeRef(ref: string): string {
+export function decodeCidRef(ref: string): string {
   try {
     return decodeURIComponent(ref);
   } catch {
@@ -154,7 +154,7 @@ export function resolveCidImages(html: string, parts: readonly CidImagePart[]): 
 
   return html.replace(CID_REF, (match, delimiter: string, ref: string) => {
     const key = normalizeCid(ref);
-    const part = byCid.get(key) ?? byCid.get(normalizeCid(decodeRef(ref)));
+    const part = byCid.get(key) ?? byCid.get(normalizeCid(decodeCidRef(ref)));
     if (!part) return match;
 
     const cached = dataUris.get(key);

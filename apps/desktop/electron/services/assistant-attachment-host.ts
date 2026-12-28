@@ -3,7 +3,6 @@ import {
   waitForAbortableOperation,
 } from '@sarvinbox/core';
 
-import { getExtensionManager } from '../shared';
 
 import {
   requireAccountStorage,
@@ -14,7 +13,8 @@ import { AssistantAttachmentReader, type AssistantOwnedAttachment } from './assi
 import type { AssistantAttachmentRef } from './assistant-attachment-types';
 import { runAssistantAttachmentWorker } from './assistant-attachment-worker';
 import { ensureAssistantMailboxConnection, fetchAssistantMessageBody } from './assistant-mailbox-download';
-import { downloadScanners, getAttachmentOperationProtection } from './attachment-download-protection';
+import { getAttachmentOperationProtection } from './attachment-download-protection';
+import { scannersInUse } from './scanners-in-use';
 
 /** Resolve strictly, without the legacy active-account fallback or shared email-ID cache. */
 export async function resolveOwnedAssistantAttachment(ref: AssistantAttachmentRef): Promise<AssistantOwnedAttachment | null> {
@@ -102,7 +102,7 @@ export function createHostAssistantAttachmentReader(): AssistantAttachmentReader
     resolve: resolveOwnedAssistantAttachment,
     operations: getAttachmentOperationProtection,
     scannerReady: async ref => {
-      const scanners = downloadScanners(getExtensionManager()).filter(scanner => scanner.enabled && scanner.scanner);
+      const scanners = scannersInUse().filter(scanner => scanner.enabled && scanner.scanner);
       if (!scanners.length) return true;
       if (scanners.length !== 1 || !scanners[0].active || !scanners[0].granted) return false;
       // Assistant reads report a coverage gap instead of prompting for each file.

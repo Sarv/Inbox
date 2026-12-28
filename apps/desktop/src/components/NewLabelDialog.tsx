@@ -2,7 +2,9 @@ import type { Label } from '@sarvinbox/core';
 import { useEffect, useState } from 'react';
 
 import { LABEL_COLORS } from '../config/label-colors';
+import { useBackdropClose } from '../hooks/useBackdropClose';
 import { useEmailStore } from '../store/email-store';
+import { isConfirmDialogOpen } from '../utils/modal-alert';
 
 import { LabelColorPicker } from './LabelColorPicker';
 
@@ -37,12 +39,13 @@ export function NewLabelDialog({ labels, defaultParent = '', accountId, onClose,
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.preventDefault(); onClose(); }
+      if (e.key === 'Escape' && !isConfirmDialogOpen()) { e.preventDefault(); onClose(); }
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
+  const backdrop = useBackdropClose(onClose, { keepTyped: true });
   const canCreate = !!name.trim() && !(nest && !parent) && !busy;
 
   const create = async () => {
@@ -58,7 +61,8 @@ export function NewLabelDialog({ labels, defaultParent = '', accountId, onClose,
         // Only refresh the shared (active-account) store when creating for the
         // active account; foreign-account creates are refreshed by the caller.
         if (!accountId) await loadLabels();
-        onCreated?.(fullName);
+        // As it was saved: "A / B" becomes "A/B", and the name goes on mail.
+        onCreated?.(res.data?.name ?? fullName);
         onClose();
       } else {
         setError(res.error || 'Could not create label');
@@ -71,7 +75,7 @@ export function NewLabelDialog({ labels, defaultParent = '', accountId, onClose,
   return (
     <div
       className="fixed inset-0 z-[200] flex items-center justify-center bg-black/50 p-4"
-      onClick={onClose}
+      {...backdrop}
       role="dialog"
       aria-modal="true"
     >

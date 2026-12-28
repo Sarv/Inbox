@@ -598,7 +598,7 @@ export class SarvReputationProvider implements ReputationProvider {
 /** The distinct domains a message should be judged by: sender and Reply-To. */
 export function messageDomains(email: { fromAddress?: string | null; replyTo?: string | null }): string[] {
   const out = new Set<string>();
-  for (const addr of [email.fromAddress, email.replyTo]) {
+  for (const addr of [email.fromAddress, ...(email.replyTo ?? '').split(',')]) {
     const at = (addr || '').lastIndexOf('@');
     if (at < 0) continue;
     const d = (addr || '').slice(at + 1).trim().toLowerCase();

@@ -59,11 +59,12 @@ describe('sender-owned signature profile evidence', () => {
     expect(profile.website).toBeNull();
   });
 
-  it('accepts explicit legal company names even for a public mailbox and never treats a title as a name', () => {
-    const profile = extractDeterministicProfile(extractSignals('Regards,\nSales Manager\nAcme Ltd\nacme.example', 'sales@gmail.com'), 'sales@gmail.com');
-    expect(profile.fullName).toBeNull();
-    expect(profile.organization).toBe('Acme Ltd');
-    expect(profile.website).toBe('https://acme.example');
+  // A free mailbox says nothing about an employer, so a company there needs a
+  // signature that holds the sender's own name or address.
+  it('accepts a legal company name for a public mailbox only from the sender\'s own signature, and never treats a title as a name', () => {
+    const read = (from: string) => extractDeterministicProfile(extractSignals('Regards,\nAlice\nSales Manager\nAcme Ltd\nacme.example', from), from);
+    expect(read('alice@gmail.com')).toMatchObject({ fullName: null, title: 'Sales Manager', organization: 'Acme Ltd', website: 'https://acme.example' });
+    expect(read('sales@gmail.com')).toMatchObject({ fullName: null, organization: null, website: null });
   });
 
   it('does not promote ordinary body links or someone else\'s forwarded signature to profile fields', () => {

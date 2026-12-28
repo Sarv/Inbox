@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, existsSync, linkSync, symlinkSync } from 'fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, existsSync, linkSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { getLogLevel, setLogLevel, setLogSink } from '../../../../../../packages/core/src/utils/logger';
+import * as coreDb from '../../../../electron/services/__testing__/fake-core-db';
 
 /**
  * Installing an extension published on GitHub.
@@ -37,6 +38,7 @@ const h = vi.hoisted(() => ({
     id: string;
     version: string;
     enabled: boolean;
+    path?: string;
     settings?: Record<string, unknown>;
   }[],
   installCalls: [] as string[],
@@ -48,6 +50,10 @@ const h = vi.hoisted(() => ({
   /** Settings written back to the registry, in the order they were written. */
   settingsWrites: [] as { id: string; settings: Record<string, unknown> }[],
   installThrows: null as string | null,
+  /** The options each install was asked for with. */
+  installOptions: [] as unknown[],
+  /** What the registry has loaded from disk, by extension id. */
+  loaded: new Map<string, { manifest: unknown; path: string }>(),
   settingsThrows: null as string | null,
   /** What `app.getAppPath()` reports: apps/desktop, which is vitest's own cwd. */
   appDir: process.cwd(),
@@ -98,11 +104,14 @@ vi.mock('../../../../electron/services/net-fetch', () => ({
   },
 }));
 
+vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
+
 vi.mock('../../../../electron/shared', () => ({
   getExtensionManager: () => ({
     getInstalledExtensions: () => h.installed,
-    installExtension: async (path: string) => {
+    installExtension: async (path: string, options?: unknown) => {
       h.installCalls.push(path);
+      h.installOptions.push(options);
       // The staging folder is deleted as soon as the install returns, so what
       // it contained has to be captured while the manager can still see it.
       h.stagedFiles.push(listRecursively(path));
@@ -114,6 +123,7 @@ vi.mock('../../../../electron/shared', () => ({
     enableExtension: async (id: string) => { h.enabled.push(id); },
     disableExtension: async (id: string) => { h.disabled.push(id); },
     getRegistry: () => ({
+      getLoaded: (id: string) => h.loaded.get(id),
       updateSettings: async (id: string, settings: Record<string, unknown>) => {
         if (h.settingsThrows) throw new Error(h.settingsThrows);
         h.settingsWrites.push({ id, settings });
@@ -158,6 +168,9 @@ const MANIFEST = {
   main: 'dist/index.js',
   permissions: ['email:read', 'ui:notify'],
 };
+
+/** Manifest fields of an extension with a panel, laid out as the documentation says. */
+const PANEL = { contributes: { panels: [{ id: 'p', title: 'P', entry: 'panel/index.html' }] } };
 
 /**
  * The same files, packed the way the publisher packs them: from a staging
@@ -243,6 +256,7 @@ beforeAll(async () => {
 }, 60_000);
 
 beforeEach(() => {
+  coreDb.resetFakeCoreDb();
   h.userData = mkdtempSync(join(tmpdir(), 'sarvinbox-marketplace-'));
   // Tests that move the app directory must not move it for every later one:
   // "falls back to defaults" pointed it at a missing folder and every test
@@ -260,6 +274,8 @@ beforeEach(() => {
   h.disabled = [];
   h.settingsWrites = [];
   h.installThrows = null;
+  h.installOptions = [];
+  h.loaded = new Map();
   h.settingsThrows = null;
 });
 
@@ -331,6 +347,80 @@ describe('fetchCatalog', () => {
     const { fetchCatalog } = await loadService();
 
     expect((await fetchCatalog()).items[0].state).toBe('update-available');
+  });
+
+  // Breaks: an extension an older build installed without its panel folder keeps a panel
+  // that says "Panel file not found" for ever. Its version is the latest, so nothing
+  // would ever offer to put the missing page back.
+  it('offers the same version again for a copy whose panel page is missing', async () => {
+    const copy = join(h.userData, 'otp-code');
+    mkdirSync(copy, { recursive: true });
+    h.installed = [{ id: 'otp-code', version: '1.0.0', enabled: true }];
+    writeFileSync(join(copy, 'sarvinbox-extension.json'), JSON.stringify({ ...MANIFEST, main: undefined, ...PANEL }), 'utf-8');
+    h.loaded.set('otp-code', { manifest: { ...MANIFEST, ...PANEL }, path: copy });
+    h.responses.set(REGISTRY_URL, { body: registryFor(archiveFor()) });
+    const { fetchCatalog } = await loadService();
+
+    expect((await fetchCatalog()).items[0]).toMatchObject({ state: 'update-available', incomplete: true });
+
+    // With the page there, the copy is whole and nothing is offered.
+    mkdirSync(join(copy, 'panel'));
+    writeFileSync(join(copy, 'panel', 'index.html'), '<p>', 'utf-8');
+    const whole = (await fetchCatalog({ force: true })).items[0];
+    expect(whole.state).toBe('installed');
+    expect(whole.incomplete).toBeUndefined();
+  });
+
+  // Breaks (LT-132): an extension whose program file is gone did not load at the start, looks
+  // installed and up to date, and nothing offers to put its files back.
+  it('offers the same version again for a copy whose program is missing', async () => {
+    const copy = join(h.userData, 'otp-code');
+    mkdirSync(copy, { recursive: true });
+    writeFileSync(join(copy, 'sarvinbox-extension.json'), JSON.stringify({ ...MANIFEST, main: './index.js' }), 'utf-8');
+    h.installed = [{ id: 'otp-code', version: '1.0.0', enabled: true, path: copy }];
+    h.responses.set(REGISTRY_URL, { body: registryFor(archiveFor()) });
+    const { fetchCatalog } = await loadService();
+    expect((await fetchCatalog()).items[0]).toMatchObject({ state: 'update-available', incomplete: true });
+
+    // The program is there: something else kept it from loading, and installing it again is not the cure.
+    writeFileSync(join(copy, 'index.js'), '', 'utf-8');
+    expect((await fetchCatalog({ force: true })).items[0].state).toBe('installed');
+  });
+
+  // Breaks: a scanner that lost its program still loads, because it has a panel, and nothing
+  // offers to put the program back.
+  it('offers the same version again for a loaded copy whose program is missing', async () => {
+    const copy = join(h.userData, 'otp-code');
+    mkdirSync(join(copy, 'panel'), { recursive: true });
+    writeFileSync(join(copy, 'panel', 'index.html'), '<p>', 'utf-8');
+    writeFileSync(join(copy, 'sarvinbox-extension.json'), JSON.stringify({ ...MANIFEST, ...PANEL, main: './index.js' }), 'utf-8');
+    h.installed = [{ id: 'otp-code', version: '1.0.0', enabled: true }];
+    h.loaded.set('otp-code', { manifest: { ...MANIFEST, ...PANEL }, path: copy });
+    h.responses.set(REGISTRY_URL, { body: registryFor(archiveFor()) });
+    const { fetchCatalog } = await loadService();
+    expect((await fetchCatalog()).items[0]).toMatchObject({ state: 'update-available', incomplete: true });
+    writeFileSync(join(copy, 'index.js'), '', 'utf-8');
+    expect((await fetchCatalog({ force: true })).items[0].state).toBe('installed');
+  });
+
+  // Breaks: a folder that cannot be read for a moment (a locked disk) reads as a panel
+  // that is missing, and a healthy extension is offered to be installed again.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not call an unreadable panel folder a missing one', async () => {
+    const copy = join(h.userData, 'otp-code');
+    mkdirSync(join(copy, 'panel'), { recursive: true });
+    writeFileSync(join(copy, 'panel', 'index.html'), '<p>', 'utf-8');
+    chmodSync(join(copy, 'panel'), 0o000);
+    h.installed = [{ id: 'otp-code', version: '1.0.0', enabled: true }];
+    writeFileSync(join(copy, 'sarvinbox-extension.json'), JSON.stringify({ ...MANIFEST, main: undefined, ...PANEL }), 'utf-8');
+    h.loaded.set('otp-code', { manifest: { ...MANIFEST, ...PANEL }, path: copy });
+    h.responses.set(REGISTRY_URL, { body: registryFor(archiveFor()) });
+    const { fetchCatalog } = await loadService();
+
+    try {
+      expect((await fetchCatalog()).items[0].state).toBe('installed');
+    } finally {
+      chmodSync(join(copy, 'panel'), 0o700);
+    }
   });
 
   // An offline user must keep the catalogue they already had: failing closed
@@ -978,6 +1068,71 @@ describe('installFromRegistry', () => {
     warn.mockRestore();
   });
 
+  // Breaks: an extension from the catalogue loses its panel folder on the way in, and its
+  // panel says "Panel file not found" for everyone who installs it.
+  it('installs the panel folder of an extension that has a panel', async () => {
+    const archive = archiveFor({ ...MANIFEST, ...PANEL }, {
+      'panel/index.html': '<p>',
+      'panel/panel.css': 'p{}',
+      'panel/panel.js': '//',
+      'panel/logo.svg': '<svg/>',
+      'panel/shot.png': 'png',
+      'panel/notes.txt': 'not something a panel loads',
+      'panel/deep/more.html': 'folders inside it are not unpacked',
+    });
+    h.responses.set(REGISTRY_URL, { body: registryFor(archive) });
+    h.responses.set(ASSET_URL, { body: archive });
+    const { installFromRegistry } = await loadService();
+
+    await installFromRegistry('otp-code', ['email:read', 'ui:notify']);
+
+    expect(h.stagedFiles[0].sort()).toEqual([
+      'dist/index.js',
+      'panel/index.html',
+      'panel/logo.svg',
+      'panel/panel.css',
+      'panel/panel.js',
+      'panel/shot.png',
+      'sarvinbox-extension.json',
+    ]);
+  });
+
+  // Breaks: an archive that keeps its page somewhere the app does not unpack installs as a
+  // success with a dead panel, and an update that does so takes the working copy with it.
+  it.each([
+    ['its page is not in the archive', 'panel/index.html', {}],
+    ['its page is outside the panel folder', 'ui/index.html', { 'ui/index.html': '<p>' }],
+    ['its page points out of the folder', '../index.html', {}],
+  ])('refuses a panel extension when %s, before the installed copy is touched', async (_case, entry, files) => {
+    h.installed = [{ id: 'otp-code', version: '0.9.0', enabled: true }];
+    const archive = archiveFor({ ...MANIFEST, contributes: { panels: [{ id: 'p', title: 'P', entry }] } }, files);
+    h.responses.set(REGISTRY_URL, { body: registryFor(archive) });
+    h.responses.set(ASSET_URL, { body: archive });
+    const { installFromRegistry } = await loadService();
+
+    await expect(installFromRegistry('otp-code', ['email:read', 'ui:notify'])).rejects.toMatchObject({
+      code: 'EXTENSION_ARCHIVE_INCOMPLETE',
+    });
+    expect(h.installCalls).toEqual([]);
+    expect(h.uninstalled).toEqual([]);
+  });
+
+  // Breaks: an extension that cannot start stays installed and switched on after its first
+  // install, or a failed update takes away an extension the user had. Only a first install
+  // may be taken back: the previous copy is already gone when an update is started.
+  it('lets only a first install be undone when it cannot start', async () => {
+    const archive = archiveFor();
+    h.responses.set(REGISTRY_URL, { body: registryFor(archive) });
+    h.responses.set(ASSET_URL, { body: archive });
+    const { installFromRegistry } = await loadService();
+
+    await installFromRegistry('otp-code', ['email:read', 'ui:notify']);
+    h.installed = [{ id: 'otp-code', version: '0.9.0', enabled: true }];
+    await installFromRegistry('otp-code', ['email:read', 'ui:notify']);
+
+    expect(h.installOptions).toEqual([{ undoIfItCannotStart: true }, { undoIfItCannotStart: false }]);
+  });
+
   it('removes the previous copy first so an update can land', async () => {
     h.installed = [{ id: 'otp-code', version: '0.9.0', enabled: true }];
     const archive = archiveFor();
@@ -1229,6 +1384,79 @@ describe('installSystemExtensions', () => {
 
     expect(h.installCalls).toEqual([]);
     expect(h.requested).toEqual([]);
+  });
+
+  /** The next launch of the same profile, with these extensions installed. */
+  async function nextLaunch(installed: string[]): Promise<void> {
+    h.installed = installed.map((id) => ({ id, version: '1.0.0', enabled: true }));
+    h.installCalls.length = 0;
+    h.enabled.length = 0;
+    await (await loadService()).installSystemExtensions();
+  }
+
+  // Regression: a default extension the user removed was back at the next launch.
+  it('does not bring back an extension the user removed', async () => {
+    appWithSeed('1.0.0');
+    await nextLaunch([]);
+    expect(h.enabled).toEqual(['otp-code']);
+    await nextLaunch([]); // removed meanwhile
+    expect(h.installCalls).toEqual([]);
+  });
+
+  // Regression: the same for a profile that had the extension before the app
+  // began to remember it, which is everybody at the time of the update.
+  it('also remembers one that was installed before the update', async () => {
+    appWithSeed('1.0.0');
+    await nextLaunch(['otp-code']);
+    expect(h.installCalls).toEqual([]);
+    await nextLaunch([]);
+    expect(h.installCalls).toEqual([]);
+  });
+
+  // Breaks if one failed first run (offline, disk full) leaves the profile
+  // without its default extension for good.
+  it('tries again at the next launch when the install failed', async () => {
+    appWithSeed('1.0.0');
+    h.installThrows = 'disk full';
+    await nextLaunch([]);
+    h.installThrows = null;
+    await nextLaunch([]);
+    expect(h.enabled).toEqual(['otp-code']);
+  });
+
+  // The same for an extension the build carried no copy of: asked from the
+  // registry, once it can be reached, and once only.
+  it('remembers one that came from the registry, and only when it arrived', async () => {
+    appWithSeed('1.0.0');
+    rmSync(join(h.appDir, 'build'), { recursive: true });
+    await nextLaunch([]); // registry unreachable
+    expect(h.installCalls).toEqual([]);
+    publishRelease();
+    await nextLaunch([]);
+    expect(h.enabled).toEqual(['otp-code']);
+    await nextLaunch([]);
+    expect(h.installCalls).toEqual([]);
+  });
+
+  // Breaks if a core DB that cannot be read passes for "never had it": every
+  // removed extension would come back on such a launch.
+  it('installs nothing when it cannot read whether the profile had it', async () => {
+    appWithSeed('1.0.0');
+    coreDb.state.fail.add('meta-read');
+    await nextLaunch([]);
+    expect(h.installCalls).toEqual([]);
+    expect(h.requested).toEqual([]);
+    coreDb.state.fail.clear();
+    await nextLaunch([]);
+    expect(h.enabled).toEqual(['otp-code']);
+  });
+
+  // Breaks if a marker that cannot be written fails the install, or startup.
+  it('keeps the extension when the marker cannot be written', async () => {
+    appWithSeed('1.0.0');
+    coreDb.state.fail.add('meta-write');
+    await nextLaunch([]);
+    expect(h.enabled).toEqual(['otp-code']);
   });
 });
 

@@ -10,16 +10,20 @@
  * unlocked once, then re-sealed by the keychain.
  *
  * WHICH KEY FOR A RECIPIENT. By where it came from, most trusted first:
- * imported by the user, the recipient's own domain (WKD), keys.openpgp.org
- * (which verifies the address), then Autocrypt (a header anyone who can send
- * mail as that address could have written). Within a tier the newest usable
- * key wins; for Autocrypt, the most recently SEEN one, as the spec says.
+ * imported or confirmed by the user, the recipient's own domain (WKD),
+ * keys.openpgp.org (which verifies the address), then Autocrypt: first keys
+ * from mail the sender's domain vouched for, last those from mail nobody
+ * vouched for (a header anyone who can type that address could have written).
+ * Within a tier the newest usable key wins; for Autocrypt, the most recently
+ * SEEN one, as the spec says. The same tiers say what a signature is worth
+ * (`signerTrust`).
  *
  * NETWORK. Only `resolveRecipients({ discover: true })` looks anything up, and
  * only as far as the user's settings allow; an unreadable settings store asks
  * nobody. Answers are remembered for the session — "no key" for an hour, a
  * failed lookup for five minutes — so typing in the To field does not hammer
- * anybody's server.
+ * anybody's server. A failed lookup is reported as `unknown`, never as "no
+ * key": the composer must not send in the clear on it.
  */
 import {
   generateKeyPair,
@@ -40,6 +44,8 @@ import {
   type PgpPrefs,
 } from '@sarvinbox/core/pgp';
 
+import { isLongEnoughPassphrase } from '../../src/config/pgp-passphrase';
+
 import type { KeyLookupPolicy, KeyLookupResult } from './pgp-key-lookup';
 import {
   normalizeEmail,
@@ -58,7 +64,20 @@ export const NO_KEY_TTL_MS = 60 * 60 * 1000;
 export const FAILED_LOOKUP_TTL_MS = 5 * 60 * 1000;
 
 /** Source tiers, most trusted first. */
-const SOURCE_ORDER: readonly PgpKeySource[] = ['manual', 'wkd', 'keyserver', 'autocrypt'];
+const SOURCE_ORDER: readonly PgpKeySource[] = ['manual', 'wkd', 'keyserver', 'autocrypt-verified', 'autocrypt'];
+
+/** Only a mail nobody vouched for brought it: anyone may have made this key. */
+const isUnproven = (source: PgpKeySource): boolean => source === 'autocrypt';
+
+/**
+ * What stands behind the key that signed a message, for the address in From:
+ * - `vouched`: the user's own, imported or confirmed by them, from a key
+ *   directory, or from a mail the sender's domain vouched for.
+ * - `unproven`: only a mail nobody vouched for brought it — perhaps this very
+ *   one. Its signature says nothing about who wrote the message.
+ * - `conflicting`: unproven, and another key of this sender IS vouched for.
+ */
+export type PgpSignerTrust = 'vouched' | 'unproven' | 'conflicting';
 
 /**
  * Why the keyring refused — for the caller's branch and the local log only:
@@ -98,7 +117,12 @@ export interface ContactKeySummary extends PgpKeyInfo {
 
 export type RecipientKeyStatus =
   | { email: string; status: 'key'; source: PgpKeySource | 'own'; fingerprint: string }
-  | { email: string; status: 'none' };
+  /**
+   * `none`: everyone the settings allow was asked, and there is no key.
+   * `unknown`: a lookup failed, so nobody can say. Both read the same on screen
+   * (CASA 4.1.4), but only `none` lets a message go out in the clear by itself.
+   */
+  | { email: string; status: 'none' | 'unknown' };
 
 export interface PgpKeyringDeps {
   store: PgpKeyStore;
@@ -109,10 +133,14 @@ export interface PgpKeyringDeps {
   prefs: () => PgpPrefs;
   /** Wall clock, ms since the epoch. */
   now: () => number;
+  /** Told whenever a key was added, changed or removed, so open screens ask again. */
+  onKeysChanged?: () => void;
 }
 
 interface LookupMemo {
   until: number;
+  /** What the lookup ended with. */
+  status: 'none' | 'unknown';
 }
 
 export class PgpKeyring {
@@ -120,13 +148,17 @@ export class PgpKeyring {
   private readonly opened = new Map<string, PrivateKey>();
   private readonly infoCache = new Map<string, PgpKeyInfo>();
   private readonly lookupMemo = new Map<string, LookupMemo>();
-  /** address → the Autocrypt keydata last recorded this session, to skip re-parsing it on every message. */
+  /** address → the Autocrypt keydata (and how it was vouched for) last recorded this session, to skip re-parsing it on every message. */
   private readonly autocryptSeen = new Map<string, string>();
 
   constructor(private readonly deps: PgpKeyringDeps) {}
 
   keychainAvailable(): boolean {
     return this.deps.keychain.isAvailable();
+  }
+
+  private changed(): void {
+    this.deps.onKeysChanged?.();
   }
 
   private iso(): string {
@@ -201,7 +233,8 @@ export class PgpKeyring {
         imported.push(await this.storeOwn(unlocked, null));
         continue;
       }
-      if (!passphrase) throw new PgpKeyringError('passphrase-required');
+      // A key with none of its own gets this one, so it is held to what a new key's is.
+      if (!passphrase || (!protectedOnDisk && !isLongEnoughPassphrase(passphrase))) throw new PgpKeyringError('passphrase-required');
       const lockedCopy = protectedOnDisk ? original : await protectPrivateKey(unlocked, passphrase);
       imported.push(await this.storeOwn(unlocked, lockedCopy));
     }
@@ -230,6 +263,7 @@ export class PgpKeyring {
     this.deps.store.putOwnKey(row);
     this.infoCache.delete(info.fingerprint);
     this.opened.set(info.fingerprint, privateKey);
+    this.changed();
     return this.summarizeOwn(row);
   }
 
@@ -275,11 +309,15 @@ export class PgpKeyring {
   deleteOwnKey(fingerprint: string): boolean {
     this.opened.delete(fingerprint);
     this.infoCache.delete(fingerprint);
-    return this.deps.store.deleteOwnKey(fingerprint);
+    const deleted = this.deps.store.deleteOwnKey(fingerprint);
+    if (deleted) this.changed();
+    return deleted;
   }
 
   setSignByDefault(fingerprint: string, on: boolean): boolean {
-    return this.deps.store.setSignByDefault(fingerprint, on);
+    const found = this.deps.store.setSignByDefault(fingerprint, on);
+    if (found) this.changed();
+    return found;
   }
 
   /** Own keys whose user IDs carry `email`, newest first. */
@@ -342,6 +380,19 @@ export class PgpKeyring {
     return { decryptionKeys, lockedKeys, verificationKeys };
   }
 
+  /**
+   * What stands behind the key a message from `senderEmail` was signed with —
+   * by the (address, key) pair, never by the key alone: a key vouched for under
+   * one address says nothing about another address it also claims.
+   */
+  signerTrust(senderEmail: string, signerFingerprint: string): PgpSignerTrust {
+    if (this.deps.store.getOwnKey(signerFingerprint)) return 'vouched';
+    const rows = this.deps.store.contactKeysFor(senderEmail);
+    const signer = rows.find((row) => row.fingerprint === signerFingerprint);
+    if (signer && !isUnproven(signer.source)) return 'vouched';
+    return rows.some((row) => !isUnproven(row.source)) ? 'conflicting' : 'unproven';
+  }
+
   private async readLocked(row: OwnKeyRow): Promise<PrivateKey> {
     const sealed = unseal(this.deps.keychain, row.secret);
     const armored = sealed.protection === 'passphrase' ? sealed.armoredProtectedKey : sealed.armoredPrivateKey;
@@ -394,40 +445,77 @@ export class PgpKeyring {
     preferEncrypt: AutocryptPreferEncrypt | null,
     seenAt: string = this.iso(),
   ): void {
-    this.deps.store.upsertContactKey({ email, fingerprint, publicKey, source, preferEncrypt, lastSeen: seenAt });
+    const written = this.deps.store.upsertContactKey({ email, fingerprint, publicKey, source, preferEncrypt, lastSeen: seenAt });
     this.infoCache.delete(fingerprint);
     this.lookupMemo.delete(normalizeEmail(email));
+    if (written) this.changed();
+  }
+
+  /** The user compared the key's fingerprint with its owner. False when that key is not held. */
+  confirmContactKey(email: string, fingerprint: string): boolean {
+    const confirmed = this.deps.store.confirmContactKey(email, fingerprint);
+    if (confirmed) this.changed();
+    return confirmed;
   }
 
   deleteContactKey(email: string, fingerprint: string): boolean {
     this.autocryptSeen.delete(normalizeEmail(email));
-    return this.deps.store.deleteContactKey(email, fingerprint);
+    const deleted = this.deps.store.deleteContactKey(email, fingerprint);
+    if (deleted) this.changed();
+    return deleted;
   }
 
   /**
    * Record the key an incoming message's Autocrypt header offers. Only the
    * header for the message's own From address counts (the spec's rule — a
    * header naming anyone else is ignored), and only a key that can encrypt.
-   * Returns whether a key was recorded.
+   * `vouched`: the sender's domain vouched for the message; without it the key
+   * is held as unproven. Returns whether a key was recorded.
    */
-  async recordAutocrypt(input: { fromAddress: string; header: string; sentAt: string }): Promise<boolean> {
+  async recordAutocrypt(input: { fromAddress: string; header: string; sentAt: string; vouched: boolean }): Promise<boolean> {
     const parsed = parseAutocryptHeader(input.header);
     const from = normalizeEmail(input.fromAddress);
     if (!parsed || parsed.addr !== from) return false;
-    const digest = parsed.keydata.toString('base64');
+    const source: PgpKeySource = input.vouched ? 'autocrypt-verified' : 'autocrypt';
+    // The source is part of it: the same key in a mail that passed is news.
+    const digest = `${source} ${parsed.keydata.toString('base64')}`;
     if (this.autocryptSeen.get(from) === digest) return true;
-    let key: PublicKey;
-    try {
-      key = await readAnyKey(parsed.keydata);
-    } catch {
-      return false;
-    }
-    const info = await inspectKey(key);
-    if (!info.canEncrypt || info.isRevoked || info.isExpired) return false;
-    const publicArmored = key.isPrivate() ? key.toPublic().armor() : key.armor();
-    this.storeContact(from, info.fingerprint, publicArmored, 'autocrypt', parsed.preferEncrypt, input.sentAt);
+    const offered = await this.usableKeyIn(parsed.keydata);
+    if (!offered) return false;
+    this.storeContact(from, offered.fingerprint, offered.publicKey, source, parsed.preferEncrypt, input.sentAt);
     this.autocryptSeen.set(from, digest);
     return true;
+  }
+
+  /**
+   * A stored mail the sender's domain vouched for carries this Autocrypt
+   * header: a key held for the address as unproven, because it was learned
+   * before the app told the two apart, is proven by it. Only that: a key the
+   * user deleted, or never had, is not learned from old mail.
+   */
+  async proveHeldKey(input: { fromAddress: string; header: string }): Promise<boolean> {
+    const from = normalizeEmail(input.fromAddress);
+    const unproven = this.deps.store.contactKeysFor(from).filter((row) => isUnproven(row.source));
+    if (unproven.length === 0) return false;
+    const parsed = parseAutocryptHeader(input.header);
+    const offered = parsed?.addr === from ? await this.usableKeyIn(parsed.keydata) : null;
+    const held = unproven.find((row) => row.fingerprint === offered?.fingerprint);
+    if (!parsed || !offered || !held) return false;
+    this.storeContact(from, held.fingerprint, offered.publicKey, 'autocrypt-verified', parsed.preferEncrypt, held.lastSeen);
+    return true;
+  }
+
+  /** The public key in an Autocrypt header, or null when it is none, or none mail can be encrypted to. */
+  private async usableKeyIn(keydata: Buffer): Promise<{ fingerprint: string; publicKey: string } | null> {
+    let key: PublicKey;
+    try {
+      key = await readAnyKey(keydata);
+    } catch {
+      return null;
+    }
+    const info = await inspectKey(key);
+    if (!info.canEncrypt || info.isRevoked || info.isExpired) return null;
+    return { fingerprint: info.fingerprint, publicKey: key.isPrivate() ? key.toPublic().armor() : key.armor() };
   }
 
   // ============================================================ recipients
@@ -440,7 +528,7 @@ export class PgpKeyring {
       if (tier.length === 0) continue;
       const keys = await Promise.all(tier.map((row) => readAnyKey(row.publicKey)));
       const picked =
-        source === 'autocrypt'
+        source === 'autocrypt' || source === 'autocrypt-verified'
           ? await this.firstUsable(keys, email)
           : await pickEncryptionKey(keys, email);
       if (picked) return { key: picked, source };
@@ -457,38 +545,44 @@ export class PgpKeyring {
     return null;
   }
 
-  /** Where each recipient stands, looking keys up on the network only when asked and allowed. */
-  async resolveRecipients(emails: string[], options: { discover: boolean }): Promise<RecipientKeyStatus[]> {
+  /**
+   * Where each recipient stands, looking keys up on the network only when asked
+   * and allowed. `retryFailed`: a lookup that failed is made again now, for a
+   * message that waits for it.
+   */
+  async resolveRecipients(emails: string[], options: { discover: boolean; retryFailed?: boolean }): Promise<RecipientKeyStatus[]> {
     const unique = [...new Set(emails.map(normalizeEmail).filter(Boolean))];
-    return Promise.all(unique.map((email) => this.resolveOne(email, options.discover)));
+    return Promise.all(unique.map((email) => this.resolveOne(email, options)));
   }
 
-  private async resolveOne(email: string, discover: boolean): Promise<RecipientKeyStatus> {
+  private async resolveOne(email: string, options: { discover: boolean; retryFailed?: boolean }): Promise<RecipientKeyStatus> {
     const own = await this.ownPublicKeyFor(email);
     if (own) return { email, status: 'key', source: 'own', fingerprint: own.getFingerprint().toUpperCase() };
     const held = await this.contactKeyFor(email);
     if (held) return { email, status: 'key', source: held.source, fingerprint: held.key.getFingerprint().toUpperCase() };
-    if (!discover) return { email, status: 'none' };
-    const found = await this.discover(email);
-    return found ? { email, status: 'key', source: found.source, fingerprint: found.fingerprint } : { email, status: 'none' };
+    if (!options.discover) return { email, status: 'none' };
+    const found = await this.discover(email, options.retryFailed === true);
+    return typeof found === 'string' ? { email, status: found } : { email, status: 'key', ...found };
   }
 
-  private async discover(email: string): Promise<{ source: PgpKeySource; fingerprint: string } | null> {
+  private async discover(email: string, retryFailed: boolean): Promise<{ source: PgpKeySource; fingerprint: string } | LookupMemo['status']> {
     const memo = this.lookupMemo.get(email);
-    if (memo && memo.until > this.deps.now()) return null;
+    if (memo && memo.until > this.deps.now() && !(retryFailed && memo.status === 'unknown')) return memo.status;
     let prefs: PgpPrefs;
     try {
       prefs = this.deps.prefs();
     } catch {
-      // Fail closed: nothing leaves the machine on settings nobody can read.
-      return null;
+      // Fail closed: nothing leaves the machine on settings nobody can read,
+      // and nobody was asked, so nothing says there is no key.
+      return 'unknown';
     }
     const policy = { wkd: prefs.wkdLookup, keyserver: prefs.keyserverLookup };
-    if (!policy.wkd && !policy.keyserver) return null;
+    if (!policy.wkd && !policy.keyserver) return 'none';
     const result = await this.deps.lookup(email, policy);
     if (!result.key) {
-      this.lookupMemo.set(email, { until: this.deps.now() + (result.failed ? FAILED_LOOKUP_TTL_MS : NO_KEY_TTL_MS) });
-      return null;
+      const status = result.failed ? 'unknown' : 'none';
+      this.lookupMemo.set(email, { status, until: this.deps.now() + (result.failed ? FAILED_LOOKUP_TTL_MS : NO_KEY_TTL_MS) });
+      return status;
     }
     this.storeContact(email, result.key.fingerprint, result.key.armoredPublicKey, result.key.source, null);
     return { source: result.key.source, fingerprint: result.key.fingerprint };

@@ -32,6 +32,8 @@ export interface PgpUnlockFormProps {
   recheck: () => Promise<boolean>;
   /** Called once `recheck` says the key is open. */
   onUnlocked?: () => void;
+  /** Off where the user may be typing something else as the form appears. */
+  autoFocus?: boolean;
 }
 
 /**
@@ -41,7 +43,7 @@ export interface PgpUnlockFormProps {
  * 4.1.4: no "wrong passphrase" as opposed to anything else), and the form
  * stays for another try.
  */
-export function PgpUnlockForm({ recheck, onUnlocked }: PgpUnlockFormProps) {
+export function PgpUnlockForm({ recheck, onUnlocked, autoFocus = true }: PgpUnlockFormProps) {
   const [passphrase, setPassphrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -70,7 +72,7 @@ export function PgpUnlockForm({ recheck, onUnlocked }: PgpUnlockFormProps) {
     <form onSubmit={submit} className="mt-3 flex flex-wrap items-center gap-2">
       <input
         type="password"
-        autoFocus
+        autoFocus={autoFocus}
         value={passphrase}
         onChange={(event) => setPassphrase(event.target.value)}
         placeholder="Key passphrase"

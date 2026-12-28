@@ -119,7 +119,7 @@ export function EraseLocalDataSection() {
     }
   };
 
-  return <section aria-label="Erase all local data" className="space-y-4 border-t border-border pt-6">
+  return <section aria-label="Erase all local data" className="space-y-4">
     <div><h3 ref={sectionHeading} tabIndex={-1} className="text-sm font-semibold uppercase tracking-wider text-muted-foreground outline-none">Erase all local data</h3><p className="mt-3 text-sm leading-6 text-muted-foreground">Reset one Inbox profile on this computer. This permanently removes its downloaded mail and attachments, accounts, saved passwords and sign-in tokens, drafts and outbox, Inbox Agent chats, contacts, local calendars, and settings.</p></div>
     <p className="text-sm leading-6 text-muted-foreground">Mail on your email servers and the other Inbox profile are unaffected. Browser sign-in sessions and the operating system’s Keychain encryption master are preserved. Local-only drafts, queued messages, contacts, and calendar events cannot be recovered by syncing again.</p>
     <fieldset disabled={blocked || loading || open} className="space-y-2"><legend className="mb-2 text-sm font-medium">Profile to erase</legend>{state?.profiles.map(entry => <label key={entry.id} className={`flex items-start gap-3 rounded-md border px-3 py-3 ${selected === entry.id ? 'border-foreground/40 bg-muted/40' : 'border-border'} ${blocked || loading || open ? 'opacity-60' : 'cursor-pointer hover:bg-muted/40'}`}>
@@ -132,7 +132,7 @@ export function EraseLocalDataSection() {
     {receipt && <p role="status" className="text-sm text-muted-foreground">{receipt}</p>}
     <div className="flex flex-wrap gap-2"><button type="button" onClick={begin} disabled={!canOpen || open} className={DESTRUCTIVE}><Trash2 size={15} />Erase all local data…</button><button type="button" disabled={blocked || loading || open} onClick={() => void refresh()} className={`inline-flex items-center gap-2 ${BUTTON}`}><RefreshCw size={14} />Refresh profile status</button></div>
 
-    {open && <div role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId} className="fixed inset-0 z-[250] flex items-center justify-center bg-black/45 p-4" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
+    {open && <div role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId} className="fixed inset-0 !m-0 z-[250] flex items-center justify-center bg-black/45 p-4" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
       <div ref={dialog} className="max-h-full w-full max-w-lg overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-xl">
         <div className="flex items-start justify-between gap-3"><h2 ref={heading} id={titleId} tabIndex={-1} className="text-lg font-semibold outline-none">Erase {selected} local data?</h2><button type="button" onClick={close} disabled={blocked} aria-label="Close erase local data dialog" className="rounded p-1 text-muted-foreground enabled:hover:bg-muted enabled:hover:text-foreground disabled:opacity-50"><X size={18} /></button></div>
         <p id={descriptionId} className="mt-3 text-sm leading-6 text-muted-foreground">This permanently erases all local data for the <strong className="font-semibold text-foreground">{selected}</strong> profile. Unsynced drafts, outbox messages, chats, contacts, and local calendar data will be lost. Mail on the server, the other profile, browser sign-in, and the OS Keychain encryption master are unaffected.</p>

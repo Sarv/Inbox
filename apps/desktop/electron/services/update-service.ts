@@ -30,6 +30,7 @@ import { getMainWindow } from '../shared';
 import { withoutHomeDir } from '../utils/log-path';
 import { restoreAndFocusWindow } from '../utils/window-focus';
 
+import { prepareForUpdateRestart } from './shutdown-order';
 import { verifyUpdate } from './update-manifest';
 import {
   CHECK_INTERVAL_MS,
@@ -611,17 +612,22 @@ export const setAutoUpdateEnabled = (enabled: boolean): UpdateState => {
   return state;
 };
 
+/** 'not-ready': nothing is staged. 'cancelled': the user chose to go on writing a message that could not be saved. */
+export type UpdateInstall = 'started' | 'not-ready' | 'cancelled';
+
 /**
  * Quit and install the staged update, relaunching afterwards.
  *
- * Returns false when nothing is staged, so the renderer can keep the dialog
- * open rather than appearing to do nothing.
+ * Anything but 'started' leaves the app running, so the renderer can keep the
+ * dialog open rather than appearing to do nothing. The messages being written
+ * are kept first: quitAndInstall closes the windows itself, before the quit.
  */
-export const installUpdateAndRestart = (): boolean => {
+export const installUpdateAndRestart = async (): Promise<UpdateInstall> => {
   if (state.phase !== 'downloaded') {
     logger.warn('[Update] Install requested with no staged update (phase:', state.phase, ')');
-    return false;
+    return 'not-ready';
   }
+  if (!(await prepareForUpdateRestart())) return 'cancelled';
 
   // An installed update supersedes both answers: a skip recorded for this
   // version would otherwise suppress the post-install "up to date" state, and a
@@ -634,7 +640,7 @@ export const installUpdateAndRestart = (): boolean => {
   // isSilent: false so Windows shows the installer's progress; isForceRunAfter
   // relaunches on every platform once the swap completes.
   setImmediate(() => autoUpdater.quitAndInstall(false, true));
-  return true;
+  return 'started';
 };
 
 /** Record "Skip this version" — no further prompts for this exact version. */

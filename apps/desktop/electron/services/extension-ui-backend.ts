@@ -12,8 +12,9 @@
  * of title text, or dismiss another extension's card.
  *
  * Sends are fire-and-forget by design: `notify` is synchronous in the extension
- * API, and a card that arrives when no window is open is simply lost — the
- * information it carries (a code, a countdown) is worthless later anyway.
+ * API. A card raised while no window is listening waits for one, because the
+ * extension has no way to know nobody saw it: "your trial ends in 3 days", raised
+ * while the app was starting, was noted as given and never said again.
  */
 
 import {
@@ -24,28 +25,48 @@ import {
   type SanitizedExtensionNotification,
 } from '@sarvinbox/core';
 
-import { sendToWindow } from '../shared';
+import { findStorageForEmail, getAccountIdForStorage, sendToWindow } from '../shared';
 
 const logger = createLogger('extension-ui-backend');
 
 /** Problem cards waiting for a window, by card id, so the same one is not told twice. */
 const heldProblems = new Map<string, SanitizedExtensionNotification>();
 
+/** Every other card waiting for a window, oldest first, by card id. */
+const heldCards = new Map<string, SanitizedExtensionNotification>();
+
+/** How many of those wait. More would open the window under a pile of cards. */
+export const MAX_HELD_CARDS = 5;
+
+/** Keep a card for the next window, in place of an older one with its id. */
+function holdCard(card: SanitizedExtensionNotification): void {
+  heldCards.delete(card.id);
+  heldCards.set(card.id, card);
+  const oldest = heldCards.keys().next().value;
+  if (heldCards.size > MAX_HELD_CARDS && oldest !== undefined) heldCards.delete(oldest);
+}
+
 /** Whether a card stack has asked yet, which is what says a push will reach one. */
 let windowListening = false;
 
 /**
- * Problem cards the window has not asked for yet.
+ * Cards the window has not asked for yet, in the order to show them: the last one ends on
+ * top of the stack, so those about extensions with a problem come last.
  *
  * Extensions start before the window exists, and the card stack mounts later still,
  * so a push at that moment reaches nobody. An extension that stopped working at
  * launch is exactly what must not be lost that way. The window asks for these once
  * it is listening, which also empties them: a card shown once is not shown again.
+ * One whose time ran out while it waited (a code, a countdown) is not handed over.
  */
-export function takeHeldProblems(): SanitizedExtensionNotification[] {
+export function takeHeldProblems(now: number = Date.now()): SanitizedExtensionNotification[] {
   windowListening = true;
-  const held = Array.from(heldProblems.values());
+  const held = [
+    ...Array.from(heldCards.values()).filter((card) => card.expiresAt === undefined || card.expiresAt > now),
+    ...heldProblems.values(),
+  ];
   heldProblems.clear();
+  heldCards.clear();
   return held;
 }
 
@@ -66,6 +87,28 @@ export const EXTENSION_OPEN_PANEL_CHANNEL = 'extensions:openPanel';
 /** Renderer channel asking for a message to be opened in the mail view. */
 export const EXTENSION_OPEN_MESSAGE_CHANNEL = 'extensions:openMessage';
 
+/** The app's own card that says extensions did not start at launch: whose card it is, and its id there. */
+export const HELD_BACK_CARD = { source: 'sarv-inbox', id: 'extensions-held-back' } as const;
+
+/**
+ * The extensions were turned on again, so that card is no longer true: take it off the
+ * screen, or out of the ones waiting for a window. Not part of `dismiss`, which any
+ * extension can call: that must not take back a problem card about the extension itself.
+ */
+export function dismissHeldBackCard(send: (channel: string, payload: unknown) => boolean = sendToWindow): void {
+  const id = namespaceNotificationId(HELD_BACK_CARD.source, HELD_BACK_CARD.id);
+  if (id) heldProblems.delete(id);
+  createExtensionUIBackend(send).dismiss(HELD_BACK_CARD.source, HELD_BACK_CARD.id);
+}
+
+/**
+ * The account a message is in, for an extension that named only the message. The window
+ * would look for it in the active account and open nothing when it is in another.
+ */
+function accountOf(emailId: string): string | undefined {
+  return getAccountIdForStorage(findStorageForEmail(emailId)) ?? undefined;
+}
+
 /**
  * Build the UI backend handed to `ExtensionManager`.
  *
@@ -84,12 +127,16 @@ export function createExtensionUIBackend(
         logger.warn(`Dropped an unrenderable notification from ${extensionId}`);
         return;
       }
-      send(EXTENSION_NOTIFY_CHANNEL, card);
+      if (card.emailId && !card.accountId) card.accountId = accountOf(card.emailId);
+      // Held only if it has nowhere to go, as in `reportProblem`.
+      const delivered = send(EXTENSION_NOTIFY_CHANNEL, card);
+      if (!delivered || !windowListening) holdCard(card);
     },
 
     dismiss(extensionId: string, notificationId: string): void {
       const id = namespaceNotificationId(extensionId, notificationId);
       if (!id) return;
+      heldCards.delete(id);
       send(EXTENSION_DISMISS_CHANNEL, { id, extensionId });
     },
 
@@ -115,7 +162,7 @@ export function createExtensionUIBackend(
     openMessage(extensionId: string, emailId: string, accountId?: string): void {
       if (!emailId) return;
       logger.info(`Extension '${extensionId}' opened message ${emailId}`);
-      send(EXTENSION_OPEN_MESSAGE_CHANNEL, { extensionId, emailId, accountId });
+      send(EXTENSION_OPEN_MESSAGE_CHANNEL, { extensionId, emailId, accountId: accountId || accountOf(emailId) });
     },
 
     reportProblem(extensionId: string, notification: unknown): void {

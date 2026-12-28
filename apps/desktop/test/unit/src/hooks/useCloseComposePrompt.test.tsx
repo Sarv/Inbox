@@ -15,25 +15,26 @@ import { act, fire, render } from '../../../helpers/render';
 
 type Api = ReturnType<typeof useCloseComposePrompt>;
 
-function Probe({ action, onSave, onDiscard, onApi }: {
-  action: CloseAction; onSave: () => void; onDiscard: () => void; onApi: (api: Api) => void;
+function Probe({ action, saveChosen, onSave, onDiscard, onApi }: {
+  action: CloseAction; saveChosen: () => void; onSave: () => void; onDiscard: () => void; onApi: (api: Api) => void;
 }) {
-  const api = useCloseComposePrompt({ closeAction: () => action, onSave, onDiscard });
+  const api = useCloseComposePrompt({ closeAction: () => action, saveChosen, onSave, onDiscard });
   onApi(api);
   return <>{api.closePromptDialog}</>;
 }
 
 const mount = (action: CloseAction) => {
+  const saveChosen = vi.fn();
   const onSave = vi.fn();
   const onDiscard = vi.fn();
   let api!: Api;
-  const view = render(<Probe action={action} onSave={onSave} onDiscard={onDiscard} onApi={a => { api = a; }} />);
+  const view = render(<Probe action={action} saveChosen={saveChosen} onSave={onSave} onDiscard={onDiscard} onApi={a => { api = a; }} />);
   let closing!: Promise<void>;
   const close = () => act(() => { closing = api.requestClose(); });
   const settle = () => act(async () => { await closing; });
   const button = (label: string) =>
     [...view.container.querySelectorAll('button')].find(b => b.textContent === label) ?? null;
-  return { view, onSave, onDiscard, close, settle, button, api: () => api };
+  return { view, saveChosen, onSave, onDiscard, close, settle, button, api: () => api };
 };
 
 describe('closeOutcomeOf', () => {
@@ -62,6 +63,9 @@ describe('useCloseComposePrompt', () => {
     await t.settle();
     expect(t.onSave).toHaveBeenCalledTimes(1);
     expect(t.onDiscard).not.toHaveBeenCalled();
+    // Breaks: a message whose saved copy was deleted is not saved, for all the answer.
+    expect(t.saveChosen).toHaveBeenCalledTimes(1);
+    expect(t.saveChosen.mock.invocationCallOrder[0]).toBeLessThan(t.onSave.mock.invocationCallOrder[0]!);
   });
 
   // Breaks: choosing Discard would leave the mail in Drafts.
@@ -117,5 +121,6 @@ describe('useCloseComposePrompt', () => {
     await t.settle();
     expect(t.onSave).toHaveBeenCalledTimes(1);
     expect(t.onDiscard).not.toHaveBeenCalled();
+    expect(t.saveChosen).not.toHaveBeenCalled(); // no question was answered
   });
 });

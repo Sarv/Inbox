@@ -24,8 +24,13 @@ import { panelsForSurface, useExtensionPanels } from './useExtensionPanels';
  *
  * The controls live in a strip of their own rather than floating over the
  * message, so they can never cover the toolbar they sit next to. When no
- * enabled extension was granted `ui:panel` and contributes a panel, this
- * renders `EmailDetail` alone and costs nothing.
+ * enabled extension was granted `ui:panel` and contributes a panel, there is no
+ * strip either.
+ *
+ * The reader keeps its place in the tree, with and without panels: their list
+ * arrives after the first drawing, and a reader that moves is a new one. It
+ * started again from nothing: every opened mail was marked read twice, and its
+ * body was drawn twice.
  */
 export function MailDetailWithPanels(options: EmailReaderOptions = {}) {
   const selectedEmailId = useEmailStore((state) => state.selectedEmailId);
@@ -77,17 +82,14 @@ export function MailDetailWithPanels(options: EmailReaderOptions = {}) {
   }, [panels]);
 
   const hasPanels = sidebarPanels.length > 0 || modalPanels.length > 0;
-  if (!selectedEmailId || !hasPanels) {
-    return <EmailDetail {...options} />;
-  }
-
-  const currentMessageId = selectedEmailId;
+  /** The mail the panels stand beside; null for none, or without a panel. */
+  const currentMessageId = hasPanels ? selectedEmailId : null;
 
   return (
     <div className="flex flex-1 h-full min-w-0 overflow-hidden">
       <EmailDetail {...options} />
 
-      {open && sidebarPanels.length > 0 && (
+      {currentMessageId && open && sidebarPanels.length > 0 && (
         <ExtensionPanelSidebar
           panels={sidebarPanels}
           currentMessageId={currentMessageId}
@@ -99,7 +101,7 @@ export function MailDetailWithPanels(options: EmailReaderOptions = {}) {
         />
       )}
 
-      <div className="w-10 shrink-0 flex flex-col items-center gap-1 py-2 border-l border-border bg-card/50">
+      {currentMessageId && <div className="w-10 shrink-0 flex flex-col items-center gap-1 py-2 border-l border-border bg-card/50">
         {sidebarPanels.length > 0 && (
           <Tooltip content={open ? 'Hide extension panels' : 'Show extension panels'} delayMs={40}>
             <button
@@ -144,9 +146,9 @@ export function MailDetailWithPanels(options: EmailReaderOptions = {}) {
             </button>
           </Tooltip>
         ))}
-      </div>
+      </div>}
 
-      {modalPanel && (
+      {currentMessageId && modalPanel && (
         <ExtensionPanelModal
           available={modalPanel}
           currentMessageId={currentMessageId}

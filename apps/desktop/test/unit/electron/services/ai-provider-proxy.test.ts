@@ -94,7 +94,7 @@ describe('proxyAiProviderFetch', () => {
     const res = await proxyAiProviderFetch(request({ type: 'custom', url: 'https://attacker.example/v1/chat/completions' }));
     expect(h.resolveAiKey).toHaveBeenCalledWith('p1', 'https://attacker.example/v1/chat/completions', 'custom');
     expect(res).toEqual({ ok: false, reason: 'key-reentry-required', error: AI_KEY_REENTRY_MESSAGE });
-    expect(res).toMatchObject({ error: expect.stringContaining('Enter it again in Settings → AI') });
+    expect(res).toMatchObject({ error: expect.stringContaining('Enter it again in AI → Providers') });
     expect(h.fetch).not.toHaveBeenCalled();
   });
 
@@ -184,7 +184,8 @@ describe('proxyAiProviderFetch', () => {
   it('reports a network failure as such, in fixed words', async () => {
     h.fetch.mockRejectedValue(new TypeError('getaddrinfo ENOTFOUND sentinel.internal'));
     const res = await proxyAiProviderFetch(request());
-    expect(res).toEqual({ ok: false, reason: 'network', error: expect.any(String) });
+    // It names the AI provider: "the server" and "your internet connection" sent the user the wrong way.
+    expect(res).toEqual({ ok: false, reason: 'network', error: 'Could not reach the AI provider (network issue). Check your connection and try again.' });
     expect(JSON.stringify(res)).not.toContain('sentinel');
     h.fetch.mockRejectedValue(new TypeError('Failed to parse URL'));
     expect(await proxyAiProviderFetch(request())).toEqual({ ok: false, reason: 'network', error: AI_PROXY_NETWORK_MESSAGE });
@@ -200,6 +201,15 @@ describe('proxyAiProviderFetch', () => {
       error: 'insufficient_balance',
       error_description: 'AI provider is out of credits (or billing needs attention). Add credits / update billing, then re-test the provider.',
     });
+  });
+
+  // Breaks: main words the refusal of a server that is not Sarv's as "Your Sarv account
+  // lacks the required LLM access".
+  it('names Sarv only when Sarv refused', async () => {
+    h.fetch.mockImplementation(async () => new Response('{"error":"insufficient_scope"}', { status: 403 }));
+    const sentence = async (type: string) => JSON.parse((await proxyAiProviderFetch(request({ type })) as { body: string }).body).error_description;
+    expect(await sentence('openai')).toMatch(/^AI authentication failed/);
+    expect(await sentence('sarv')).toMatch(/^Your Sarv account/);
   });
 
   // Breaks: a cancelled request keeps running (and spending) in main.

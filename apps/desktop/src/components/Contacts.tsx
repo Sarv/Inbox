@@ -1,4 +1,6 @@
 import type { ContactEnrichment } from '@sarvinbox/core';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
 import {
   Search,
   User,
@@ -24,13 +26,29 @@ import {
 } from 'lucide-react';
 import { useState, useEffect, useCallback, useRef } from 'react';
 
+import { leaveForms, useUnsavedText } from '../hooks/useUnsavedText';
 import { enrichContact } from '../services/contact-enrichment-service';
+import { requestConfirm } from '../store/confirm-service';
+import { categoryReviewNote, scanNote } from '../utils/contact-job-notes';
+import { countLabel } from '../utils/count-label';
+import { mayHoldNumbers, signatureReviewNote, type ReviewNote } from '../utils/signature-review';
 
 import { Avatar } from './Avatar';
 import { contactDisplayName, contactProfileCoverage } from './contacts/contact-profile';
+import { ContactNameField } from './contacts/ContactNameField';
 import { ContactProfile } from './contacts/ContactProfile';
 import { EnrichmentStatus } from './contacts/EnrichmentStatus';
 import { Tooltip } from './Tooltip';
+
+const logger = createLogger('Contacts');
+
+const SCAN_FAILED = 'Could not scan your mail for contacts. Try again.';
+const REVIEW_FAILED = 'Could not review the categories. Try again.';
+
+/** How something the user started ended. Red, and read out at once, only when it failed. */
+function JobNote({ note, className }: { note: ReviewNote; className: string }) {
+  return <p role={note.failed ? 'alert' : 'status'} className={`${className} ${note.failed ? 'text-destructive' : 'text-muted-foreground'}`}>{note.text}</p>;
+}
 
 interface Contact {
   id: string;
@@ -95,6 +113,17 @@ function contactTypeLabel(t: string | null | undefined): string {
 }
 
 const PAGE_SIZE = 50;
+/** The orders that begin at A; the others begin with the most, the newest or the closest. */
+const isAlphabetical = (sortBy: string): boolean => sortBy === 'name' || sortBy === 'email';
+const SORT_ORDER_LABELS: Record<string, { asc: string; desc: string }> = {
+  relevance: { desc: 'Closest first', asc: 'Closest last' },
+  lastSeen: { desc: 'Newest first', asc: 'Oldest first' },
+  emailCount: { desc: 'Most first', asc: 'Fewest first' },
+};
+const sortOrderLabel = (sortBy: string, order: 'asc' | 'desc'): string =>
+  SORT_ORDER_LABELS[sortBy]?.[order] ?? (order === 'asc' ? 'A-Z' : 'Z-A');
+/** How long the search waits for the next letter before it asks. */
+const SEARCH_DELAY_MS = 200;
 
 const formatDisplayName = contactDisplayName;
 
@@ -109,9 +138,13 @@ const clampedPct = (num: number, den: number): number =>
 export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => void } = {}) {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [total, setTotal] = useState(0);
+  // Until the first answer there is nothing to show; after it, what is on
+  // screen stays there until the next answer replaces it.
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchText, setSearchText] = useState(''); // as typed
+  const [searchQuery, setSearchQuery] = useState(''); // as asked
   const [page, setPage] = useState(0);
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const [sortBy, setSortBy] = useState<string>('relevance');
@@ -130,19 +163,26 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
   const [newNote, setNewNote] = useState('');
   const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
   const [editingNoteText, setEditingNoteText] = useState('');
+  // A note half written goes with the contact it is for, as a name being changed does (ContactNameField).
+  useUnsavedText(!!newNote.trim() || (editingNoteId !== null && editingNoteText !== notes.find((note) => note.id === editingNoteId)?.note));
   // Enrichment state — in-flight flag + optional error, reused for both
   // the on-demand Enrich button and background-crawler refreshes.
   const [enriching, setEnriching] = useState(false);
-  const [enrichError, setEnrichError] = useState<string | null>(null);
+  /** How the last thing done to the open profile ended. */
+  const [profileNote, setProfileNote] = useState<ReviewNote | null>(null);
+  const [scanResult, setScanResult] = useState<ReviewNote | null>(null);
   const [relatedContacts, setRelatedContacts] = useState<Contact[]>([]);
+  // The overview reloads when this moves: contacts changed, not just the page or filter.
   const [contactsRevision, setContactsRevision] = useState(0);
+  /** A contact whose details just changed, for the rows that show it. */
+  const [changedContact, setChangedContact] = useState<Contact | null>(null);
   const listRequest = useRef(0);
   const selectedContactId = useRef<string | null>(null);
   selectedContactId.current = selectedContact?.id ?? null;
 
   const loadContacts = useCallback(async () => {
     const request = ++listRequest.current;
-    setLoading(true);
+    let loaded = false;
     try {
       const result = await window.electronAPI.contacts.list({
         limit: PAGE_SIZE,
@@ -159,14 +199,28 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
         if (page > lastPage) { setPage(lastPage); return; }
         setContacts(result.data.contacts);
         setTotal(result.data.total);
-        setContactsRevision((version) => version + 1);
+        loaded = true;
       }
     } catch (error) {
-      console.error('Failed to load contacts:', error);
-    } finally {
-      if (request === listRequest.current) setLoading(false);
+      logger.error('Failed to load contacts:', errorDiagnostic(error));
     }
+    if (request !== listRequest.current) return;
+    setLoadFailed(!loaded);
+    setLoading(false);
   }, [page, searchQuery, sortBy, sortOrder, typeFilter]);
+
+  /** Contacts themselves changed: read the page and the overview again, in place. */
+  const refreshContacts = useCallback(async () => {
+    setContactsRevision((version) => version + 1);
+    await loadContacts();
+  }, [loadContacts]);
+
+  // Every letter typed would otherwise search the whole address book.
+  useEffect(() => {
+    if (searchText === searchQuery) return;
+    const timer = setTimeout(() => { setSearchQuery(searchText); setPage(0); }, SEARCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [searchText, searchQuery]);
 
   useEffect(() => {
     loadContacts();
@@ -176,50 +230,54 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
   // Listen for sidebar "Contacts" icon clicks — even when already on the
   // Contacts section — to drop back to the overview.
   useEffect(() => {
-    const handler = () => setSelectedContact(null);
+    const handler = () => leaveForms(() => setSelectedContact(null));
     document.addEventListener('sarvinbox:contacts-home', handler);
     return () => document.removeEventListener('sarvinbox:contacts-home', handler);
   }, []);
 
-  // Refresh the list live when a contact gets enriched (name/company/phone).
+  // One contact got new details (name, company, phone): read that one and put it
+  // where it is shown. Details arrive every few seconds for minutes after a new
+  // account is added, and reloading for each made the list jump each time.
   useEffect(() => {
     const handler = (event: Event) => {
-      void loadContacts();
       const contactId = (event as CustomEvent<{ contactId?: string }>).detail?.contactId;
-      if (!selectedContact || (contactId && contactId !== selectedContact.id)) return;
-      const id = selectedContact.id;
-      void window.electronAPI.contacts.get(id).then((result) => {
-        if (result?.success && result.data) {
-          setSelectedContact((current) => current?.id === id ? result.data : current);
-        }
-      }).catch(() => {});
+      if (!contactId) { void refreshContacts(); return; }
+      void window.electronAPI.contacts.get(contactId).then((result) => {
+        if (!result?.success || !result.data) return;
+        const fresh: Contact = result.data;
+        const patch = (contact: Contact): Contact => (contact.id === contactId ? fresh : contact);
+        setContacts((shown) => shown.map(patch));
+        setSelectedContact((current) => current && patch(current));
+        setChangedContact(fresh);
+      }).catch((error) => logger.warn('Failed to read a changed contact:', errorDiagnostic(error)));
     };
     document.addEventListener('sarvinbox:contact-enriched', handler);
     return () => document.removeEventListener('sarvinbox:contact-enriched', handler);
-  }, [loadContacts, selectedContact?.id]);
+  }, [refreshContacts]);
 
-  // Background avatar discovery found candidate photo(s) → refresh the list and
-  // the open contact so the "use this photo?" prompt appears without a reload.
+  // Many contacts may have changed (categories, counts, photos found): refresh
+  // the page, the overview and the open contact, without a reload on screen.
+  const refreshAll = useCallback(async () => {
+    const id = selectedContactId.current;
+    const openContact = id ? window.electronAPI.contacts.get(id).then((res) => {
+      // Only what was read from mail: what the user is typing (a name, a note) is kept by its own field.
+      if (res?.success && res.data) setSelectedContact((current) => current?.id === id ? res.data : current);
+    }).catch(() => {}) : undefined;
+    await Promise.all([refreshContacts(), openContact]);
+  }, [refreshContacts]);
   useEffect(() => {
-    const refresh = () => {
-      void loadContacts();
-      const id = selectedContactId.current;
-      if (!id) return;
-      void window.electronAPI.contacts.get(id).then((res) => {
-        if (res?.success && res.data) setSelectedContact((current) => current?.id === id ? res.data : current);
-      }).catch(() => {});
-    };
+    const refresh = () => { void refreshAll(); };
     const off = window.electronAPI.contacts.onAvatarsUpdated?.(refresh);
     const offUpdated = window.electronAPI.contacts.onUpdated?.(refresh);
     return () => { off?.(); offUpdated?.(); };
-  }, [loadContacts]);
+  }, [refreshAll]);
 
   // Fetch sender stats when a contact is selected
   useEffect(() => {
     let cancelled = false;
     setSenderStats(null);
     setNotes([]);
-    setEnrichError(null);
+    setProfileNote(null);
     setNewNote('');
     setEditingNoteId(null);
     setEditingNoteText('');
@@ -300,7 +358,7 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
     setRelatedContacts([]);
     if (!selectedContact) {
       setRelatedContacts([]);
-      setEnrichError(null);
+      setProfileNote(null);
       return;
     }
     const anyApi = (window as any).electronAPI;
@@ -316,28 +374,17 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
     if (!selectedContact || enriching) return;
     const contactId = selectedContact.id;
     setEnriching(true);
-    setEnrichError(null);
+    setProfileNote(null);
     try {
       const result = await enrichContact({
         contactId,
         force: true, // button click bypasses the 90d cadence gate
       });
-      if (!result.ok) {
-        const messages: Record<string, string> = {
-          no_contact: 'Contact not found',
-          no_provider: 'Configure an AI provider in AI → Providers first',
-          awaiting_body: 'Email bodies are still downloading. Signature analysis will retry automatically.',
-          no_inbound_mail: 'No downloaded incoming email bodies are available to review yet.',
-          ai_disabled: 'Automatic AI enrichment is paused. Enable AI Assist in AI → Email Agent.',
-          onboarding: 'Finish account setup before automatic enrichment starts.',
-          no_signals: 'No reliable signature details found in the available emails yet.',
-          unchanged_signature: 'The latest signatures match this profile. No update was needed.',
-          automated_sender: 'This automated address has no personal signature to enrich.',
-          llm_failed: 'AI call failed',
-          cadence_not_due: 'Already enriched recently',
-        };
-        if (selectedContactId.current === contactId) setEnrichError(messages[result.reason] || result.reason);
-      } else {
+      // The review leaves phone numbers to their own search, which weighs them against the colleagues' signatures.
+      const numbers = mayHoldNumbers(result) ? await window.electronAPI.contacts.findNumbers(contactId).catch(() => undefined) : undefined;
+      const numberFound = (numbers?.data?.numbersAdded ?? 0) > 0;
+      if (selectedContactId.current === contactId) setProfileNote(signatureReviewNote(result, numberFound));
+      if (result.ok || numberFound) {
         // Pull the fresh contact row so the UI reflects the new blob
         // + any mirrored title/organization/phone columns.
         const fresh = await window.electronAPI.contacts.get(contactId);
@@ -347,7 +394,8 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
         }
       }
     } catch (err) {
-      if (selectedContactId.current === contactId) setEnrichError((err as Error).message);
+      logger.error('Failed to review the signatures of a contact:', errorDiagnostic(err));
+      if (selectedContactId.current === contactId) setProfileNote({ text: 'The signatures could not be reviewed. Try again.', failed: true });
     } finally {
       setEnriching(false);
     }
@@ -362,19 +410,24 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
       if (!result?.success) throw new Error(result?.error || 'Could not save the contact category.');
       setSelectedContact((current) => current?.id === contactId
         ? { ...current, contactType: type, contactTypeSource: 'user', contactTypeConfidence: 1 } : current);
-      await loadContacts();
-    } catch (error) { setEnrichError((error as Error).message); }
+      await refreshContacts();
+    } catch (error) { setProfileNote({ text: (error as Error).message, failed: true }); }
   };
 
   const handleScan = async () => {
     setScanning(true);
+    setScanResult(null);
     try {
       const result = await window.electronAPI.contacts.scan();
-      if (result.success) {
-        await loadContacts();
+      if (!result.success) {
+        setScanResult({ text: result.error || SCAN_FAILED, failed: true });
+        return;
       }
+      await refreshAll();
+      setScanResult(scanNote(result.data ?? {}));
     } catch (error) {
-      console.error('Failed to scan contacts:', error);
+      logger.error('Failed to scan contacts:', errorDiagnostic(error));
+      setScanResult({ text: SCAN_FAILED, failed: true });
     } finally {
       setScanning(false);
     }
@@ -394,13 +447,13 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
   const handleConfirmAvatar = async (contact: Contact) => {
     applyAvatarDecision(contact.id, 'confirmed');
     try { await window.electronAPI.contacts.confirmAvatar?.(contact.id); }
-    catch (error) { console.error('Failed to confirm avatar:', error); }
+    catch (error) { logger.error('Failed to confirm avatar:', errorDiagnostic(error)); }
   };
 
   const handleRejectAvatar = async (contact: Contact) => {
     applyAvatarDecision(contact.id, 'rejected');
     try { await window.electronAPI.contacts.rejectAvatar?.(contact.id); }
-    catch (error) { console.error('Failed to reject avatar:', error); }
+    catch (error) { logger.error('Failed to reject avatar:', errorDiagnostic(error)); }
   };
 
   const handleToggleFavorite = async (contact: Contact) => {
@@ -417,14 +470,31 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
         }
       }
     } catch (error) {
-      console.error('Failed to toggle favorite:', error);
+      logger.error('Failed to toggle favorite:', errorDiagnostic(error));
+    }
+  };
+
+  /** Save the name the user typed for a contact (null: back to the one from mail). */
+  const handleRename = async (contactId: string, displayName: string | null): Promise<boolean> => {
+    try {
+      const result = await window.electronAPI.contacts.update(contactId, { displayName });
+      if (!result.success) return false;
+      const rename = (c: Contact): Contact => (c.id === contactId ? { ...c, displayName } : c);
+      setContacts((prev) => prev.map(rename));
+      setSelectedContact((prev) => prev && rename(prev));
+      return true;
+    } catch {
+      return false; // the field says so; main has logged why
     }
   };
 
   const handleDelete = async (contact: Contact) => {
-    if (!confirm(`Delete contact "${contact.name || contact.email}"?`)) {
-      return;
-    }
+    if (!await requestConfirm({
+      title: 'Delete this contact?',
+      message: `${contact.displayName || contact.name || contact.email} is removed from your contacts. New mail from this address, or Scan, adds the contact again.`,
+      confirmLabel: 'Delete',
+      destructive: true,
+    })) return;
 
     try {
       const result = await window.electronAPI.contacts.delete(contact.id);
@@ -436,7 +506,7 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
         setTotal(t => t - 1);
       }
     } catch (error) {
-      console.error('Failed to delete contact:', error);
+      logger.error('Failed to delete contact:', errorDiagnostic(error));
     }
   };
 
@@ -472,17 +542,15 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
               Scan
             </button>
           </div>
+          {scanResult && <JobNote note={scanResult} className="mb-3 text-xs" />}
 
           {/* Search */}
           <div className="relative">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <input
               type="text"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                setPage(0);
-              }}
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
               placeholder="Search name, email or company..."
               aria-label="Search contacts"
               className="w-full pl-9 pr-3 py-2 bg-background border border-border rounded-md text-sm outline-none focus:ring-2 focus:ring-primary/50"
@@ -494,7 +562,7 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
             <select
               value={sortBy}
               aria-label="Sort contacts"
-              onChange={(e) => { setSortBy(e.target.value); setPage(0); }}
+              onChange={(e) => { setSortBy(e.target.value); setSortOrder(isAlphabetical(e.target.value) ? 'asc' : 'desc'); setPage(0); }}
               className="flex-1 px-2 py-1 bg-background border border-border rounded text-xs"
             >
               <option value="relevance">Relevance</option>
@@ -507,7 +575,7 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
               onClick={() => setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc')}
               className="px-2 py-1 bg-background border border-border rounded text-xs"
             >
-              {sortOrder === 'asc' ? 'A-Z' : 'Z-A'}
+              {sortOrderLabel(sortBy, sortOrder)}
             </button>
           </div>
 
@@ -539,6 +607,11 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
 
         {/* Contact List */}
         <div className="flex-1 overflow-y-auto">
+          {loadFailed && !loading && contacts.length > 0 && (
+            <p role="alert" className="px-6 py-2 text-xs text-destructive bg-destructive/10">
+              Your contacts could not be loaded. These are the ones shown before.
+            </p>
+          )}
           {loading ? (
             <div className="flex items-center justify-center p-8">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
@@ -546,15 +619,15 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
           ) : contacts.length === 0 ? (
             <div className="p-8 text-center text-muted-foreground">
               <User className="h-12 w-12 mx-auto mb-3 opacity-50" />
-              <p className="text-sm">No contacts found</p>
-              <p className="text-xs mt-1">{searchQuery || typeFilter ? 'Try a different search or category.' : 'Contacts appear as your mail syncs. Scan to include existing mail.'}</p>
+              <p className="text-sm">{loadFailed ? 'Your contacts could not be loaded' : 'No contacts found'}</p>
+              <p className="text-xs mt-1">{loadFailed ? 'They are not lost. Open Contacts again in a moment.' : searchQuery || typeFilter ? 'Try a different search or category.' : 'Contacts appear as your mail syncs. Scan to include existing mail.'}</p>
             </div>
           ) : (
             <div>
               {contacts.map((contact) => (
                 <button
                   key={contact.id}
-                  onClick={() => setSelectedContact(contact)}
+                  onClick={() => { if (contact.id !== selectedContact?.id) leaveForms(() => setSelectedContact(contact)); }}
                   className={`w-full flex items-center gap-3 px-6 py-3 text-left hover:bg-accent/50 transition-colors ${
                     selectedContact?.id === contact.id ? 'bg-accent' : ''
                   }`}
@@ -625,7 +698,7 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
 
         {/* Total count */}
         <div className="px-6 py-2 border-t border-border text-xs text-muted-foreground text-center">
-          {total} contacts
+          {countLabel(total, 'contact')}
         </div>
       </div>
 
@@ -635,16 +708,17 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
           <ContactsDashboard
             onSelectContact={(c) => setSelectedContact(c)}
             contactsVersion={contactsRevision}
+            changedContact={changedContact}
             onFilterType={(type) => { setTypeFilter(type); setPage(0); }}
             activeType={typeFilter}
-            onContactsChanged={loadContacts}
+            onContactsChanged={refreshContacts}
           />
         )}
         {selectedContact && (
           <div className="h-full flex flex-col">
             {/* Header */}
             <div className="p-6 border-b border-border">
-              <button onClick={() => setSelectedContact(null)} className="mb-4 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><ChevronLeft className="h-3.5 w-3.5" />Contacts overview</button>
+              <button onClick={() => leaveForms(() => setSelectedContact(null))} className="mb-4 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><ChevronLeft className="h-3.5 w-3.5" />Contacts overview</button>
               <div className="flex items-start gap-4">
                 {/* Large avatar: colored initials + Gravatar photo when available */}
                 <Avatar email={selectedContact.email} name={formatDisplayName(selectedContact)} size={80} photoUrl={selectedContact.avatarStatus === 'confirmed' ? selectedContact.avatarUrl : null} />
@@ -652,9 +726,11 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
                 {/* Info */}
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
-                    <h2 className="text-2xl font-semibold">
-                      {formatDisplayName(selectedContact)}
-                    </h2>
+                    <ContactNameField
+                      key={selectedContact.id}
+                      contact={selectedContact}
+                      onSave={(name) => handleRename(selectedContact.id, name)}
+                    />
                     <Tooltip content={selectedContact.isFavorite ? 'Remove from favorites' : 'Add to favorites'} delayMs={40}>
                       <button
                         onClick={() => handleToggleFavorite(selectedContact)}
@@ -721,8 +797,8 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
                       Delete
                     </button>
                   </div>
-                  {enrichError && (
-                    <p className="mt-2 text-xs text-destructive">{enrichError}</p>
+                  {profileNote && (
+                    <JobNote note={profileNote} className="mt-2 text-xs" />
                   )}
                 </div>
               </div>
@@ -871,7 +947,7 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
                   <h3 className="text-sm font-semibold mb-2">Other email addresses for this person</h3>
                   <div className="flex flex-wrap gap-2">
                     {relatedContacts.map((contact) => (
-                      <button key={contact.id} onClick={() => setSelectedContact(contact)} className="text-xs px-3 py-2 rounded-md border border-border hover:bg-accent">
+                      <button key={contact.id} onClick={() => leaveForms(() => setSelectedContact(contact))} className="text-xs px-3 py-2 rounded-md border border-border hover:bg-accent">
                         {contact.email}{contact.organization ? ` · ${contact.organization}` : ''}
                       </button>
                     ))}
@@ -1028,12 +1104,14 @@ export function Contacts({ onSearchMail }: { onSearchMail?: (query: string) => v
 function ContactsDashboard({
   onSelectContact,
   contactsVersion,
+  changedContact,
   onFilterType,
   activeType,
   onContactsChanged,
 }: {
   onSelectContact: (c: Contact) => void;
   contactsVersion: number;
+  changedContact: Contact | null;
   onFilterType: (type: string) => void;
   activeType: string;
   onContactsChanged: () => Promise<void>;
@@ -1045,34 +1123,43 @@ function ContactsDashboard({
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [classifying, setClassifying] = useState(false);
-  const [classifyError, setClassifyError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
+  const [reviewNote, setReviewNote] = useState<ReviewNote | null>(null);
 
   const handleAutoClassify = async () => {
     setClassifying(true);
-    setClassifyError(null);
+    setReviewNote(null);
     try {
       const anyApi = (window as any).electronAPI;
       const res = await anyApi.agent?.autoClassifyContacts?.();
       if (res?.success) {
-        // Reload the dashboard so the tile counts and "unclassified" nudge
-        // reflect the just-classified rows.
-        setReloadKey(k => k + 1);
+        // Moves contactsVersion, so the tile counts and the "unclassified"
+        // nudge reflect the just-classified rows.
         await onContactsChanged();
+        setReviewNote(categoryReviewNote(res.data?.classified ?? 0));
       } else {
-        setClassifyError(res?.error || 'Auto-classify failed.');
+        setReviewNote({ text: res?.error || REVIEW_FAILED, failed: true });
       }
     } catch (err) {
-      setClassifyError((err as Error).message);
+      logger.error('Failed to review contact categories:', errorDiagnostic(err));
+      setReviewNote({ text: REVIEW_FAILED, failed: true });
     } finally {
       setClassifying(false);
     }
   };
 
+  // The rows keep their place until the next refresh: moving one under the
+  // pointer is worse than an order that is a moment old.
+  useEffect(() => {
+    if (!changedContact) return;
+    const patch = (rows: Contact[]): Contact[] => rows.map((row) => (row.id === changedContact.id ? changedContact : row));
+    setTopActive(patch);
+    setRecent(patch);
+    setVips(patch);
+  }, [changedContact]);
+
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      setLoading(true);
       try {
         const anyApi = (window as any).electronAPI;
         const [countsRes, topRes, recentRes, listRes] = await Promise.all([
@@ -1098,14 +1185,15 @@ function ContactsDashboard({
           if (!cancelled) setVips([]);
         }
       } catch (error) {
-        if (!cancelled) setClassifyError(`Could not load the contact overview: ${(error as Error).message}`);
+        logger.warn('Failed to load the overview:', errorDiagnostic(error));
+        if (!cancelled) setReviewNote({ text: 'Could not load the contact overview.', failed: true });
       } finally {
         if (!cancelled) setLoading(false);
       }
     };
     load();
     return () => { cancelled = true; };
-  }, [contactsVersion, reloadKey]);
+  }, [contactsVersion]);
 
   // Classification tile order — same taxonomy as CONTACT_TYPE_OPTIONS
   const typeOrder = CONTACT_TYPE_OPTIONS.map((type) => ({ key: type.value, label: type.label }));
@@ -1122,7 +1210,7 @@ function ContactsDashboard({
           <div>
             <h1 className="text-2xl font-semibold">Contacts overview</h1>
             <p className="text-sm text-muted-foreground mt-1">
-              {total.toLocaleString()} contacts · {classifiedPct}% categorized · Profiles built from your email conversations.
+              {countLabel(total, 'contact')} · {classifiedPct}% categorized · Profiles built from your email conversations.
             </p>
           </div>
           <button onClick={handleAutoClassify} disabled={classifying} className="inline-flex items-center gap-2 border border-border rounded-md px-3 py-2 text-sm hover:bg-accent disabled:opacity-50">
@@ -1131,7 +1219,7 @@ function ContactsDashboard({
           </button>
         </div>
         <EnrichmentStatus />
-        {classifyError && <p role="alert" className="text-sm text-destructive">{classifyError}</p>}
+        {reviewNote && <JobNote note={reviewNote} className="text-sm" />}
 
         {loading ? (
           <div className="flex items-center justify-center py-16">
@@ -1171,7 +1259,7 @@ function ContactsDashboard({
                 subtitle="Highest email count"
                 icon={<Mail className="h-4 w-4 text-primary" />}
                 contacts={topActive}
-                metric={(c) => `${c.emailCount} emails`}
+                metric={(c) => countLabel(c.emailCount, 'email')}
                 onSelect={onSelectContact}
               />
               <ContactListCard
@@ -1191,7 +1279,7 @@ function ContactsDashboard({
                 subtitle="People you have marked as important"
                 icon={<Star className="h-4 w-4 text-yellow-500" />}
                 contacts={vips}
-                metric={(c) => `${c.emailCount} emails`}
+                metric={(c) => countLabel(c.emailCount, 'email')}
                 onSelect={onSelectContact}
               />
             )}
@@ -1202,7 +1290,7 @@ function ContactsDashboard({
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex-1">
                     <div className="font-medium text-yellow-700 dark:text-yellow-400">
-                      {unclassified} contacts still unclassified
+                      {countLabel(unclassified, 'contact')} still unclassified
                     </div>
                     <div className="text-muted-foreground mt-1">
                       Categories update automatically from account and conversation evidence. When evidence is unclear, the contact stays unclassified. You can set a category in their profile.

@@ -52,6 +52,7 @@ vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrA
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { DRAFT_SERVER_DELETE_FAILED_MESSAGE, deleteDraftsForThread, registerDraftHandlers, rendererDraftDebugFields } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
+import { agentWrote } from '../../../helpers/agent-drafts';
 
 /** Text the user typed, an OS user name and an account id: none may reach a log line. */
 const SUBJECT = 'SENTINEL-subject Payslip for Jane';
@@ -80,7 +81,7 @@ function makeStorage(dbName: string, rows: Array<{ message_id: string; uid: numb
       run: () => ({ changes: 1 }),
     }),
   };
-  return { db, getFolders: async () => [{ id: 'f1', name: 'Drafts', path: 'Drafts', type: 'drafts' }] };
+  return { db, ...agentWrote(...rows.map((row) => row.message_id)), getFolders: async () => [{ id: 'f1', name: 'Drafts', path: 'Drafts', type: 'drafts' }] };
 }
 
 const dbPath = (file: string) => `/Users/${HOME_USER}/Library/Application Support/Sarv Inbox/${file}`;
@@ -113,7 +114,7 @@ describe('drafts:delete — what reaches the log', () => {
     const deleteAndExpunge = vi.fn(async () => {});
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage: makeStorage(dbPath('sarvinbox-1a2b.db')),
-      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), getClient: () => ({ selectFolder: async () => {}, search, deleteAndExpunge }) },
+      syncEngine: { isConnected: () => true, deleteEmail: vi.fn(), onSpareConnection: (work: any) => work({ selectFolder: async () => {}, search, deleteAndExpunge }) },
       accountId: ACCOUNT,
     } as any);
 
@@ -139,7 +140,7 @@ describe('drafts:delete — what reaches the log', () => {
       syncEngine: {
         isConnected: () => true,
         deleteEmail: vi.fn(),
-        getClient: () => ({ selectFolder: async () => {}, search: async () => { throw imapSearchError(); } }),
+        onSpareConnection: (work: any) => work({ selectFolder: async () => {}, search: async () => { throw imapSearchError(); } }),
       },
       accountId: ACCOUNT,
     } as any);
@@ -240,7 +241,7 @@ describe('drafts:save — what reaches the log', () => {
     };
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
       storage,
-      syncEngine: { isConnected: () => true, getClient: () => ({ appendMessage }) },
+      syncEngine: { isConnected: () => true, onSpareConnection: (work: any) => work({ appendMessage }) },
       accountId: ACCOUNT,
     } as any);
 

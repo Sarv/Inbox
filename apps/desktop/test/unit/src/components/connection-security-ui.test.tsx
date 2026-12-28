@@ -8,6 +8,7 @@ import { ConnectionDialog } from '../../../../src/components/ConnectionDialog';
 import { ConnectionSecurityBanner } from '../../../../src/components/ConnectionSecurityBanner';
 import { ConnectionSecuritySelect } from '../../../../src/components/ConnectionSecuritySelect';
 import { SmtpConfigForm } from '../../../../src/components/SmtpConfigForm';
+import { useActiveSignInRefusal } from '../../../../src/hooks/useRefusedAccounts';
 import { SERVER_CHANGE_REFUSAL, SERVER_FIXED_HINT } from '../../../../src/store/helpers';
 import { act as actAsync, fire, render, settle, typeInto, type Mounted } from '../../../helpers/render';
 
@@ -20,7 +21,10 @@ import { act as actAsync, fire, render, settle, typeInto, type Mounted } from '.
 
 const state: Record<string, unknown> = {};
 vi.mock('../../../../src/store/email-store', () => ({
-  useEmailStore: (select?: (s: Record<string, unknown>) => unknown) => (select ? select(state) : state),
+  useEmailStore: Object.assign(
+    (select?: (s: Record<string, unknown>) => unknown) => (select ? select(state) : state),
+    { getState: () => state },
+  ),
 }));
 
 let mounted: Mounted | null = null;
@@ -55,19 +59,28 @@ describe('ConnectionSecuritySelect', () => {
   // STARTTLS), so the connect fails for a reason the user cannot see.
   it('reports the choice with the matching default port for each server', () => {
     const onChange = vi.fn();
-    mounted = render(<ConnectionSecuritySelect server="imap" host="mail.x.com" value="ssl" onChange={onChange} />);
+    mounted = render(<ConnectionSecuritySelect server="imap" host="mail.x.com" port="993" value="ssl" onChange={onChange} />);
     setSelect(mounted.byLabel('Incoming connection security'), 'starttls');
-    expect(onChange).toHaveBeenLastCalledWith('starttls', 143);
-    mounted.rerender(<ConnectionSecuritySelect server="smtp" host="127.0.0.1" value="ssl" onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith('starttls', '143');
+    mounted.rerender(<ConnectionSecuritySelect server="smtp" host="127.0.0.1" port="" value="ssl" onChange={onChange} />);
     setSelect(mounted.byLabel('Sending connection security'), 'none');
-    expect(onChange).toHaveBeenLastCalledWith('none', 25);
+    expect(onChange).toHaveBeenLastCalledWith('none', '25');
+  });
+
+  // Breaks: choosing another security throws away a port the user typed, and
+  // the connect goes to a port their server does not use.
+  it('keeps a port the user typed', () => {
+    const onChange = vi.fn();
+    mounted = render(<ConnectionSecuritySelect server="imap" host="mail.x.com" port="10143" value="ssl" onChange={onChange} />);
+    setSelect(mounted.byLabel('Incoming connection security'), 'starttls');
+    expect(onChange).toHaveBeenLastCalledWith('starttls', '10143');
   });
 
   // Breaks: None is picked without being told the password can go unencrypted.
   it('says what None means, and only for None', () => {
-    mounted = render(<ConnectionSecuritySelect server="imap" host="127.0.0.1" value="starttls" onChange={vi.fn()} />);
+    mounted = render(<ConnectionSecuritySelect server="imap" host="127.0.0.1" port="" value="starttls" onChange={vi.fn()} />);
     expect(text()).not.toContain('sent unencrypted');
-    mounted.rerender(<ConnectionSecuritySelect server="imap" host="127.0.0.1" value="none" onChange={vi.fn()} />);
+    mounted.rerender(<ConnectionSecuritySelect server="imap" host="127.0.0.1" port="" value="none" onChange={vi.fn()} />);
     expect(text()).toContain('Your password and mail are sent unencrypted unless the server offers encryption');
     expect(text()).toContain('allowed only for a mail server on this computer');
   });
@@ -76,16 +89,16 @@ describe('ConnectionSecuritySelect', () => {
   // then refuses every connect), or a local bridge cannot choose it at all.
   it('offers None only for a server on this computer', () => {
     const noneOption = () => mounted!.find('option[value="none"]') as HTMLOptionElement;
-    mounted = render(<ConnectionSecuritySelect server="imap" host="mail.x.com" value="ssl" onChange={vi.fn()} />);
+    mounted = render(<ConnectionSecuritySelect server="imap" host="mail.x.com" port="" value="ssl" onChange={vi.fn()} />);
     expect(noneOption().disabled).toBe(true);
     expect(noneOption().textContent).toBe('None (only for a server on this computer)');
     for (const host of ['127.0.0.1', 'localhost', '::1', ' 127.0.0.1 ']) {
-      mounted.rerender(<ConnectionSecuritySelect server="imap" host={host} value="ssl" onChange={vi.fn()} />);
+      mounted.rerender(<ConnectionSecuritySelect server="imap" host={host} port="" value="ssl" onChange={vi.fn()} />);
       expect(noneOption().disabled, host).toBe(false);
       expect(noneOption().textContent, host).toBe('None (not recommended)');
     }
     for (const host of ['localhost.evil.example', '127.0.0.2', '']) {
-      mounted.rerender(<ConnectionSecuritySelect server="smtp" host={host} value="ssl" onChange={vi.fn()} />);
+      mounted.rerender(<ConnectionSecuritySelect server="smtp" host={host} port="" value="ssl" onChange={vi.fn()} />);
       expect(noneOption().disabled, host).toBe(true);
     }
   });
@@ -94,12 +107,12 @@ describe('ConnectionSecuritySelect', () => {
   // computer). Breaks: the form shows None as if it will work, so the refusal
   // only appears after Save; or the warning for a local server is shown instead.
   it('says why a saved None for a remote server will not connect', () => {
-    mounted = render(<ConnectionSecuritySelect server="smtp" host="smtp.x.com" value="none" onChange={vi.fn()} />);
+    mounted = render(<ConnectionSecuritySelect server="smtp" host="smtp.x.com" port="" value="none" onChange={vi.fn()} />);
     expect(mounted.find('[role="alert"]')?.textContent).toBe(
       "Sarv Inbox connects to remote mail servers only over SSL/TLS or STARTTLS. Choose one of those in the account's server settings.",
     );
     expect(text()).not.toContain('sent unencrypted');
-    mounted.rerender(<ConnectionSecuritySelect server="smtp" host="smtp.x.com" value="starttls" onChange={vi.fn()} />);
+    mounted.rerender(<ConnectionSecuritySelect server="smtp" host="smtp.x.com" port="" value="starttls" onChange={vi.fn()} />);
     expect(mounted.find('[role="alert"]')).toBeNull();
   });
 });
@@ -108,7 +121,65 @@ describe('SmtpConfigForm', () => {
   const connectSmtp = vi.fn(async () => {});
   beforeEach(() => {
     connectSmtp.mockClear();
-    Object.assign(state, { imapConfig: { host: 'imap.x.com', username: 'me@x.com' }, connectSmtp, markSmtpConfigured: vi.fn(), activeAccountId: 'acct-1' });
+    Object.assign(state, { imapConfig: { host: 'imap.x.com', username: 'me@x.com' }, connectSmtp, markSmtpConfigured: vi.fn(), activeAccountId: 'acct-1', accounts: [] });
+  });
+
+  // Breaks: sending settings typed in the setup, whose check failed, are lost:
+  // "Set up sending" starts from a guess again.
+  it('starts from the settings the setup tried, when none have worked yet', () => {
+    state.smtpConfig = null;
+    state.accounts = [{ id: 'acct-1', smtpDraft: { host: 'smtp.typed.test', port: 10587, secure: false, security: 'starttls', username: 'me@x.com' } }];
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    expect(mounted.all('input').map((input) => (input as HTMLInputElement).value)).toEqual(expect.arrayContaining(['smtp.typed.test', '10587']));
+    expect((mounted.byLabel('Sending connection security') as HTMLSelectElement).value).toBe('starttls');
+  });
+
+  // The window is closed while the check runs, and "Set up sending" is open for
+  // another account when it ends. Breaks: that window closes and what is typed in
+  // it is lost, or its account is marked as able to send with someone else's
+  // settings (which account a finished check marks is connectSmtp's to say).
+  it('closes nothing once it is gone itself', async () => {
+    state.smtpConfig = { host: 'smtp.x.com', port: 465, secure: true, username: 'me@x.com' };
+    const onVerified = vi.fn();
+    let finish!: () => void;
+    connectSmtp.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    mounted = render(<SmtpConfigForm onVerified={onVerified} />);
+    await submitForm();
+    mounted.unmount();
+    finish();
+    await settle();
+    expect(onVerified).not.toHaveBeenCalled();
+    expect(state.markSmtpConfigured).not.toHaveBeenCalled();
+    // One that is still there closes.
+    mounted = render(<SmtpConfigForm onVerified={onVerified} />);
+    await submitForm();
+    expect(onVerified).toHaveBeenCalledOnce();
+  });
+
+  // Another account comes on screen (a notification is clicked) while the form
+  // is open. Breaks: the server, name and password typed for the first account
+  // are saved for the second one, whose mail then leaves through them.
+  it('starts over when another account comes on screen', async () => {
+    state.smtpConfig = null;
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    const server = () => mounted!.find('input[placeholder="smtp.sarv.com"]') as HTMLInputElement;
+    typeInto(server(), 'smtp.typed.test');
+    typeInto(mounted.find('input[type="password"]'), 'pw-of-the-first');
+    mounted.rerender(<SmtpConfigForm onVerified={vi.fn()} />);
+    expect(server().value).toBe('smtp.typed.test');
+    Object.assign(state, { activeAccountId: 'acct-2', imapConfig: { host: 'imap.y.com', username: 'you@y.com' } });
+    mounted.rerender(<SmtpConfigForm onVerified={vi.fn()} />);
+    await settle();
+    expect(server().value).toBe('smtp.y.com');
+    expect((mounted.find('input[type="password"]') as HTMLInputElement).value).toBe('');
+    // One account that only gets its name later is the same account.
+    const { accountIdFor } = await import('../../../../src/store/helpers');
+    state.activeAccountId = null;
+    mounted.rerender(<SmtpConfigForm onVerified={vi.fn()} />);
+    typeInto(server(), 'smtp.typed.test');
+    state.activeAccountId = accountIdFor('you@y.com', 'imap.y.com');
+    mounted.rerender(<SmtpConfigForm onVerified={vi.fn()} />);
+    expect(server().value).toBe('smtp.typed.test');
   });
 
   // Breaks: a saved None reads back as STARTTLS (it was read from `secure`
@@ -135,6 +206,70 @@ describe('SmtpConfigForm', () => {
     typeInto(mounted.find('input[type="password"]'), 'pw');
     await submitForm();
     expect(connectSmtp).toHaveBeenCalledWith(expect.objectContaining({ security: 'none', secure: false, port: 25 }));
+  });
+
+  const verifyButton = () => mounted!.all('button').find((b) => b.textContent === 'Verify & Continue') as HTMLButtonElement;
+  const passwordSaved = (saved: boolean) => {
+    (window.electronAPI.secureCreds.hasPassword as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({ success: true, data: saved });
+  };
+
+  // Breaks: the form says "leave blank to keep it" and then cannot be saved
+  // until the password is typed again.
+  it('can be saved without the password when one is saved for this server', async () => {
+    passwordSaved(true);
+    state.smtpConfig = { host: 'smtp.x.com', port: 465, secure: true, username: 'me@x.com' };
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    await settle();
+    expect(text()).toContain('leave blank to keep it');
+    expect(verifyButton().disabled).toBe(false);
+    typeInto(mounted.find('input[type="number"]'), '10465');
+    setSelect(mounted.byLabel('Sending connection security'), 'starttls');
+    await submitForm();
+    // Without a password main uses the saved one; the typed port is kept.
+    expect(connectSmtp).toHaveBeenCalledWith(expect.objectContaining({ host: 'smtp.x.com', port: 10_465, security: 'starttls', password: '' }));
+  });
+
+  // Breaks: with another server the form offers to keep a password main will
+  // not send there, so Verify fails without the user knowing why.
+  it('asks for the password when the server is another one, and says why', async () => {
+    passwordSaved(true);
+    state.smtpConfig = { host: 'smtp.x.com', port: 465, secure: true, username: 'me@x.com' };
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    await settle();
+    typeInto(mounted.find('input[placeholder="smtp.sarv.com"]'), 'smtp.other.example');
+    expect(text()).toContain('The saved password is for smtp.x.com. Enter the password for this server.');
+    expect(text()).not.toContain('leave blank to keep it');
+    expect((mounted.find('input[type="password"]') as HTMLInputElement).required).toBe(true);
+    expect(verifyButton().disabled).toBe(true);
+    typeInto(mounted.find('input[type="password"]'), 'pw');
+    expect(verifyButton().disabled).toBe(false);
+    // Upper case and spaces do not make it another server.
+    typeInto(mounted.find('input[type="password"]'), '');
+    typeInto(mounted.find('input[placeholder="smtp.sarv.com"]'), ' SMTP.X.com');
+    expect(verifyButton().disabled).toBe(false);
+  });
+
+  // Sending was removed and is set up again: its password is still saved, and no
+  // server is on record. Breaks: the form says the password is for another
+  // server, although it was saved for the very one it shows.
+  it('claims nothing about the saved password while no server is on record', async () => {
+    passwordSaved(true);
+    state.smtpConfig = null;
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    await settle();
+    expect(text()).toContain('Enter the password for this server.');
+    expect(text()).not.toContain('The saved password is for');
+    expect(text()).not.toContain('another server');
+    expect(text()).not.toContain('leave blank to keep it');
+    expect(verifyButton().disabled).toBe(true);
+  });
+
+  // Breaks: a first setup can be submitted without any password.
+  it('still needs a password when none is saved', async () => {
+    state.smtpConfig = { host: 'smtp.x.com', port: 465, secure: true, username: 'me@x.com' };
+    mounted = render(<SmtpConfigForm onVerified={vi.fn()} />);
+    await settle();
+    expect(verifyButton().disabled).toBe(true);
   });
 
   // Changed deliberately (certificate pinning, CASA 4.1.2): this used to pin
@@ -433,5 +568,135 @@ describe('an account not on screen that cannot connect securely (1.5.3)', () => 
     expect(mounted.find('[aria-label="An account can\'t connect securely"]')).toBeNull();
     fire(mounted.find('button')!, 'click');
     expect(mounted.find('[aria-label="Can\'t connect securely"]')).toBeNull();
+  });
+});
+
+// The server did not accept the sign-in of an account not on screen (its password
+// was changed elsewhere, or access was taken back). What breaks: its mail stops
+// with nothing on screen, or an account that signs in through the browser is
+// sent to a password form.
+describe('an account not on screen whose sign-in was refused', () => {
+  const accounts = [
+    { id: 'acct-a', email: 'a@x.com', imapConfig: { authMethod: 'password' } },
+    { id: 'acct-p', email: 'p@y.com', imapConfig: { authMethod: 'password' } },
+    { id: 'acct-g', email: 'g@z.com', imapConfig: { authMethod: 'oauth2', oauthProvider: 'gmail', username: 'g@z.com' } },
+  ];
+  const startFlow = vi.fn();
+  const cancel = vi.fn(async () => ({ success: true }));
+  const show = (marks: Record<string, string>, extra: Record<string, unknown> = {}) =>
+    Object.assign(state, {
+      accounts, activeAccountId: 'acct-a', accountUnread: {}, needsReauth: false, connected: true,
+      selectAccount: vi.fn(), connect: vi.fn(async () => {}), runBackgroundSyncCycle: vi.fn(async () => {}),
+      backgroundSecurityRefusals: marks, ...extra,
+    });
+  const button = (label: string) => mounted!.all('button').find((b) => b.textContent?.trim() === label) ?? null;
+  const expired = (sessions: unknown[]) => {
+    Object.assign((window as any).electronAPI, { oauth: { startFlow, cancel, listReauthRequired: async () => ({ success: true, data: sessions }) } });
+  };
+  beforeEach(() => { startFlow.mockReset(); cancel.mockClear(); expired([]); });
+
+  it('says "Password rejected" in the switcher and the banner', async () => {
+    show({ 'acct-p': 'AUTH_REFUSED' });
+    mounted = render(<><AccountSwitcher /><BackgroundSecurityBanner onFix={vi.fn()} /></>);
+    await settle();
+    expect(text()).toContain('Password rejected for p@y.com');
+    expect(button('Sign in again')).toBeNull();
+    expect(mounted.byLabel("Password rejected: an account isn't receiving mail")).not.toBeNull();
+    fire(mounted.find('button')!, 'click');
+    const mark = mounted.byLabel('Password rejected')!;
+    expect(mark.closest('button')!.textContent).toContain('p@y.com');
+    expect(mark.closest('button')!.textContent).toContain('Password rejected');
+  });
+
+  // The switcher's list is where the user looks when mail stopped.
+  it('marks the account on screen in the list too, never on the closed switcher', () => {
+    show({}, { needsReauth: true, connected: false });
+    mounted = render(<AccountSwitcher />);
+    expect(mounted.byLabel("Password rejected: an account isn't receiving mail")).toBeNull();
+    fire(mounted.find('button')!, 'click');
+    expect(mounted.byLabel('Password rejected')!.closest('button')!.textContent).toContain('a@x.com');
+  });
+
+  // The bar at the foot of the folder list. Breaks: it says "Disconnected", as if
+  // the server were down, while the password is what has to change.
+  it('names the refused sign-in of the account on screen for the connection bar', () => {
+    const Label = () => <>{String(useActiveSignInRefusal())}</>;
+    show({}, { needsReauth: true, connected: false });
+    mounted = render(<Label />);
+    expect(text()).toBe('Password rejected');
+    Object.assign(state, { activeAccountId: 'acct-g' });
+    mounted.rerender(<Label key="browser" />);
+    expect(text()).toBe('Sign in again');
+    Object.assign(state, { connected: true });
+    mounted.rerender(<Label key="connected" />);
+    expect(text()).toBe('null');
+  });
+
+  it('offers a browser account its own sign-in, then checks its mail at once', async () => {
+    startFlow.mockResolvedValue({ success: true, data: { email: 'G@z.com', provider: 'gmail' } });
+    show({ 'acct-g': 'AUTH_REFUSED' });
+    mounted = render(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    await settle();
+    expect(text()).toContain('Sign in again to g@z.com');
+    expect(text().toLowerCase()).not.toContain('password');
+    fire(button('Sign in again')!, 'click');
+    await settle();
+    expect(startFlow).toHaveBeenCalledExactlyOnceWith('gmail');
+    expect(state.runBackgroundSyncCycle).toHaveBeenCalledOnce();
+    expect(state.connect).not.toHaveBeenCalled(); // it would fill the account on screen
+  });
+
+  // Breaks: signing in as somebody else reads as a fix, and this account stays silent.
+  it.each([
+    ['another address', { success: true, data: { email: 'other@z.com', provider: 'gmail' } }, 'Sign in as g@z.com'],
+    ['a failed sign-in', { success: false, error: 'The sign-in was not finished.' }, 'The sign-in was not finished.'],
+    ['a failure with no sentence', { success: false }, 'The sign-in did not finish'],
+  ])('keeps asking after %s', async (_name, answer, sentence) => {
+    startFlow.mockResolvedValue(answer);
+    show({ 'acct-g': 'AUTH_REFUSED' });
+    mounted = render(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    await settle();
+    fire(button('Sign in again')!, 'click');
+    await settle();
+    expect(text()).toContain(sentence);
+    expect(state.runBackgroundSyncCycle).not.toHaveBeenCalled();
+  });
+
+  // Breaks: closing the browser tab leaves "Opening…" with no way back.
+  it('can give up on a sign-in that never answers', async () => {
+    startFlow.mockReturnValue(new Promise(() => {}));
+    show({ 'acct-g': 'AUTH_REFUSED' });
+    mounted = render(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    await settle();
+    fire(button('Sign in again')!, 'click');
+    await settle();
+    expect(button('Opening…')).not.toBeNull();
+    fire(mounted.byLabel('Cancel sign-in')!, 'click');
+    expect(button('Sign in again')).not.toBeNull();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: an expired session shows two red banners for one account, and the
+  // second one is not the one that fixes it.
+  it('leaves an expired browser session to its own banner', async () => {
+    expired([{ provider: 'gmail', email: 'g@z.com', reason: 'x', since: '2026-01-01T00:00:00Z' }]);
+    show({ 'acct-g': 'AUTH_REFUSED' });
+    mounted = render(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    await settle();
+    expect(text()).toBe('');
+  });
+
+  // Breaks: a banner dismissed once hides the same account's next refusal, weeks later.
+  it('comes back for an account that worked again in between', async () => {
+    show({ 'acct-p': 'AUTH_REFUSED' });
+    mounted = render(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    await settle();
+    fire(mounted.all('button').find((b) => !b.textContent?.includes('Account settings'))!, 'click');
+    expect(text()).toBe('');
+    state.backgroundSecurityRefusals = {};
+    mounted.rerender(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    state.backgroundSecurityRefusals = { 'acct-p': 'AUTH_REFUSED' };
+    mounted.rerender(<BackgroundSecurityBanner onFix={vi.fn()} />);
+    expect(text()).toContain('Password rejected for p@y.com');
   });
 });

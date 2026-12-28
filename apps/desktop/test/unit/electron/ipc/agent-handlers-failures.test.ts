@@ -28,16 +28,19 @@ vi.mock('../../../../electron/services/account-target', () => ({
   requireNamedOrActiveStorage: async () => h.storage,
   AccountUnavailableError: class extends Error {},
 }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({ isRegisteredAccountId: () => true }));
+vi.mock('../../../../electron/services/accounts-registry', () => ({ isRegisteredAccountId: () => true, readOwnAddresses: () => new Set() }));
+vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
 vi.mock('../../../../electron/services/agent-config-store', () => ({ saveAgentConfig: vi.fn(), loadAgentConfig: () => ({}) }));
 vi.mock('../../../../electron/services/contact-classification-service', () => ({ refreshContactClassifications: () => broken() }));
 vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
   getUnifiedPipeline: () => { if (h.pipelineBroken) broken(); return null; },
   setPipelineUserProfile: vi.fn(),
+  SYSTEM_DISMISSAL_FEEDBACK: [],
 }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import { logUserAction, registerAgentHandlers } from '../../../../electron/ipc/agent-handlers';
+import { stopAgentLearning } from '../../../../electron/services/agent-learning-run';
 
 /** A storage whose every agent-repository method (and email lookup) fails like a broken database. */
 const brokenStorage = {
@@ -63,7 +66,7 @@ describe('agent:* — a failure answers a fixed sentence, never the error text',
   it.each([
     ['agent:getAiActionCounts', [], 'Could not count what the AI did.'],
     ['agent:getActionStats', [], 'Could not load your activity statistics.'],
-    ['agent:getDecisionHistory', [100, 0], "Could not load the AI's past suggestions."],
+    ['agent:getWaitingDrafts', [], "Could not load the AI's drafts."],
     ['agent:getSenderTiers', [], 'Could not load your sender groups.'],
     ['agent:getPeakHours', [], 'Could not load your busiest hours.'],
     ['agent:setConfig', [{ enabled: false }], 'Could not save the AI Assist settings.'],
@@ -120,16 +123,19 @@ describe('agent:* — a failure answers a fixed sentence, never the error text',
     expect(logs.containing('sentinel')).toEqual([]);
   });
 
+  // The learning run is a service of its own now (agent-learning-run.ts); the
+  // settings call still starts it, and it still names no error text.
   it('logs a failed deferred learning pass without the error text', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       h.pipelineBroken = false;
       expect(await invoke('agent:setConfig', { userEmail: 'me@example.test' })).toEqual({ success: true });
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(logs.containing('deferred learning failed')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(logs.containing('did not finish; it will run again')).toHaveLength(1);
       expect(logs.containing("code: 'SQLITE_ERROR'")).toHaveLength(1);
       expect(logs.containing('sentinel')).toEqual([]);
     } finally {
+      stopAgentLearning();
       vi.useRealTimers();
     }
   });

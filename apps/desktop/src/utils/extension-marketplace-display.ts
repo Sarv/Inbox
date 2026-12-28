@@ -179,13 +179,15 @@ export interface InstallAction {
  */
 export function describeInstallAction(
   state: CatalogItemState,
-  incompatibleReason?: string
+  incompatibleReason?: string,
+  /** The installed copy has a file missing, so what is offered may be the very same version. */
+  incomplete = false
 ): InstallAction {
   switch (state) {
     case 'installed':
       return { label: 'Installed', disabled: true };
     case 'update-available':
-      return { label: 'Update', disabled: false };
+      return { label: incomplete ? 'Install again' : 'Update', disabled: false };
     case 'incompatible':
       return {
         label: 'Unavailable',
@@ -360,7 +362,9 @@ export function describeExtensionSurfaces(source: SurfaceSource): ExtensionSurfa
     surfaces.push({
       icon: '🎛️',
       title: 'Adds its own settings',
-      detail: 'Under Settings, Extensions — you can change how it behaves',
+      // Said as it is: nothing on the Extensions page changes them yet, so a reader
+      // who installs this for its settings has to know that first.
+      detail: 'It runs with the ones it came with: the Extensions page cannot change them yet',
     });
   }
 
@@ -491,6 +495,8 @@ export interface CatalogOffer {
   version: string;
   permissions: readonly string[];
   state: CatalogItemState;
+  /** The installed copy has a file missing, so this is offered to put it right. */
+  incomplete?: boolean;
 }
 
 export interface AvailableUpdate {
@@ -508,6 +514,8 @@ export interface AvailableUpdate {
    * the update can be applied without asking again.
    */
   newPermissions: string[];
+  /** The installed copy has a file missing: this puts it right, and may be the same version. */
+  repair?: true;
 }
 
 /**
@@ -543,6 +551,7 @@ export function findAvailableUpdates(
         version: offer.version,
         permissions: [...offer.permissions],
         newPermissions: offer.permissions.filter((permission) => !granted.has(permission)),
+        ...(offer.incomplete ? { repair: true as const } : {}),
       },
     ];
   });

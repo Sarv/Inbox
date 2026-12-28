@@ -12,9 +12,13 @@ vi.mock('electron', () => ({
 }));
 vi.mock('fs/promises', () => ({ writeFile: h.writeFile }));
 vi.mock('../../../../electron/services/account-target', () => ({ resolveNamedOrActiveAccountTarget: h.resolve, requireTargetAccountId: h.requireTarget }));
+vi.mock('../../../../electron/services/accounts-registry', async (original) => ({
+  ...await original<object>(), readRegistryAccounts: () => h.accounts(),
+}));
 vi.mock('../../../../electron/services/pgp-service', () => ({
   getPgpKeyring: () => h.keyring,
   readPgpPrefsFromSettings: () => h.prefs(),
+  onPgpKeysChanged: (listener: () => void) => { h.keysChanged = listener; },
 }));
 vi.mock('../../../../electron/shared', () => ({ getMainWindow: () => h.window, getExtensionManager: () => null }));
 
@@ -25,8 +29,10 @@ const h = vi.hoisted(() => ({
   showSaveDialog: vi.fn(),
   writeFile: vi.fn(async () => undefined),
   keyring: null as unknown,
+  accounts: (): unknown[] => [],
   prefs: (): { autoEncrypt: boolean } => ({ autoEncrypt: true }),
   window: null as unknown,
+  keysChanged: () => { /* set by registerPgpHandlers */ },
 }));
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
@@ -85,6 +91,7 @@ const keyringStub = (over: Partial<Record<keyof PgpKeyring, unknown>> = {}) =>
     listContactKeys: vi.fn(async () => []),
     importContactKeys: vi.fn(async () => []),
     deleteContactKey: vi.fn(() => true),
+    confirmContactKey: vi.fn(() => true),
     resolveRecipients: vi.fn(async () => []),
     ownPublicKeyFor: vi.fn(async () => ({})),
     signsByDefault: vi.fn(async () => true),
@@ -122,6 +129,17 @@ describe('key management', () => {
     expect(await handlers['pgp:listContactKeys']()).toEqual({ success: true, data: [] });
   });
 
+  // Breaks: "It is the same" marks nothing, or a request without a key gets past the bridge.
+  it('confirms one key of one address', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { handlers, keyring } = setup();
+    expect(await handlers['pgp:confirmContactKey']('gee@example.org', 'F1')).toEqual({ success: true, data: true });
+    expect(keyring.confirmContactKey).toHaveBeenCalledWith('gee@example.org', 'F1');
+    expect(await handlers['pgp:confirmContactKey']('gee@example.org', undefined as never)).toEqual(FAILED);
+    expect(keyring.confirmContactKey).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
   // Breaks: a key generated for "" or with a whitespace-padded address that never matches From.
   it('generates a key for a trimmed address and refuses one with none', async () => {
     const { handlers, keyring } = setup();
@@ -157,7 +175,7 @@ describe('key management', () => {
     });
     const { handlers } = setup({ keyring });
     expect(await handlers['pgp:importOwnKey']('ARMOR')).toEqual({ ...FAILED, code: 'passphrase-required' });
-    expect(await handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual({ ...FAILED, code: 'locked' });
+    expect(await handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup passphrase')).toEqual({ ...FAILED, code: 'locked' });
     expect(await handlers['pgp:unlock']('FP', 'nope')).toEqual(FAILED);
     expect(await handlers['pgp:listOwnKeys']()).toEqual(FAILED);
     // Argument validation reads the same.
@@ -196,7 +214,7 @@ describe('key management', () => {
     });
     expect(await f.handlers['pgp:importOwnKey']('ARMOR', 'pw')).toEqual(FAILED);
     expect(await f.handlers['pgp:unlock']('FP', 'pw')).toEqual(FAILED);
-    expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual(FAILED);
+    expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup passphrase')).toEqual(FAILED);
     expect(await f.handlers['pgp:generateKey']({ email: 'rita@example.com' })).toEqual(FAILED);
     expect(await f.handlers['pgp:deleteOwnKey']('FP')).toEqual(FAILED);
     expect(await f.handlers['pgp:importContactKeys']('ARMOR')).toEqual(FAILED);
@@ -227,7 +245,7 @@ describe('key management', () => {
   it.each([
     ['pgp:importOwnKey', ['-----BEGIN PGP PRIVATE KEY BLOCK-----'], 'importOwnKey'],
     ['pgp:generateKey', [{ name: 'Rita', email: 'rita@example.com' }], 'generateOwnKey'],
-    ['pgp:exportOwnKey', ['F'.repeat(40), 'backup pass'], 'exportOwnKey'],
+    ['pgp:exportOwnKey', ['F'.repeat(40), 'backup passphrase'], 'exportOwnKey'],
   ] as const)('%s answers a library failure with one sentence and logs no library text', async (channel, args, method) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
@@ -264,7 +282,7 @@ describe('key management', () => {
       f.writeFile.mockRejectedValueOnce(Object.assign(new Error(`EACCES: permission denied, open '/Users/${SENTINEL}/plan.pdf'`), { code: 'EACCES' }));
 
       expect(await f.handlers['pgp:importOwnKey']('ARMOR')).toEqual(FAILED);
-      expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual({ ...FAILED, code: 'locked' });
+      expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup passphrase')).toEqual({ ...FAILED, code: 'locked' });
       expect(await f.handlers['pgp:saveAttachment']('e1', 'acct', 0)).toMatchObject({ success: false });
 
       expect(logs.containing(SENTINEL)).toEqual([]);
@@ -286,7 +304,7 @@ describe('key management', () => {
     try {
       const f = setup({ savePath: '/Volumes/Private Backup/me-secret.asc' });
       f.writeFile.mockRejectedValueOnce(Object.assign(new Error("EACCES: permission denied, open '/Volumes/Private Backup/me-secret.asc'"), { code: 'EACCES' }));
-      expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup pass')).toEqual({ success: false, error: PGP_FILE_WRITE_FAILED_MESSAGE });
+      expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'backup passphrase')).toEqual({ success: false, error: PGP_FILE_WRITE_FAILED_MESSAGE });
       f.writeFile.mockRejectedValueOnce('not an Error');
       expect(await f.handlers['pgp:exportPublicKey']('F'.repeat(40))).toEqual({ success: false, error: PGP_FILE_WRITE_FAILED_MESSAGE });
       const lines = warn.mock.calls.map((call) => call.join(' '));
@@ -295,6 +313,25 @@ describe('key management', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  // Breaks: a key, or the backup meant to save it, protected by one character, when the
+  // form's own check is passed by. The answer is the one OpenPGP sentence; the log has the cause.
+  it('refuses a new passphrase that is too short, and leaves the one a key already has alone', async () => {
+    const { handlers, keyring } = setup();
+    for (const short of ['a', 'eleven char', `a${' '.repeat(20)}`]) {
+      expect(await handlers['pgp:generateKey']({ name: '', email: 'me@example.com', passphrase: short })).toEqual(FAILED);
+      expect(await handlers['pgp:exportOwnKey']('F'.repeat(40), short)).toEqual(FAILED);
+    }
+    expect(keyring.generateOwnKey).not.toHaveBeenCalled();
+    expect(keyring.exportOwnKey).not.toHaveBeenCalled();
+    await handlers['pgp:generateKey']({ name: '', email: 'me@example.com', passphrase: 'twelve chars' });
+    expect(keyring.generateOwnKey).toHaveBeenCalledWith({ name: '', email: 'me@example.com', passphrase: 'twelve chars' });
+    // An old key may have a short one: it still opens and still imports.
+    await handlers['pgp:unlock']('F'.repeat(40), 'pw');
+    expect(keyring.unlockOwnKey).toHaveBeenCalledWith('F'.repeat(40), 'pw');
+    await handlers['pgp:importOwnKey']('ARMOR', 'pw');
+    expect(keyring.importOwnKey).toHaveBeenCalledWith('ARMOR', 'pw');
   });
 
   // Breaks: an empty passphrase sent from a blank field locks the import to "" instead of none.
@@ -308,7 +345,7 @@ describe('key management', () => {
   it('writes a backup only to the chosen path', async () => {
     const fingerprint = 'A'.repeat(24) + 'B'.repeat(16);
     const saved = setup();
-    expect(await saved.handlers['pgp:exportOwnKey'](fingerprint, 'backup pass')).toEqual({
+    expect(await saved.handlers['pgp:exportOwnKey'](fingerprint, 'backup passphrase')).toEqual({
       success: true,
       data: { saved: true, filePath: '/chosen/file' },
     });
@@ -385,6 +422,20 @@ describe('compose', () => {
     expect(keyring.resolveRecipients).toHaveBeenCalledWith(['a@x.org'], { discover: true });
     await handlers['pgp:resolveRecipients']('a@x.org');
     expect(keyring.resolveRecipients).toHaveBeenLastCalledWith([], { discover: true });
+    // Only a real yes asks the network again about a lookup that failed.
+    await handlers['pgp:resolveRecipients'](['a@x.org'], true);
+    expect(keyring.resolveRecipients).toHaveBeenLastCalledWith(['a@x.org'], { discover: true, retryFailed: true });
+    await handlers['pgp:resolveRecipients'](['a@x.org'], 'yes');
+    expect(keyring.resolveRecipients).toHaveBeenLastCalledWith(['a@x.org'], { discover: true });
+  });
+
+  // Breaks: a recipient with a name beside the address reads as one without a
+  // key, so a mail that would have been encrypted by itself goes out in plain text.
+  it('looks the address up, not the name beside it', async () => {
+    const { handlers, keyring } = setup();
+    await handlers['pgp:resolveRecipients'](['jane doe <jane@x.org>', '"j. doe" <j@x.org>', 'j. doe <jd@x.org>', 'not an address']);
+    // What is no address stays in the list: it has no key, so encryption stays off.
+    expect(keyring.resolveRecipients).toHaveBeenCalledWith(['jane@x.org', 'j@x.org', 'jd@x.org', 'not an address'], { discover: true });
   });
 
   // Breaks: compose offers to sign from an address with no key, or ignores sign-by-default.
@@ -440,7 +491,7 @@ describe('reading', () => {
     await f.handlers['pgp:saveAttachment']('e1', 'acct', 0);
     expect(f.markDownloaded).toHaveBeenCalledExactlyOnceWith('/chosen/file');
     expect(f.markDownloaded.mock.invocationCallOrder[0]).toBeGreaterThan(f.writeFile.mock.invocationCallOrder[0]);
-    await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'passphrase');
+    await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'a long passphrase');
     await f.handlers['pgp:exportPublicKey']('F'.repeat(40));
     expect(f.markDownloaded).toHaveBeenCalledOnce();
   });
@@ -468,7 +519,7 @@ describe('reading', () => {
   // Breaks: enabling attachment AV prevents users from backing up their own OpenPGP keys.
   it('allows key backups independently of attachment antivirus protection', async () => {
     const f = setup({ scanRequired: true });
-    expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'passphrase')).toMatchObject({ success: true, data: { saved: true } });
+    expect(await f.handlers['pgp:exportOwnKey']('F'.repeat(40), 'a long passphrase')).toMatchObject({ success: true, data: { saved: true } });
     expect(f.writeFile).toHaveBeenCalledWith('/chosen/file', 'SECRET-ARMOR');
   });
 
@@ -505,6 +556,7 @@ describe('storedSourceFor', () => {
     h.resolve.mockResolvedValue({
       storage: { getEmail: vi.fn(async () => email), getFolder: vi.fn(async () => folder) },
       syncEngine,
+      accountId: 'acct',
     });
     return syncEngine;
   };
@@ -529,6 +581,36 @@ describe('storedSourceFor', () => {
     expect(await storedSourceFor('e1')).toBeNull();
     target({ uid: 9, folderId: 'f' });
     expect(await storedSourceFor('e1')).toEqual({ raw: 'RAW', fromAddress: null });
+  });
+
+  // Breaks: after the update every older signed mail stays "Signed, unverified", because its key was
+  // learned before the app asked who vouched for it, and the mail that proves it is never asked.
+  it('says which key the sender\'s domain vouched for, by the rule of the account\'s own server', async () => {
+    const KEY = 'addr=gee@example.org; keydata=AAAA';
+    const mail = (...above: string[]) => [...above, `Autocrypt: ${KEY}`, 'From: gee@example.org', '', 'body'].join('\r\n');
+    const DELIVERED = 'Received: from a.example ([8.8.4.4]) by mx.example.com with ESMTPS id 1; Thu, 1 Jan 2026 00:00:01 +0000';
+    const PASS = 'Authentication-Results: mx.example.com; dmarc=pass header.from=example.org';
+    const GMAIL = PASS.replace('mx.example.com', 'mx.google.com');
+    const read = async (raw: string, email: object = {}, folder: object = { path: 'INBOX' }) => {
+      target({ uid: 9, folderId: 'f', fromAddress: 'gee@example.org', ...email }, folder, raw);
+      return (await storedSourceFor('e1', 'acct'))?.vouchedAutocrypt;
+    };
+    h.accounts = () => [{ id: 'other', imapConfig: { host: 'imap.gmail.com' } }, { id: 'acct', imapConfig: { host: 'imap.example.com' } }];
+    expect(await read(mail(PASS, DELIVERED))).toBe(KEY);
+    // Typed by the sender; a Gmail result on an account that is not Gmail's; mail in Spam.
+    expect(await read(mail(DELIVERED, PASS))).toBeUndefined();
+    expect(await read(mail(DELIVERED, GMAIL))).toBeUndefined();
+    expect(await read(mail(PASS, DELIVERED), {}, { path: 'Junk', specialUse: '\\Junk' })).toBeUndefined();
+    expect(await read(mail(PASS, DELIVERED), { tags: '|INBOX|spam|' })).toBeUndefined();
+    h.accounts = () => [{ id: 'acct', imapConfig: { host: 'imap.gmail.com' } }];
+    expect(await read(mail(DELIVERED, GMAIL))).toBe(KEY);
+    // The list of accounts cannot be read, or does not say: only the place of the result counts.
+    h.accounts = () => { throw new Error('locked'); };
+    expect(await read(mail(DELIVERED, GMAIL))).toBeUndefined();
+    expect(await read(mail(PASS, DELIVERED))).toBe(KEY);
+    h.accounts = () => [{ id: 'acct', imapConfig: { host: 7 } }];
+    expect(await read(mail(DELIVERED, GMAIL))).toBeUndefined();
+    h.accounts = () => [];
   });
 
   // Breaks: an encrypted draft saved offline (no UID yet) cannot be reopened — the
@@ -688,8 +770,8 @@ describe('registerPgpHandlers', () => {
     registerPgpHandlers();
     const invoke = (channel: string, ...args: unknown[]) => h.channels.get(channel)!(null, ...args);
     expect([...h.channels.keys()]).toEqual(expect.arrayContaining(['pgp:open', 'pgp:openDraft', 'pgp:saveAttachment', 'pgp:exportOwnKey', 'pgp:signingKeyLocked']));
-    // One more than before: pgp:signingKeyLocked, the composer's unlock re-check.
-    expect(h.channels.size).toBe(18);
+    // One more than before: pgp:confirmContactKey, for a key that came with an unproven mail.
+    expect(h.channels.size).toBe(19);
 
     // No window: the dialog is shown unparented. Cancelling writes nothing.
     h.showSaveDialog.mockResolvedValueOnce({ canceled: true });
@@ -710,6 +792,42 @@ describe('registerPgpHandlers', () => {
       throw new Error('corrupt settings');
     };
     expect(await invoke('pgp:composeDefaults', 'a@x.org')).toMatchObject({ data: { autoEncrypt: false } });
+  });
+
+  // Breaks: a mail that waits for its key never hears that the key was unlocked in the composer or in
+  // Settings, or the news names the key (CASA 4.1.4: nothing about which key opened what).
+  it('tells the window that a key was unlocked, never which, and only when one was', async () => {
+    const send = vi.fn();
+    const unlockOwnKey = vi.fn(async () => undefined);
+    h.keyring = keyringStub({ unlockOwnKey });
+    registerPgpHandlers();
+    const unlock = () => h.channels.get('pgp:unlock')!(null, 'F'.repeat(40), 'pass');
+    h.window = { isDestroyed: () => false, webContents: { send } };
+    expect(await unlock()).toEqual({ success: true, data: undefined });
+    expect(send.mock.calls).toEqual([['pgp:unlocked']]);
+
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    unlockOwnKey.mockRejectedValueOnce(new PgpKeyError('bad-passphrase'));
+    expect(await unlock()).toEqual(FAILED);
+    // The window is closing, or closed: the key is unlocked all the same.
+    h.window = { isDestroyed: () => true, webContents: { send } };
+    expect(await unlock()).toMatchObject({ success: true });
+    h.window = null;
+    expect(await unlock()).toMatchObject({ success: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
+  // Breaks (LT-024, LT-135): the composer and Settings go on saying "no key" after one arrived;
+  // or the news says whose key it was.
+  it('tells the window that keys changed, and nothing about them', () => {
+    const send = vi.fn();
+    registerPgpHandlers();
+    h.window = { isDestroyed: () => false, webContents: { send } };
+    h.keysChanged();
+    expect(send.mock.calls).toEqual([['pgp:keysChanged']]);
+    h.window = null;
+    expect(() => h.keysChanged()).not.toThrow();
   });
 
   // Breaks: key deletion clears a different reader's cache than the one that holds the plaintext.

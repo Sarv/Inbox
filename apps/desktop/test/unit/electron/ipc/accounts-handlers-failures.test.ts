@@ -26,8 +26,10 @@ vi.mock('electron', () => ({
 }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   listRegistryAccounts: () => broken(),
+  readRegistryAccounts: () => broken(),
   getRegistryActiveAccountId: () => broken(),
 }));
+vi.mock('../../../../electron/services/account-removal-impact', () => ({ accountRemovalImpact: async () => broken() }));
 vi.mock('../../../../electron/services/accounts-runtime', () => ({ ensureAccountRuntime: async () => null }));
 vi.mock('../../../../electron/services/antivirus-scan-service', () => ({}));
 vi.mock('../../../../electron/services/attachment-warning-preferences', () => ({}));
@@ -51,7 +53,7 @@ import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/
 import { registerAccountsHandlers } from '../../../../electron/ipc/accounts-handlers';
 
 /** An account list whose iteration fails like a broken read: the seam for the whole-request catch. */
-const failingIds = { map: broken } as unknown as string[];
+const failingIds = { map: broken, [Symbol.iterator]: broken } as unknown as string[];
 
 let logs: CapturedLogs;
 beforeEach(() => {
@@ -66,6 +68,8 @@ describe('accounts:* — a failure answers a fixed sentence, never the error tex
   it.each([
     ['accounts:list', [], 'Could not load your accounts.'],
     ['accounts:getActive', [], 'Could not read which account is active.'],
+    // Never a count: the remove dialog would then say nothing is lost.
+    ['accounts:removalImpact', ['acct-a'], 'Could not check what removing this account deletes.'],
     ['accounts:unifiedInbox', [{ accountIds: failingIds }], 'Could not load All Inboxes.'],
     ['accounts:unifiedCategoryCounts', [failingIds], 'Could not count the emails in each category.'],
     ['accounts:unreadSummary', [failingIds], 'Could not count unread emails.'],

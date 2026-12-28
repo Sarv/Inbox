@@ -36,6 +36,7 @@ export type UserActionType =
   | 'unimportant'
   | 'mute'
   | 'open' // User opened/viewed the email
+  | 'undo' // User took back what the agent did (`undoOf` in the value names it). Nothing learns from it.
   | 'ignore'; // User saw email but took no action (derived)
 
 export type ActionSource =
@@ -140,7 +141,7 @@ export interface AgentConfig {
 
   // Web search (for agentic reply drafting)
   searchWebEnabled: boolean;   // Enable web search when drafting replies
-  tavilyApiKey?: string;       // Tavily API key (required when searchWebEnabled=true)
+  tavilyApiKey?: string;       // Only a key an older version kept in the window's settings and that could not be moved to protected storage; never persisted
 
   // Testing
   testMode: boolean;           // Skip IMAP sync for agent actions (for testing)
@@ -217,14 +218,16 @@ export interface IAgentStorage {
   getActionsByType(actionType: UserActionType, limit?: number, offset?: number): Promise<UserActionLog[]>;
   getActionsBySender(senderAddress: string, limit?: number): Promise<UserActionLog[]>;
   getRecentActions(limit?: number, since?: number): Promise<UserActionLog[]>;
-  getActionStats(since?: number): Promise<ActionStats>;
+  /** `own`: the user's addresses, never one of the "top senders". */
+  getActionStats(since?: number, own?: ReadonlySet<string>): Promise<ActionStats>;
 
   // Agent Decisions
   saveDecision(decision: AgentDecision): Promise<void>;
   updateDecisionStatus(id: string, status: AgentDecisionStatus, actualAction?: UserActionType | null, userFeedback?: string | null): Promise<void>;
   getPendingDecisions(): Promise<AgentDecision[]>;
   getDecisionHistory(limit?: number, offset?: number): Promise<AgentDecision[]>;
-  getDecisionAccuracy(since?: number): Promise<{ total: number; approved: number; rejected: number; accuracy: number }>;
+  /** How the user judged the agent's proposals; `notTheUser` are the feedback marks of proposals the app closed by itself. */
+  getDecisionAccuracy(since?: number, notTheUser?: readonly string[]): Promise<{ total: number; approved: number; rejected: number; accuracy: number }>;
 
   // Sender Daily Metrics
   upsertSenderDailyMetrics(metrics: SenderDailyMetrics): Promise<void>;

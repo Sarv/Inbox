@@ -48,6 +48,14 @@ describe('pageRange', () => {
     expect(pageRange({ ...base, count: 0, total: 0 }).start).toBe(0);
   });
 
+  // Breaks: "1–8 of 5", and "next" dead over mail that is there: the total was
+  // counted before a filter or a sync put more mail into the list.
+  it.each([true, false])('never says there are fewer than it shows (fixed window: %s)', (fixedWindow) => {
+    const stale = { ...base, count: 8, total: 5, fixedWindow };
+    expect(pageRange(stale)).toMatchObject({ label: '1–8 of 8', canNext: false });
+    expect(pageRange({ ...stale, page: 1, count: 3, total: 40 }).label).toBe(fixedWindow ? '51–53 of 53' : '51–53 of 53');
+  });
+
   // Prev/next must not fire a second fetch while one is in flight.
   it('disables both arrows while loading, and prev on the first page', () => {
     expect(pageRange({ ...base, loading: true }).canPrev).toBe(false);

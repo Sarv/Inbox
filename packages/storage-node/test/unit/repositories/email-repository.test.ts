@@ -714,9 +714,12 @@ describe('EmailRepository write paths', () => {
     const noTo = await insert(repo, db, { toAddress: '', date: 200 });
     const synth = await insert(repo, db, { messageId: '<missing-123@local>', date: 100 });
     await insert(repo, db, { date: 500 }); // complete — must not appear
+    // Nor must a mail with an id of ours only because another one has its Message-ID: it would be fetched again at every sync.
+    await insert(repo, db, { messageId: `<missing-shared-${'0'.repeat(32)}-same@broken.example>`, date: 500 });
+    const damagedToo = await insert(repo, db, { messageId: `<missing-shared-${'1'.repeat(32)}-same@broken.example>`, subject: '', date: 50 });
 
     const found = await repo.getIncomplete(10);
-    expect(found.map((r) => r.id)).toEqual([noFrom.id, noSubject.id, nullSubject.id, noTo.id, synth.id]);
+    expect(found.map((r) => r.id)).toEqual([noFrom.id, noSubject.id, nullSubject.id, noTo.id, synth.id, damagedToo.id]);
     expect((await repo.getIncomplete(2)).map((r) => r.id)).toEqual([noFrom.id, noSubject.id]);
   });
 
@@ -803,7 +806,13 @@ describe('EmailRepository write paths', () => {
     expect((withMeta as Record<string, unknown>).threadIsStarred).toBe(true);
     expect((withMeta as Record<string, unknown>).threadIsImportant).toBe(false);
     expect((withMeta as Record<string, unknown>).threadHasDraft).toBe(true);
-    expect(withMeta.priorityScore).toBeUndefined(); // 0 means "no agent score"
+  });
+
+  // Breaks: the least important mail (scored 0) reads as mail nobody scored yet,
+  // and a list in priority order puts it on top as if it had just arrived.
+  it('rowToRecord tells a score of 0 from no score', () => {
+    expect(repo.rowToRecord({ id: 'r7', priority_score: 0 }).priorityScore).toBe(0);
+    expect(repo.rowToRecord({ id: 'r8', priority_score: null }).priorityScore).toBeUndefined();
   });
 });
 

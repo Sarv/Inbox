@@ -1,8 +1,8 @@
 // IMAP module exports
 
 // SyncEngine - main orchestrator
-export { SyncEngine } from './sync-engine';
-export type { SyncEngineOptions } from './sync-engine';
+export { GMAIL_CATEGORIES_NEED_GOOGLE_MESSAGE, SyncEngine } from './sync-engine';
+export type { SavedMailServer, SyncEngineOptions, SyncOutcome } from './sync-engine';
 
 // Connection management
 export { ConnectionManager } from './connection-manager';
@@ -28,6 +28,7 @@ export type { FolderSyncOptions, FolderSyncResult } from './folder-syncer';
 // Message processing
 export { MessageProcessor } from './message-processor';
 export type { MessageProcessorConfig, ProcessResult } from './message-processor';
+export { readSourceFiles, type SourceFile, type SourceFiles } from './source-files';
 
 // Real-time monitoring
 export { RealtimeManager } from './realtime-manager';
@@ -39,12 +40,15 @@ export type {
 } from './realtime-manager';
 
 // Email operations queue
-export { OperationQueue } from './operation-queue';
+export { DESTINATION_MARK_KEY, OperationQueue } from './operation-queue';
+export { ACTION_NOT_PLACED_MESSAGE, isFindableId, uidsByStoredId } from './message-lookup';
 export type {
+  ActionHooks,
   OperationType,
   OperationTarget,
   QueuedOperation,
   OperationResult,
+  HeldOperation,
   QueueConfig,
 } from './operation-queue';
 
@@ -63,8 +67,15 @@ export {
   isSarvHost,
   type LabelStrategy,
   type CategoryLabel,
+  type CategoryFiling,
   type FolderLabelMode,
 } from './label-strategy';
+
+// What a stored row's header text should say, once its message was read again.
+export { repairedHeader, type HeaderText, type StoredHeader } from './header-repair';
+
+// What "Remove labels and stop mirroring" did on one account.
+export type { LabelCleanupReport } from './label-cleanup';
 
 // Server-search criteria mapping — pure translation of the renderer's parsed
 // query into an IMAP SearchCriteria, plus the "is this worth a round-trip?" test.
@@ -79,6 +90,7 @@ export {
 export {
   isConnectionError,
   isConnectionRefusedError,
+  isMessageGoneError,
   isConnectTimeoutError,
   isNetworkTimeoutError,
   isUpstreamError,
@@ -114,7 +126,7 @@ export { AttachmentSizeLimitError, isAttachmentSizeLimitError } from './attachme
 // The header stage — the one derivation of `auth_status`, the spam score and
 // the origin IP from a fetched message. Shared by ingest (`convertMessage`)
 // and the header backfill, so mail scored at either moment gets one answer.
-export { autocryptSighting, headerStage } from './header-stage';
+export { autocryptSighting, headerStage, vouchedAutocryptHeader } from './header-stage';
 export { receivingAuthserv } from './receiving-authserv';
 export type { AutocryptSighting, AutocryptSink, HeaderStageOptions, HeaderStageResult } from './header-stage';
 export { bodyStage, recipientDomainsOf, rescoreAuth, rescoreContent, rescoreWithBody } from './body-stage';

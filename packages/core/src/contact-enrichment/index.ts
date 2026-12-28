@@ -25,6 +25,13 @@ export {
   type PhoneClass,
 } from './phone-scoring';
 
+export {
+  companyDomainsOf,
+  isSomeoneElsesSignature,
+  withoutForeignFacts,
+  type SignatureContext,
+} from './attribution';
+
 export { segmentZones, setSignatureSplitter, type Zone, type SignatureSplitter } from './zones';
 
 export {
@@ -43,8 +50,9 @@ export {
   mineLinkedIn,
   mineContactSignals,
   classifyDomainPhones,
+  withoutInsideNumbers,
   domainOf,
-  PUBLIC_DOMAINS,
+  isPublicMailDomain,
   type SenderPhones,
   type ClassifiedPhones,
   type MinedLinkedIn,

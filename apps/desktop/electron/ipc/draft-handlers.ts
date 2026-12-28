@@ -6,20 +6,24 @@
 
 import { basename } from 'path';
 
-import { folderLogLabel, emailContentHash, errorDiagnostic, resolveStandardFolder, createLogger, messageIdKey, withFolderSelected, expungeExactly, composeMime, outgoingPartProblem, usableUidValidity, UNSAVABLE_DRAFT_PART_MESSAGE, UserFacingError } from '@sarvinbox/core';
+import { folderLogLabel, emailContentHash, errorDiagnostic, resolveStandardFolder, createLogger, messageIdForLog, messageIdKey, withFolderSelected, expungeExactly, composeMime, outgoingPartProblem, replyHeaders, usableUidValidity, UNSAVABLE_DRAFT_PART_MESSAGE, UserFacingError } from '@sarvinbox/core';
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp';
-import { UPSERT_BODY_SQL, accountDraftRowSql, bodyLengthFromParam, cleanBodyExpression, rawBodyExpression, rawBodyForStorage, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
+import { UPSERT_BODY_SQL, accountDraftRowSql, bodyLengthFromParam, cleanBodyExpression, inflateInlineImages, rawBodyExpression, rawBodyForStorage, relocateBodyForInsert, writeImageLinks, writeThreadKey } from '@sarvinbox/storage-node';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import pLimit from 'p-limit';
 
 import type { LocalCalendarAvailability } from '../../src/types/local-calendar';
-import { requireAccountStorage, requireTargetAccountId, resolveNamedOrActiveAccountTarget } from '../services/account-target';
+import type { OpenedUnsentMessage, UnsentMessage } from '../../src/types/unsent-message';
+import { requireAccountStorage, requireNamedOrActiveStorage, requireTargetAccountId, resolveNamedOrActiveAccountTarget } from '../services/account-target';
+import { readAccountAliases, registryAccountEmail, resolveAccountEmail, resolveAccountIdentity } from '../services/accounts-registry';
 import { seedAttachmentCache } from '../services/attachment-cache';
+import { forgetUnsentMessage, keepUnsentMessage, listUnsentMessages, openUnsentMessage } from '../services/compose-journal';
 import { deleteDraftCalendarAvailability, readDraftCalendarAvailability, saveDraftCalendarAvailability, validateDraftCalendarAvailability } from '../services/draft-calendar-metadata';
 import { logPgpFailure } from '../services/pgp-failure';
 import { encryptDraftMime } from '../services/pgp-outgoing';
 import { getPgpKeyring } from '../services/pgp-service';
 import { pokeReadModel } from '../services/read-model-poke';
+import { draftsReplacedBy, forgetReplacedBy, rememberReplacedDraft } from '../services/replaced-drafts';
 import { requireStorage, getCurrentAccountId, getMainWindow, sendToWindow } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 
@@ -45,6 +49,12 @@ function removeCalendarMetadata(db: any, owner: string | null, messageIds: strin
  * ImapFlow command error carries the command it ran and the server's reply.
  */
 export const DRAFT_SERVER_SAVE_FAILED_MESSAGE = 'The draft was saved on this computer, but not on the server yet.';
+
+/**
+ * What a draft save answers when nothing was stored anywhere. The composer then
+ * still counts the text as unsaved, and says so before it is closed.
+ */
+export const DRAFT_NOT_SAVED_MESSAGE = 'The draft could not be saved.';
 
 /**
  * What a draft discard answers (still `success: true`: the local rows are
@@ -226,7 +236,7 @@ export async function deleteDraftUids(conn: any, uids: number[], folderPath: str
  * Generous on purpose: cheap enough to always pay, wide enough that the widen
  * below stays the rare path.
  */
-const DRAFT_SCAN_WINDOW = 200;
+export const DRAFT_SCAN_WINDOW = 200;
 
 /**
  * The server UIDs to delete for a set of local draft rows, in the mailbox the
@@ -370,22 +380,120 @@ export function newDraftMessageId(accountEmail?: string | null): string {
   return `<draft-${Date.now()}-${Math.random().toString(36).slice(2, 10)}@${domain}>`;
 }
 
+/** What a draft's message is built from: the fields of a save, or of the row an earlier save wrote. */
+interface DraftContent {
+  messageId: string;
+  accountEmail?: string;
+  accountName?: string;
+  to?: string;
+  cc?: string;
+  bcc?: string;
+  subject?: string;
+  body?: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string;
+  attachments: DecodedDraftAttachment[];
+  date: Date;
+}
+
 /**
- * Save a draft to the IMAP Drafts folder AND write an immediate mirror row
- * to the local emails table so the draft is visible instantly (without
- * waiting for the next IMAP sync round-trip). When sync later pulls the
- * server's copy, it dedupes on the Message-ID we stamped below.
- *
- * Shared by the user's inline reply autosave (via IPC) and the AI agent's
- * auto-draft pipeline step.
- *
- * `options.messageId` — a main-process caller's own id from
- * {@link newDraftMessageId}. Deliberately NOT a field of `draft`: the IPC
- * handler passes the renderer's payload through as `draft`, and a
- * renderer-chosen Message-ID could name an existing row, which the local
- * mirror write would then overwrite.
+ * The message a draft is on the server. The save uses it, and so does the
+ * later upload of a draft that was saved while the server was away.
  */
-export async function saveDraftToIMAP(draft: {
+export async function buildDraftMime(draft: DraftContent): Promise<Buffer> {
+  const mailOptions: any = {
+    from: draft.accountName
+      ? `${draft.accountName} <${draft.accountEmail || ''}>`
+      : (draft.accountEmail || ''),
+    to: draft.to || '',
+    subject: draft.subject || '',
+    messageId: draft.messageId,
+  };
+  if (draft.cc) mailOptions.cc = draft.cc;
+  if (draft.bcc) mailOptions.bcc = draft.bcc;
+  // Threading: In-Reply-To + References must both be set in proper Message-ID
+  // form (`<id@host>`) for Gmail/Outlook to group the draft under the original
+  // conversation. Skip if we don't have a well-formed value — using the
+  // internal row id here would break threading worse than omitting.
+  const wrap = (id: string) => (id.startsWith('<') ? id : `<${id}>`);
+  const looksLikeMessageId = (id: string | undefined) =>
+    !!id && /@/.test(id) && !/\s/.test(id);
+  Object.assign(mailOptions, replyHeaders(
+    looksLikeMessageId(draft.inReplyTo) ? wrap(draft.inReplyTo!) : null,
+    // Caller-supplied References chain (whitespace-separated IDs); without one, just the parent.
+    (draft.references ?? '').split(/\s+/).filter(looksLikeMessageId).map(wrap),
+  ));
+  if (draft.htmlBody) {
+    mailOptions.html = draft.htmlBody;
+    if (draft.body) mailOptions.text = draft.body;
+  } else if (draft.body) {
+    mailOptions.text = draft.body;
+  }
+  mailOptions.date = draft.date;
+  if (draft.attachments.length > 0) mailOptions.attachments = draftMimeAttachments(draft.attachments);
+
+  // Never a file or a URL for a part (outgoing-mime.ts): the body comes from
+  // the window, and a `{ path }` body would be read and appended to the server.
+  return composeMime(mailOptions, 'draft');
+}
+
+/**
+ * What this session knows about the server copy of a draft it saved, by the key
+ * of its Message-ID: `uploaded` (the server took it, also when it gave no
+ * number for it) or `local` (never handed over). Not in here: not known.
+ */
+const serverCopies = new Map<string, 'uploaded' | 'local'>();
+
+/** The drafts a save is writing right now, by Message-ID: from before the local row until the server has answered. */
+const draftsBeingSaved = new Set<string>();
+
+/** Whether the save of this draft still runs: it uploads the draft itself, so nobody else may. */
+export const isDraftBeingSaved = (messageId: string): boolean => draftsBeingSaved.has(messageId);
+
+/** A draft row's UID says it is on the server; null is "there, number not known", 0 "never was". */
+export function isDraftOnServer(db: any, messageId: string): boolean {
+  if (serverCopies.get(messageIdKey(messageId)) === 'uploaded') return true;
+  const row = db.prepare('SELECT uid FROM emails WHERE message_id = ?').get(messageId) as { uid: number | null } | undefined;
+  return !!row && row.uid !== 0;
+}
+
+/**
+ * Run `work` with a spare connection of the account, one draft operation at a
+ * time. An account without one lends the connection that waits for new mail,
+ * and the engine puts that one back on the Inbox (`onSpareConnection`).
+ */
+export function withDraftConnection<T>(syncEngine: any, work: (conn: any) => Promise<T>): Promise<T> {
+  return serializeDraftImap(() => syncEngine.onSpareConnection(work));
+}
+
+/** Hand a draft to the server's Drafts folder and keep the number it got, on the row that holds it. */
+export async function appendDraft(conn: any, db: any, folderPath: string, messageId: string, rawMessage: Buffer): Promise<number | null> {
+  const uid = await conn.appendMessage(folderPath, rawMessage, ['\\Draft', '\\Seen']);
+  noteDraftOnServer(db, folderPath, messageId, uid);
+  return uid;
+}
+
+/**
+ * The server has this draft, under `uid` when it said so. Kept on the local row,
+ * so a later discard can delete the SERVER copy directly — without waiting for a
+ * sync to backfill the UID or relying on a Message-ID scan (which misses a
+ * just-appended message and let the server copy re-sync back, re-opening the
+ * draft = churn).
+ */
+export function noteDraftOnServer(db: any, folderPath: string, messageId: string, uid: number | null | undefined): void {
+  serverCopies.set(messageIdKey(messageId), 'uploaded');
+  if (!uid || uid <= 0) return;
+  try {
+    // Only while the row is filed in Drafts: a number means nothing outside its folder.
+    db?.prepare?.('UPDATE emails SET uid = ? WHERE message_id = ? AND folder_id IN (SELECT id FROM folders WHERE path = ?)').run(uid, messageId, folderPath);
+  } catch (e) {
+    draftLog('save:uid-update:error', { error: errorDiagnostic(e) });
+  }
+}
+
+/** A draft to save, as its writer (a composer, the auto-drafter) hands it over. */
+interface DraftToSave {
   to?: string;
   cc?: string;
   bcc?: string;
@@ -400,6 +508,8 @@ export async function saveDraftToIMAP(draft: {
   references?: string;
   accountEmail?: string;
   accountName?: string;
+  /** The composer that writes it, so the window knows whose draft the new row is. */
+  composeId?: string;
   threadId?: string; // if caller knows the thread this draft belongs to
   /** Account that OWNS this draft. Without it, save/delete hit the active
    *  account's DB — so a draft opened from All Inboxes (or any non-active
@@ -415,7 +525,38 @@ export async function saveDraftToIMAP(draft: {
   pgp?: { encrypt?: boolean };
   /** Local-only scheduling evidence; never included in the IMAP MIME. */
   calendarAvailability?: LocalCalendarAvailability;
-}, options: { messageId?: string } = {}): Promise<{ success: boolean; folderPath?: string; messageId?: string; error?: string }> {
+}
+
+interface DraftSaved { success: boolean; folderPath?: string; messageId?: string; error?: string }
+
+/**
+ * Save a draft to the IMAP Drafts folder AND write an immediate mirror row
+ * to the local emails table so the draft is visible instantly (without
+ * waiting for the next IMAP sync round-trip). When sync later pulls the
+ * server's copy, it dedupes on the Message-ID we stamped below.
+ *
+ * Shared by the user's inline reply autosave (via IPC) and the AI agent's
+ * auto-draft pipeline step.
+ *
+ * `options.messageId` — a main-process caller's own id from
+ * {@link newDraftMessageId}. Deliberately NOT a field of `draft`: the IPC
+ * handler passes the renderer's payload through as `draft`, and a
+ * renderer-chosen Message-ID could name an existing row, which the local
+ * mirror write would then overwrite.
+ */
+export async function saveDraftToIMAP(draft: DraftToSave, options: { messageId?: string } = {}): Promise<DraftSaved> {
+  // A stable Message-ID so the IMAP copy (after sync) can be deduped against
+  // the local row written below — the caller's own, when it minted one.
+  const messageId = options.messageId || newDraftMessageId(draft.accountEmail);
+  draftsBeingSaved.add(messageId);
+  try {
+    return await storeDraft(draft, messageId);
+  } finally {
+    draftsBeingSaved.delete(messageId);
+  }
+}
+
+async function storeDraft(draft: DraftToSave, messageId: string): Promise<DraftSaved> {
   // Resolve the TARGET account's storage + sync engine: the active account when
   // no accountId is given; a named one strictly. A draft is keyed by its
   // thread id and In-Reply-To, which exist in every account's database, so an
@@ -434,54 +575,8 @@ export async function saveDraftToIMAP(draft: {
     return { success: false, error: 'Drafts folder not found' };
   }
 
-  // A stable Message-ID so the IMAP copy (after sync) can be deduped against
-  // the local row we insert below — the caller's own, when it minted one.
-  const messageId = options.messageId || newDraftMessageId(draft.accountEmail);
-
-  const mailOptions: any = {
-    from: draft.accountName
-      ? `${draft.accountName} <${draft.accountEmail || ''}>`
-      : (draft.accountEmail || ''),
-    to: draft.to || '',
-    subject: draft.subject || '',
-    messageId,
-  };
-  if (draft.cc) mailOptions.cc = draft.cc;
-  if (draft.bcc) mailOptions.bcc = draft.bcc;
-  // Threading: In-Reply-To + References must both be set in proper Message-ID
-  // form (`<id@host>`) for Gmail/Outlook to group the draft under the original
-  // conversation. Skip if we don't have a well-formed value — using the
-  // internal row id here would break threading worse than omitting.
-  const wrap = (id: string) => (id.startsWith('<') ? id : `<${id}>`);
-  const looksLikeMessageId = (id: string | undefined) =>
-    !!id && /@/.test(id) && !/\s/.test(id);
-  if (looksLikeMessageId(draft.inReplyTo)) {
-    mailOptions.inReplyTo = wrap(draft.inReplyTo!);
-  }
-  if (draft.references) {
-    // Caller-supplied References chain — take as-is (whitespace-separated IDs).
-    mailOptions.references = draft.references
-      .split(/\s+/)
-      .filter(looksLikeMessageId)
-      .map(wrap)
-      .join(' ');
-  } else if (mailOptions.inReplyTo) {
-    // Minimum viable References header — just the parent's Message-ID.
-    mailOptions.references = mailOptions.inReplyTo;
-  }
-  if (draft.htmlBody) {
-    mailOptions.html = draft.htmlBody;
-    if (draft.body) mailOptions.text = draft.body;
-  } else if (draft.body) {
-    mailOptions.text = draft.body;
-  }
-  mailOptions.date = new Date();
   const attachments = decodeDraftAttachments(draft.attachments);
-  if (attachments.length > 0) mailOptions.attachments = draftMimeAttachments(attachments);
-
-  // Never a file or a URL for a part (outgoing-mime.ts): the body comes from
-  // the window, and a `{ path }` body would be read and appended to the server.
-  const builtMessage = await composeMime(mailOptions);
+  const builtMessage = await buildDraftMime({ ...draft, messageId, attachments, date: new Date() });
 
   // An encrypted draft that cannot be encrypted is not saved at all: the only
   // other thing to save is the plaintext, which is what the user turned off.
@@ -504,6 +599,7 @@ export async function saveDraftToIMAP(draft: {
   if (proposal) saveDraftCalendarAvailability((storage as any).db, owner!, messageId, proposal);
 
   // 1. Write to local DB first — instant visibility in the Drafts folder.
+  let keptLocally = false;
   try {
     const localRowId = await writeLocalDraftRow(storage, {
       messageId,
@@ -525,6 +621,8 @@ export async function saveDraftToIMAP(draft: {
       attachments: encrypted ? [] : attachments,
       pgpStatus: encrypted ? 'encrypted' : null,
     });
+    keptLocally = localRowId !== undefined;
+    await recountDrafts(storage, folderPath);
     // The row has no UID until the append below lands (never, if offline), so
     // its files are seeded where the attachment path looks first. Not for an
     // encrypted draft: its files come back from the ciphertext, never from disk.
@@ -538,7 +636,7 @@ export async function saveDraftToIMAP(draft: {
     // Tell the renderer NOW, not when the IMAP append resolves (~seconds) or the
     // next sync lands: without this a just-closed compose's draft was missing
     // from the Drafts list until a later sync happened to reload it.
-    try { sendToWindow('drafts:saved', { messageId, threadId: draft.threadId }); } catch { /* no window */ }
+    try { sendToWindow('drafts:saved', { messageId, threadId: draft.threadId, composeId: draft.composeId }); } catch { /* no window */ }
   } catch (err) {
     logger.error('[Drafts] Local mirror write failed:', errorDiagnostic(err));
     // Non-fatal — IMAP save is still attempted below.
@@ -547,40 +645,41 @@ export async function saveDraftToIMAP(draft: {
   // 2. APPEND to IMAP Drafts — serialized on the shared draft IMAP lock so it
   //    can't overlap a concurrent draft delete/scan on the same connection.
   if (!syncEngine.isConnected()) {
-    logger.warn('[Drafts] IMAP not connected — draft saved locally only');
+    if (!keptLocally) return { success: false, error: DRAFT_NOT_SAVED_MESSAGE };
+    serverCopies.set(messageIdKey(messageId), 'local');
+    logger.warn('[Drafts] IMAP not connected — draft saved locally only, uploaded once it is back');
     return { success: true, folderPath, messageId, error: 'IMAP offline (local-only)' };
   }
   try {
-    const appendedUid = await serializeDraftImap(async () => {
-      const pool = (syncEngine as any).connectionPool;
-      if (pool?.withConnection) {
-        return await pool.withConnection((conn: any) => conn.appendMessage(folderPath, rawMessage, ['\\Draft', '\\Seen']));
-      }
-      return await syncEngine!.getClient().appendMessage(folderPath, rawMessage, ['\\Draft', '\\Seen']);
-    });
-    // Persist the server UID on the local mirror row so a later discard can delete
-    // the SERVER copy directly — without waiting for a sync to backfill the UID or
-    // relying on a Message-ID scan (which misses a just-appended message and let
-    // the server copy re-sync back, re-opening the draft = churn).
-    if (appendedUid && appendedUid > 0) {
-      try {
-        (storage as any).db?.prepare?.('UPDATE emails SET uid = ? WHERE message_id = ?').run(appendedUid, messageId);
-      } catch (e) {
-        draftLog('save:uid-update:error', { error: errorDiagnostic(e) });
-      }
-    }
-    logger.info('[Drafts] Draft saved to IMAP', folderLogLabel(folderPath), messageId, 'uid', appendedUid);
+    const appendedUid = await withDraftConnection(syncEngine, (conn) =>
+      appendDraft(conn, (storage as any).db, folderPath, messageId, rawMessage));
+    logger.info('[Drafts] Draft saved to IMAP', folderLogLabel(folderPath), messageIdForLog(messageId), 'uid', appendedUid);
   } catch (err: any) {
     // A refused APPEND (or one lost with the connection) is a failure here,
     // never a save: the local draft stays (uid 0, protected from the deletion
-    // reconcile), the composer's next save appends again, and the error says
-    // the server copy is missing. Logged as what it was, not its message: an
+    // reconcile), it is uploaded later (waiting-draft-upload.ts), and the error
+    // says the server copy is missing. Logged as what it was, not its message: an
     // ImapFlow command error can carry the command it ran.
-    logger.error('[Drafts] IMAP append failed (local copy kept):', errorDiagnostic(err));
+    logger.error(`[Drafts] IMAP append failed (local copy ${keptLocally ? 'kept' : 'not written either'}):`, errorDiagnostic(err));
+    if (!keptLocally) return { success: false, error: DRAFT_NOT_SAVED_MESSAGE };
     return { success: true, folderPath, messageId, error: DRAFT_SERVER_SAVE_FAILED_MESSAGE };
   }
 
   return { success: true, folderPath, messageId };
+}
+
+/**
+ * Count the Drafts folder again after its rows changed here, before the window
+ * is told: it reads the numbers when it is, and showed "1-4 of 3" until some
+ * later sync. A count that fails never fails what was saved or discarded.
+ */
+async function recountDrafts(storage: ReturnType<typeof requireStorage>, folderPath: string | null): Promise<void> {
+  if (!folderPath) return;
+  try {
+    await storage.recalculateFolderCounts([folderPath]);
+  } catch (error) {
+    logger.warn('[Drafts] The Drafts folder could not be counted again:', errorDiagnostic(error));
+  }
 }
 
 /**
@@ -625,7 +724,9 @@ export async function writeLocalDraftRow(storage: ReturnType<typeof requireStora
   // Tag the row with BOTH the folder-path (so getByFolder finds it via the
   // `instr(tags, '|<path>|')` filter used for normal emails) and our synthetic
   // `|draft|` marker (used elsewhere to distinguish locally-written drafts).
-  const draftTags = `|${row.folderPath}|draft|`;
+  // `read`, as the server copy is stored (\\Seen): nobody has to read their own
+  // draft, and without it every saved draft counted as unread mail.
+  const draftTags = `|${row.folderPath}|draft|read|`;
 
   // If a draft with this message-id already exists, replace it (new version)
   const existing = db.prepare('SELECT id FROM emails WHERE message_id = ?').get(row.messageId) as any;
@@ -645,6 +746,8 @@ export async function writeLocalDraftRow(storage: ReturnType<typeof requireStora
       subject: row.subject,
       toAddress: row.to,
       ccAddress: row.cc,
+      bccAddress: row.bcc,
+      contentType: row.bodyHtml ? 'html' : 'text',
       date: Math.floor(Date.now() / 1000),
       tags: draftTags,
       pgpStatus: row.pgpStatus ?? null,
@@ -672,6 +775,7 @@ export async function writeLocalDraftRow(storage: ReturnType<typeof requireStora
           raw_body_len = ${bodyLengthFromParam('@rawBody')},
           content_hash = @contentHash,
           subject = @subject, to_address = @toAddress, cc_address = @ccAddress,
+          bcc_address = @bccAddress, content_type = @contentType,
           date = @date, tags = @tags, pgp_status = @pgpStatus,
           has_attachments = @hasAttachments, attachment_count = @attachmentCount,
           attachment_names = @attachmentNames, attachment_sizes = @attachmentSizes
@@ -805,21 +909,38 @@ export async function writeLocalDraftRow(storage: ReturnType<typeof requireStora
     writeThreadKey(db, { id, subject: row.subject, date: now });
   })();
 
-  logger.info('[Drafts] Local draft row inserted', id, 'folder=', folderLogLabel(row.folderPath));
+  logger.info('[Drafts] Local draft row inserted', messageIdForLog(id), 'folder=', folderLogLabel(row.folderPath));
   // A new draft raises the Drafts badge; same raw-write gap as the update above.
   pokeReadModel(storage);
   return id;
 }
 
 /**
- * Delete EVERY draft (local `emails` row + IMAP server copy) in a thread. Called
- * by the send path so a lingering AI auto-draft (or manual draft) is removed once
- * a reply to that thread is actually sent — whether the user edited the AI draft,
- * replied fresh, the agent auto-sent, or the outbox drained it. Mirrors the
- * thread branch of the `drafts:delete` IPC and reuses the same module helpers
- * (resolveNamedOrActiveAccountTarget / findDraftsFolderPath / serializeDraftImap / pooled
- * delete). Best-effort: the local delete always runs; the IMAP copy is removed
- * when connected so it can't re-sync back. Notifies the renderer to drop the row.
+ * Of a conversation, the drafts the AI wrote by itself: those whose Message-ID
+ * it recorded with its decision. One the user changed was saved again under an
+ * id of its own, so it is theirs.
+ *
+ * The only drafts "the drafts of this conversation" may ever mean. It used to be
+ * every draft there, and sending one short reply deleted the long one the user
+ * had saved beside it, here and on the server. Throws when what the AI wrote
+ * cannot be read: then nothing says whose the drafts are.
+ */
+function agentDraftRowsOfThread(storage: any, draftSql: string, draftsPath: string | null, threadId: string): DraftDeleteRow[] {
+  const written = new Set<string>(storage.getRepositories().agent.agentDraftKeysForThread(threadId));
+  if (written.size === 0) return [];
+  return (storage.db.prepare(`SELECT ${DRAFT_ROW_COLUMNS} FROM emails WHERE thread_id = ? AND ${draftSql}`)
+    .all(draftsPath, threadId) as DraftDeleteRow[])
+    .filter((row) => written.has(messageIdKey(row.message_id)));
+}
+
+/**
+ * Delete the AI's own drafts (local `emails` row + IMAP server copy) of a thread.
+ * Called by the send path so a lingering auto-draft is removed once a reply to
+ * that thread is actually sent — whether the user replied fresh, the agent
+ * auto-sent, or the outbox drained it. A draft the user wrote or changed stays
+ * ({@link agentDraftRowsOfThread}); the one that was sent is deleted by name
+ * ({@link deleteDraft}). The local copy goes at once; the server copy on a pooled
+ * connection, or through the operation queue once there is one.
  *
  * The account is resolved STRICTLY: the same thread id exists in every
  * account's database, so an account that cannot be resolved throws (the send
@@ -828,62 +949,493 @@ export async function writeLocalDraftRow(storage: ReturnType<typeof requireStora
  */
 export async function deleteDraftsForThread(accountId: string | null | undefined, threadId: string): Promise<void> {
   if (!threadId) return;
-  const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
-  const db = (storage as any).db;
-  if (!db?.prepare) return;
-  // Read from the local folders table, so it answers offline too; the rows'
-  // UIDs are only used where they are UIDs in this folder (DRAFT_ROW_COLUMNS).
-  const draftsPath = await findDraftsFolderPath(storage);
-
-  let draftRows: DraftDeleteRow[] = [];
+  const target = await draftTarget(accountId);
+  if (!target.db?.prepare) return;
   let draftSql: string;
-  const draftsUidValidity = storedDraftsUidValidity(db, draftsPath);
+  let rows: DraftDeleteRow[];
   try {
     // The ONE draft predicate: a Sent copy with a stale `|draft|` tag is the
     // reply just sent, not a draft to clean up.
-    draftSql = accountDraftRowSql(db, 'emails');
-    draftRows = db.prepare(
-      `SELECT ${DRAFT_ROW_COLUMNS} FROM emails WHERE thread_id = ? AND ${draftSql}`,
-    ).all(draftsPath, threadId) as DraftDeleteRow[];
+    draftSql = accountDraftRowSql(target.db, 'emails');
+    rows = agentDraftRowsOfThread(target.storage, draftSql, target.folderPath, threadId);
   } catch (e) {
     draftLog('sendCleanup:collect:error', { error: errorDiagnostic(e) });
     return;
   }
-  if (draftRows.length === 0) return;
-  const messageIds = draftRows.map((r) => r.message_id).filter(Boolean);
-  draftLog('sendCleanup:start', { count: messageIds.length });
+  if (rows.length === 0) return;
+  draftLog('sendCleanup:start', { count: rows.length });
+  await removeDraftRows(target, { rows, draftSql, threadId });
+}
 
-  // 1. Local delete first (instant truth; works offline).
+/**
+ * A message is stored for sending, or saved as a draft: take it out of the
+ * journal of unsent ones. Never a reason to fail what was just stored; an entry
+ * left behind is offered once too often, not lost.
+ */
+export function settleUnsentMessage(composeId: string, savedRev?: number): void {
   try {
-    deleteLocalDraftRows(db, draftSql, messageIds);
-    removeCalendarMetadata(db, owner, messageIds);
-  } catch (err) {
-    logger.error('[Drafts] send-cleanup local delete failed:', errorDiagnostic(err));
+    forgetUnsentMessage(composeId, savedRev);
+  } catch (error) {
+    logger.warn('[Drafts] Could not take a stored message out of the unsent journal:', errorDiagnostic(error));
   }
-  pokeReadModel(storage);
-  // 2. Tell the renderer to drop the row from any open view (Drafts list / thread).
-  try { sendToWindow('drafts:removed', { threadId, messageIds }); } catch { /* no window */ }
+}
 
-  // 3. Delete the IMAP server copies on a POOLED connection so they don't re-sync.
-  await serializeDraftImap(async () => {
-    if (!syncEngine || !syncEngine.isConnected()) return;
-    const folderPath = draftsPath;
-    if (!folderPath) return;
-    const pool = (syncEngine as any).connectionPool;
-    // The whole scan-then-expunge sequence is ONE section: a re-select landing
-    // between the UID map and the EXPUNGE would delete those UIDs in whatever
-    // mailbox is selected by then.
-    const runDelete = async (conn: any) => withFolderSelected(conn, folderPath, async () => {
-      const { rows } = draftRowsForLiveSpace(conn, draftRows, draftsUidValidity);
-      const { uids: uidsToDelete } = await resolveDraftServerUids(conn, rows);
-      if (uidsToDelete.length > 0) await deleteDraftUids(conn, uidsToDelete, folderPath);
-    });
-    try {
-      if (pool?.withConnection) await pool.withConnection(runDelete);
-      else await runDelete(syncEngine.getClient());
-    } catch (error) {
-      logger.error('[Drafts] send-cleanup IMAP delete failed:', errorDiagnostic(error));
+/** The saved draft an unsent message was kept beside: its files are there. Without it the message still opens, and the files are asked for again. */
+async function savedDraftOf(message: UnsentMessage): Promise<OpenedUnsentMessage['savedDraft']> {
+  if (!message.draftMessageId || message.attachments.length === 0) return undefined;
+  try {
+    const row = await (await requireNamedOrActiveStorage(message.accountId)).getEmailByMessageId(message.draftMessageId);
+    if (!row) return undefined;
+    const { id, hasAttachments, attachmentNames, attachmentSizes, pgpStatus } = row;
+    return { id, hasAttachments, attachmentNames, attachmentSizes, pgpStatus };
+  } catch (error) {
+    logger.warn('[Drafts] Could not look up the draft of an unsent message:', errorDiagnostic(error));
+    return undefined;
+  }
+}
+
+/**
+ * The draft each composer in the window saved last, and whether it is saving
+ * one right now. A message can be sent while its draft is still being uploaded:
+ * the window has then closed the composer and cannot name the draft yet, so the
+ * delete names the composer, and a copy that lands later is removed as it does.
+ */
+const composerDrafts = new Map<string, { messageId?: string; saving: number; gone?: boolean }>();
+
+/**
+ * The address a composer's draft is From: the send-as alias picked there, when
+ * main knows it as the user's own and as no other account's, else the owning
+ * account's. Never an address the window names for the account: that used to be
+ * the active one's, and the draft of a work mail then showed the private
+ * address, was filed under its domain and encrypted to its key.
+ *
+ * '' when it cannot be read: the text is worth keeping without it.
+ */
+function draftSender(accountId: string | undefined, alias: unknown): string {
+  const owner = accountId || getCurrentAccountId();
+  const own = owner ? registryAccountEmail(owner) : resolveAccountEmail();
+  const chosen = typeof alias === 'string' ? alias.trim() : '';
+  if (!chosen) return own;
+  try {
+    const aliases = owner ? readAccountAliases(owner) : resolveAccountIdentity().sendAs ?? [];
+    if (aliases.some((address) => address.trim().toLowerCase() === chosen.toLowerCase())) return chosen;
+  } catch (error) {
+    logger.warn('[Drafts] The chosen sender could not be checked; the draft names its account:', errorDiagnostic(error));
+  }
+  return own;
+}
+
+/** A draft as a composer hands it over: who it is from is main's to say ({@link draftSender}). */
+type ComposerDraft = Omit<DraftToSave, 'accountEmail' | 'accountName'> & {
+  /** The send-as alias chosen in the composer; left out for the account's own address. */
+  from?: string;
+};
+
+async function saveComposerDraft(given: ComposerDraft, composeId: unknown, journalRev?: number): Promise<DraftSaved> {
+  const draft = { ...given, accountEmail: draftSender(given.accountId, given.from), accountName: undefined };
+  if (typeof composeId !== 'string' || !composeId) return saveDraftToIMAP(draft);
+  const composer: { messageId?: string; saving: number; gone?: boolean } = composerDrafts.get(composeId) ?? { saving: 0 };
+  composerDrafts.set(composeId, composer);
+  composer.saving += 1;
+  try {
+    const saved = await saveDraftToIMAP(draft);
+    if (saved.success) {
+      composer.messageId = saved.messageId;
+      // Safe in Drafts now. Without a revision nothing says what was saved.
+      if (Number.isSafeInteger(journalRev)) settleUnsentMessage(composeId, journalRev);
     }
+    return saved;
+  } finally {
+    composer.saving -= 1;
+    if (composer.gone && composer.saving === 0) await deleteDraft({ composeId, accountId: draft.accountId });
+  }
+}
+
+/** What `drafts:delete` is told: the draft of a composer, of a Message-ID, or the AI's own drafts of a conversation. */
+interface DraftToDelete {
+  messageId?: string;
+  /**
+   * The newer version of `messageId`, saved just before. The server copy of
+   * `messageId` then goes only once the newer one is on the server too.
+   */
+  replacedBy?: string;
+  /** The composer that wrote it: its last saved draft, and one it is still saving. */
+  composeId?: string;
+  subject?: string;
+  to?: string;
+  threadId?: string;
+  accountId?: string;
+  savedAt?: number;
+}
+
+/** The account whose drafts are deleted, and its Drafts folder as it is known now. */
+interface DraftTarget {
+  storage: Awaited<ReturnType<typeof resolveNamedOrActiveAccountTarget>>['storage'];
+  syncEngine: Awaited<ReturnType<typeof resolveNamedOrActiveAccountTarget>>['syncEngine'];
+  owner: string | null;
+  db: any;
+  /** Null when the account has none yet. */
+  folderPath: string | null;
+  draftsUidValidity: number | null;
+}
+
+/** The parts of a delete that only the caller knows. */
+interface DraftRemoval {
+  rows: DraftDeleteRow[];
+  /** Null when the drafts could not be told from the rest of the mail: no row is deleted then. */
+  draftSql: string | null;
+  /** The subject-only cleanup: used when nothing else named a draft. */
+  bySubject?: { subject: string; to?: string };
+  threadId?: string;
+}
+
+/**
+ * Delete a draft from IMAP AND from the local emails-table mirror. Works for
+ * autosaved drafts (their composer or Message-ID) and for the AI's own drafts of
+ * a conversation (threadId), so "discard" truly removes them. Also what the send
+ * path calls once the message is out.
+ */
+export async function deleteDraft(options: DraftToDelete) {
+  // Never `options` whole: on the subject-only cleanup path it carries the
+  // draft's subject and recipient, as the user typed them.
+  draftLog('delete:start', {
+    hasMessageId: !!options.messageId,
+    hasThreadId: !!options.threadId,
+    isReplaced: !!options.replacedBy,
+    bySubject: !!(options.subject && options.to),
+    namedAccount: !!options.accountId,
+    namedAccountIsActive: options.accountId ? options.accountId === getCurrentAccountId() : null,
+  });
+  // Resolve the draft's OWNING account (the active one when none is named).
+  // Without this the delete ran against the active account's DB/engine — the
+  // wrong ones when the draft belongs to another account (e.g. opened from All
+  // Inboxes) — so it removed 0 rows and the draft was undeletable ("immortal
+  // draft"). STRICT: a discard is keyed by thread id or Message-ID, which
+  // exist in every account, so an unavailable named account is refused rather
+  // than deleting the active account's drafts of the same conversation.
+  let target: DraftTarget;
+  try {
+    target = await draftTarget(options.accountId);
+  } catch (error) {
+    // An unavailable account keeps its own sentence (and code).
+    return ipcFailure('drafts:delete', error, 'Could not discard the draft.');
+  }
+  const { storage, syncEngine, db, folderPath } = target;
+  draftLog('delete:resolved', {
+    dbFile: dbFileOf(storage),
+    hasSyncEngine: !!syncEngine,
+    imapConnected: (() => { try { return !!syncEngine?.isConnected?.(); } catch { return 'err'; } })(),
+  });
+
+  // Every draft named: the one the window knew, and the composer's latest.
+  const composer = options.composeId ? composerDrafts.get(options.composeId) : undefined;
+  if (composer?.saving) composer.gone = true;
+  else if (options.composeId) composerDrafts.delete(options.composeId);
+  const namedIds = [...new Set([options.messageId, composer?.messageId])].filter((id): id is string => !!id);
+  const named = !!(options.threadId || options.composeId || namedIds.length);
+
+  // Build the set of draft rows (message_id + server uid in Drafts) to remove:
+  // the drafts named, and of a conversation only what the AI wrote itself. Any
+  // other draft there is one the user saved and will want back. Either way only
+  // DRAFT rows: a Message-ID also names the account's real mail, which a discard
+  // must never touch.
+  const rows: DraftDeleteRow[] = [];
+  let looked = false;
+  let draftSql: string | null = null;
+  try {
+    if (db?.prepare) {
+      // The ONE draft predicate: a Sent copy with a stale `|draft|` tag
+      // is the reader's reply and must survive a discard.
+      draftSql = accountDraftRowSql(db, 'emails');
+      for (const id of namedIds) rows.push(...draftRowsByMessageId(db, draftSql, folderPath, id));
+      looked = true;
+    }
+  } catch (e) {
+    draftLog('delete:collect:error', { error: errorDiagnostic(e) });
+  }
+  if (options.threadId && draftSql) {
+    try {
+      const known = new Set(rows.map((row) => row.message_id));
+      rows.push(...agentDraftRowsOfThread(storage, draftSql, folderPath, options.threadId).filter((row) => !known.has(row.message_id)));
+    } catch (e) {
+      logger.warn('[Drafts] Of a conversation only the named draft is deleted: whose the others are could not be read:', errorDiagnostic(e));
+    }
+  }
+  // A message sent before it was ever saved, a conversation without a draft:
+  // nothing to remove, so no connection is taken to open Drafts for it.
+  if (named && looked && rows.length === 0) return { success: true, imap: false, queued: 0, reason: 'no draft' };
+
+  if (options.replacedBy && draftSql) {
+    let kept: string | null;
+    try {
+      kept = await keepUntilReplaced(target, draftSql, rows, options.replacedBy);
+    } catch (error) {
+      // Not written down, so not deleted either: two versions of a draft, never none.
+      return ipcFailure('drafts:delete', error, 'Could not replace the draft.');
+    }
+    if (kept) return { success: true, imap: false, queued: 0, reason: kept };
+  }
+
+  return removeDraftRows(target, {
+    rows, draftSql, threadId: options.threadId,
+    bySubject: !named && options.subject ? { subject: options.subject, to: options.to } : undefined,
+  });
+}
+
+/** The account a draft delete names (the active one when none is): refused when it cannot be opened. */
+async function draftTarget(accountId: string | null | undefined): Promise<DraftTarget> {
+  const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
+  const db = (storage as any).db;
+  // Resolved BEFORE the rows: a row's stored UID is only used where it is a
+  // UID in this folder (DRAFT_ROW_COLUMNS). It reads the local folders table,
+  // so it works offline and gives the durable queue a target.
+  const folderPath = await findDraftsFolderPath(storage);
+  return { storage, syncEngine, owner, db, folderPath, draftsUidValidity: storedDraftsUidValidity(db, folderPath) };
+}
+
+/**
+ * `rows` were saved again as `replacedBy`. While that one is not on the server,
+ * what is there of `rows` is the only copy other devices have, so it is only
+ * noted for later ({@link removeReplacedDrafts}); here the older version goes at
+ * once. Answers why the server was left alone, or null when it need not be.
+ */
+async function keepUntilReplaced(target: DraftTarget, draftSql: string, rows: DraftDeleteRow[], replacedBy: string): Promise<string | null> {
+  const { db, draftsUidValidity } = target;
+  if (isDraftOnServer(db, replacedBy)) return null;
+  // Not saved anywhere after all: then the older version is the draft.
+  if (!db.prepare('SELECT 1 AS found FROM emails WHERE message_id = ?').get(replacedBy)) return 'the newer version is not there';
+  for (const row of rows) {
+    const older = { messageId: row.message_id, uid: row.uid, uidValidity: draftsUidValidity };
+    rememberReplacedDraft(db, older, replacedBy, serverCopies.get(messageIdKey(row.message_id)) !== 'local');
+  }
+  const messageIds = rows.map((row) => row.message_id);
+  deleteDraftRowsHere(target, draftSql, messageIds);
+  await tellDraftsRemoved(target, messageIds);
+  return 'the newer version is not on the server yet';
+}
+
+/** Take drafts out of this database and out of every open view. */
+function deleteDraftRowsHere(target: DraftTarget, draftSql: string, messageIds: string[]): void {
+  if (messageIds.length === 0) return;
+  const result = deleteLocalDraftRows(target.db, draftSql, messageIds);
+  removeCalendarMetadata(target.db, target.owner, messageIds);
+  for (const messageId of messageIds) serverCopies.delete(messageIdKey(messageId));
+  draftLog('delete:local', { count: messageIds.length, changes: result.changes });
+}
+
+/**
+ * The older versions of these drafts that are still on the server. One that a
+ * sync has brought back here since is a row again, and goes by that.
+ */
+function olderVersionsOf(target: DraftTarget, draftSql: string, messageIds: string[]): DraftDeleteRow[] {
+  const { db, folderPath, draftsUidValidity } = target;
+  return draftsReplacedBy(db, messageIds).flatMap((older) =>
+    draftRowsByMessageId(db, draftSql, folderPath, older.messageId).map((row) => ({
+      message_id: row.message_id,
+      // Its number counts only in the numbering it was noted under.
+      uid: row.uid || (older.uidValidity !== null && older.uidValidity === draftsUidValidity ? older.uid : 0),
+    })));
+}
+
+/**
+ * The draft `messageId` is on the server now: delete the older versions it
+ * replaced there. False when that could be neither done nor stored for later.
+ */
+export async function removeReplacedDrafts(accountId: string, messageId: string): Promise<boolean> {
+  const target = await draftTarget(accountId);
+  const draftSql = accountDraftRowSql(target.db, 'emails');
+  const rows = olderVersionsOf(target, draftSql, [messageId]);
+  const removed = rows.length === 0 ? null : await removeDraftRows(target, { rows, draftSql });
+  if (removed && !isSettled(removed)) return false;
+  forgetReplacedBy(target.db, [messageId]);
+  return true;
+}
+
+/** Whether a removal is done on the server, or stored for the next connect. */
+const isSettled = (removal: { imap: boolean; queued?: number }): boolean => removal.imap || (removal.queued ?? 0) > 0;
+
+/** Delete these drafts here, and with them on the server every older version they had replaced. */
+async function removeDraftRows(target: DraftTarget, { rows, draftSql, bySubject, threadId }: DraftRemoval) {
+  const { syncEngine, owner, db, folderPath, draftsUidValidity } = target;
+  const messageIds = rows.map((r) => r.message_id).filter(Boolean);
+  // Discarded or sent, the draft is gone in all its versions.
+  let draftRows = rows;
+  try {
+    if (draftSql) draftRows = [...rows, ...olderVersionsOf(target, draftSql, messageIds)];
+  } catch (error) {
+    logger.warn('[Drafts] Older versions of a deleted draft could not be looked up; the server keeps them:', errorDiagnostic(error));
+  }
+  const allIds = draftRows.map((r) => r.message_id).filter(Boolean);
+  draftLog('delete:preLocal', { rows: draftRows.length, rowsWithUid: serverDeletableUids(draftRows).length });
+
+  // 1. Local delete FIRST (instant UI truth, works even if IMAP is offline).
+  try {
+    if (allIds.length > 0 && draftSql) deleteDraftRowsHere(target, draftSql, allIds);
+    else if (db?.prepare && bySubject?.to) {
+      let removedMessageIds: string[] = [];
+      try {
+        removedMessageIds = db.prepare(`SELECT message_id FROM emails WHERE subject = ? AND to_address = ? AND instr(tags, '|draft|') > 0 AND ${accountDraftRowSql(db, 'emails')}`)
+          .all(bySubject.subject, bySubject.to).map((row: { message_id: string }) => row.message_id);
+      } catch { /* The existing ordinary draft cleanup remains available. */ }
+      const result = db
+        // A Sent copy of the same subject and recipient can keep a stale
+        // |draft| tag; the ONE draft predicate keeps the sent reply.
+        .prepare(`DELETE FROM emails WHERE subject = ? AND to_address = ? AND instr(tags, '|draft|') > 0 AND ${accountDraftRowSql(db, 'emails')}`)
+        .run(bySubject.subject, bySubject.to);
+      removeCalendarMetadata(db, owner, removedMessageIds);
+      draftLog('delete:local', { by: 'subject', changes: result.changes });
+    }
+  } catch (err) {
+    logger.error('[Drafts] Local draft cleanup failed:', errorDiagnostic(err));
+    draftLog('delete:local:error', { error: errorDiagnostic(err) });
+  }
+  await tellDraftsRemoved(target, allIds, threadId);
+
+  const removal = await removeFromServer({ syncEngine, folderPath, draftRows, draftsUidValidity, subject: bySubject?.subject });
+  if (isSettled(removal)) {
+    try { forgetReplacedBy(db, messageIds); }
+    catch (error) { logger.warn('[Drafts] Older versions of a deleted draft are looked for once more:', errorDiagnostic(error)); }
+  }
+  return removal;
+}
+
+/** After drafts were deleted here: the badge, the folder's count, and every open view. */
+async function tellDraftsRemoved(target: DraftTarget, messageIds: string[], threadId?: string): Promise<void> {
+  // Discarding a draft is the case the user sees: without this the row went
+  // at once and the Drafts badge kept the old number for up to five seconds.
+  pokeReadModel(target.storage);
+  await recountDrafts(target.storage, target.folderPath);
+  // Drop the rows from open views. The autosave's replace-in-place deletes the
+  // superseded draft here; without the event it lingered beside its
+  // replacement in the Drafts list as a duplicate until the next sync.
+  if (messageIds.length > 0) {
+    try { sendToWindow('drafts:removed', { threadId: threadId ?? '', messageIds }); } catch { /* no window */ }
+  }
+}
+
+/**
+ * Delete drafts from IMAP on the TARGET account's engine — using a POOLED
+ * connection (NOT the primary one that runs IDLE/sync). Selecting the Drafts
+ * folder + scanning + deleting on the primary connection collided with IDLE →
+ * "Connection not available", leaving server copies behind to be re-synced. The
+ * pool gives us a dedicated connection, exactly like the app's normal
+ * move/delete does. Still serialized so drafts don't fan out. `subject`: the
+ * legacy cleanup, given only when nothing else named a draft.
+ */
+function removeFromServer({ syncEngine, folderPath, draftRows, draftsUidValidity, subject }: Pick<DraftTarget, 'syncEngine' | 'folderPath' | 'draftsUidValidity'> & { draftRows: DraftDeleteRow[]; subject?: string }) {
+  return serializeDraftImap(async () => {
+  // Persist-first fallback for every path that cannot reach the server NOW.
+  // Deleting only the local row while the server copy survives is not a
+  // deletion at all: the next Drafts sync pulls that copy straight back in as
+  // a fresh row, which then auto-opens in the composer. That is the "the draft
+  // came back" half of the draft complaints. Hand the UIDs to the operation
+  // queue instead — it persists them in pending_operations and drains on
+  // reconnect with the same retry/dead-letter handling as every other IMAP
+  // mutation, so the removal survives an offline discard, a crash, or a quit.
+  const queueServerDelete = async (reason: string): Promise<number> => {
+    const uids = serverDeletableUids(draftRows);
+    // A row with no Drafts UID (a Gmail draft filed under All Mail) is
+    // queued by its Message-ID alone; the queue finds it in Drafts when it
+    // runs. Without this the offline discard queued nothing, reported
+    // success, and the server copy re-synced as the draft "coming back".
+    const byMessageId = messageIdOnlyRows(draftRows);
+    if (!folderPath || (uids.length === 0 && byMessageId.length === 0) || typeof syncEngine?.deleteEmail !== 'function') {
+      draftLog('delete:queue:skip', { reason, hasFolder: !!folderPath, uids: uids.length, byMessageId: byMessageId.length, hasEngine: !!syncEngine });
+      return 0;
+    }
+    // The Message-ID goes with each UID: the local rows are already gone, and
+    // it is how the queue finds the draft again if Drafts is renumbered
+    // (UIDVALIDITY) before the delete runs.
+    const messageIdByUid = new Map(draftRows.map((row) => [Number(row?.uid ?? 0), row?.message_id]));
+    let queued = 0;
+    for (const uid of uids) {
+      try {
+        await syncEngine.deleteEmail(folderPath, uid, messageIdByUid.get(uid) || undefined);
+        queued += 1;
+      } catch (e) {
+        draftLog('delete:queue:error', { uid, error: errorDiagnostic(e) });
+      }
+    }
+    for (const messageId of byMessageId) {
+      try {
+        await syncEngine.deleteEmail(folderPath, 0, messageId);
+        queued += 1;
+      } catch (e) {
+        draftLog('delete:queue:error', { byMessageId: true, error: errorDiagnostic(e) });
+      }
+    }
+    draftLog('delete:queued', { reason, uids: uids.length, byMessageId: byMessageId.length, queued });
+    return queued;
+  };
+
+  if (!syncEngine || !syncEngine.isConnected()) {
+    const queued = await queueServerDelete('offline or no engine');
+    draftLog('delete:imap:skip', { reason: 'offline or no engine', queued });
+    return { success: true, imap: false, queued, reason: 'offline (queued for retry)' };
+  }
+  if (!folderPath) {
+    draftLog('delete:imap:skip', { reason: 'no drafts folder' });
+    return { success: true, imap: false, reason: 'Drafts folder not found' };
+  }
+  // Select + Message-ID scan + EXPUNGE must not be interleaved with another
+  // SELECT on this connection, or the expunge lands in the wrong mailbox.
+  const runDelete = async (conn: any) => withFolderSelected(conn, folderPath, async () => {
+    // Resolve the server UIDs to delete: stored uid on the row (set at append
+    // time) while Drafts still has the UID space it was stored in, else a
+    // full-folder Message-ID→UID scan (the only reliable locator when HEADER
+    // MESSAGE-ID SEARCH is unsupported, e.g. sarv.com).
+    const live = draftRowsForLiveSpace(conn, draftRows, draftsUidValidity);
+    const resolved = await resolveDraftServerUids(conn, live.rows);
+    const uidsToDelete = new Set<number>(resolved.uids);
+
+    // Legacy subject-only fallback, only when NOTHING else was named: a
+    // SUBJECT search matches part of a subject, so for a draft that is simply
+    // gone already it deleted every other draft about the same thing.
+    if (uidsToDelete.size === 0 && subject) {
+      const uids = await conn.search({ draft: true, subject });
+      uids.forEach((u: number) => uidsToDelete.add(u));
+    }
+
+    draftLog('delete:imap:resolve', {
+      storedUids: serverDeletableUids(draftRows).length,
+      uidSpaceChanged: live.uidSpaceChanged,
+      scanned: resolved.scanned,
+      widened: resolved.widened,
+      unresolved: resolved.unresolved,
+      uidsToDelete: uidsToDelete.size,
+    });
+
+    let totalDeleted = 0;
+    if (uidsToDelete.size > 0) {
+      // \Deleted+EXPUNGE back to back (no race window that leaves orphan
+      // |deleted| rows), of exactly these UIDs.
+      await deleteDraftUids(conn, [...uidsToDelete], folderPath);
+      totalDeleted = uidsToDelete.size;
+    }
+    // A row we could not resolve to any server UID is only safe to report as
+    // deleted when it never had a server copy to begin with (uid 0). If it had
+    // one and the scan still found nothing, say so — the caller must not treat
+    // that as a completed removal.
+    const unscannable = !resolved.scanned && resolved.unresolved > 0;
+    draftLog('delete:imap:done', { deletedUids: totalDeleted, unscannable });
+    return { success: true, imap: true, deleted: totalDeleted, unscannable };
+  });
+  try {
+    // withConnection poisons a timed-out/broken connection instead of returning
+    // it dirty to the pool (which otherwise scrambles the next op's pipeline).
+    // Without a pool the engine puts the watching connection back on the Inbox.
+    return await syncEngine.onSpareConnection(runDelete);
+  } catch (error) {
+    // The error's class and code only: an ImapFlow command error carries the
+    // command it ran, and the subject-only fallback's SEARCH names the
+    // draft's subject.
+    logger.error('[Drafts] Failed to delete draft from IMAP:', errorDiagnostic(error));
+    // The connection died mid-delete. Local rows are already gone, so without
+    // a durable retry the server copy would re-sync as a brand-new draft.
+    const queued = await queueServerDelete('imap delete failed');
+    draftLog('delete:imap:error', { error: errorDiagnostic(error), queued });
+    return { success: true, imap: false, queued, error: DRAFT_SERVER_DELETE_FAILED_MESSAGE };
+  }
   });
 }
 
@@ -911,11 +1463,15 @@ export function registerDraftHandlers(): void {
     htmlBody?: string;
     inReplyTo?: string;
     threadId?: string;
-    accountEmail?: string;
     accountId?: string;
+    /** The send-as alias chosen in the composer, checked against main's own records. */
+    from?: string;
     attachments?: DraftAttachment[];
     pgp?: { encrypt?: boolean };
     calendarAvailability?: LocalCalendarAvailability;
+    composeId?: string;
+    /** Which state of the message this is, in the journal of unsent ones. */
+    journalRev?: number;
   }) => {
     try {
       // Every part plain content, or no save (CASA 3.1.4): a body or file that
@@ -927,7 +1483,7 @@ export function registerDraftHandlers(): void {
         return { success: false, error: UNSAVABLE_DRAFT_PART_MESSAGE };
       }
       if (draft.calendarAvailability !== undefined) authorizeCalendarMetadata(_event);
-      return await saveDraftToIMAP(draft);
+      return await saveComposerDraft(draft, draft.composeId, draft.journalRev);
     } catch (error) {
       return ipcFailure('drafts:save', error, 'Could not save the draft.');
     }
@@ -950,12 +1506,16 @@ export function registerDraftHandlers(): void {
       const row = db.prepare(`
         SELECT id, message_id as messageId, thread_id as threadId,
                subject, from_address as fromAddress, to_address as toAddress,
-               cc_address as ccAddress, date,
+               cc_address as ccAddress, bcc_address as bccAddress,
+               to_names as toNames, cc_names as ccNames, bcc_names as bccNames, date,
                -- Through email_bodies (migration 73 empties the inline
                -- columns): this row is what the composer reopens, so reading
                -- the inline column would silently hand the user a blank draft.
                ${cleanBodyExpression()} as cleanBody,
                ${rawBodyExpression()} as rawBody, in_reply_to as inReplyTo, tags,
+               -- An HTML draft reopens from its HTML; a text one's raw body is
+               -- the message source.
+               content_type as contentType,
                -- So the reopened draft can load its own files back.
                attachment_names as attachmentNames, attachment_sizes as attachmentSizes,
                -- An encrypted draft reopens through the OpenPGP reader.
@@ -968,248 +1528,49 @@ export function registerDraftHandlers(): void {
            AND in_reply_to IN (${placeholders})
          ORDER BY date DESC
          LIMIT 1
-      `).get(...messageIds);
-      return { success: true, data: row || null };
+      `).get(...messageIds) as { rawBody: string } | undefined;
+      // Pasted pictures are stored apart from the body; put them back, or the
+      // draft reopens (and is sent) with broken ones.
+      return { success: true, data: row ? { ...row, rawBody: inflateInlineImages(db, row.rawBody) } : null };
     } catch (error) {
       return ipcFailure('drafts:find-for-thread', error, 'Could not open the saved draft.');
     }
   });
 
-  // Delete a draft from IMAP AND from the local emails-table mirror.
-  // Works for both autosaved drafts (identified by subject/to) and preset/AI
-  // drafts (identified by threadId) so "discard" truly removes them.
-  ipcMain.handle('drafts:delete', async (_event, options: {
-    messageId?: string;
-    subject?: string;
-    to?: string;
-    threadId?: string;
-    accountId?: string;
-    savedAt?: number;
-  }) => {
-    // Never `options` whole: on the subject-only cleanup path it carries the
-    // draft's subject and recipient, as the user typed them.
-    draftLog('delete:start', {
-      hasMessageId: !!options.messageId,
-      hasThreadId: !!options.threadId,
-      bySubject: !!(options.subject && options.to),
-      namedAccount: !!options.accountId,
-      namedAccountIsActive: options.accountId ? options.accountId === getCurrentAccountId() : null,
-    });
-    // Resolve the draft's OWNING account (the active one when none is named).
-    // Without this the delete ran against the active account's DB/engine — the
-    // wrong ones when the draft belongs to another account (e.g. opened from All
-    // Inboxes) — so it removed 0 rows and the draft was undeletable ("immortal
-    // draft"). STRICT: a discard is keyed by thread id or Message-ID, which
-    // exist in every account, so an unavailable named account is refused rather
-    // than deleting the active account's drafts of the same conversation.
-    let resolved: Awaited<ReturnType<typeof resolveNamedOrActiveAccountTarget>>;
+  ipcMain.handle('drafts:delete', (_event, options: DraftToDelete) => deleteDraft(options));
+
+  // The journal of messages being written (compose-journal.ts). A refusal here
+  // is told to the user: until it works, only a saved draft keeps the text.
+  ipcMain.handle('composeJournal:keep', async (_event, message: unknown) => {
     try {
-      resolved = await resolveNamedOrActiveAccountTarget(options.accountId);
+      keepUnsentMessage(message);
+      return { success: true };
     } catch (error) {
-      // An unavailable account keeps its own sentence (and code).
-      return ipcFailure('drafts:delete', error, 'Could not discard the draft.');
+      return ipcFailure('composeJournal:keep', error, 'Your message is not being kept on this computer while you write.');
     }
-    const { storage, syncEngine, accountId: owner } = resolved;
-    draftLog('delete:resolved', {
-      dbFile: dbFileOf(storage),
-      hasSyncEngine: !!syncEngine,
-      imapConnected: (() => { try { return !!syncEngine?.isConnected?.(); } catch { return 'err'; } })(),
-    });
-
-    const db = (storage as any).db;
-    // Resolved BEFORE the rows: a row's stored UID is only used where it is a
-    // UID in this folder (DRAFT_ROW_COLUMNS). It reads the local folders table,
-    // so it works offline and gives the durable queue a target.
-    const folderPath = await findDraftsFolderPath(storage);
-
-    // Build the set of draft rows (message_id + server uid in Drafts) to remove.
-    // A discard passes threadId, so we clear EVERY draft in that thread (both our
-    // '|draft|' mirrors and synced '|Drafts|' copies) — this is what finally kills
-    // accumulated/racing dupes. The autosave's replace-in-place passes messageId
-    // only → single row. Either way only DRAFT rows: a Message-ID or thread id
-    // also names the account's real mail, which a discard must never touch.
-    let draftRows: DraftDeleteRow[] = [];
-    let draftSql: string | null = null;
-    const draftsUidValidity = storedDraftsUidValidity(db, folderPath);
+  });
+  ipcMain.handle('composeJournal:forget', async (_event, composeId: string) => {
     try {
-      if (db?.prepare) {
-        // The ONE draft predicate: a Sent copy with a stale `|draft|` tag
-        // is the reader's reply and must survive a discard.
-        draftSql = accountDraftRowSql(db, 'emails');
-        if (options.threadId) {
-          draftRows = db.prepare(
-            `SELECT ${DRAFT_ROW_COLUMNS} FROM emails WHERE thread_id = ? AND ${draftSql}`,
-          ).all(folderPath, options.threadId) as DraftDeleteRow[];
-          if (options.messageId && !draftRows.some((r) => r.message_id === options.messageId)) {
-            draftRows.push(...draftRowsByMessageId(db, draftSql, folderPath, options.messageId));
-          }
-        } else if (options.messageId) {
-          draftRows = draftRowsByMessageId(db, draftSql, folderPath, options.messageId);
-        }
-      }
-    } catch (e) {
-      draftLog('delete:collect:error', { error: errorDiagnostic(e) });
-    }
-    const messageIds = draftRows.map((r) => r.message_id).filter(Boolean);
-    draftLog('delete:preLocal', { rows: draftRows.length, rowsWithUid: serverDeletableUids(draftRows).length });
-
-    // 1. Local delete FIRST (instant UI truth, works even if IMAP is offline).
-    try {
-      if (db?.prepare) {
-        if (messageIds.length > 0 && draftSql) {
-          const result = deleteLocalDraftRows(db, draftSql, messageIds);
-          removeCalendarMetadata(db, owner, messageIds);
-          draftLog('delete:local', { count: messageIds.length, changes: result.changes });
-        } else if (options.subject && options.to) {
-          let removedMessageIds: string[] = [];
-          try {
-            removedMessageIds = db.prepare(`SELECT message_id FROM emails WHERE subject = ? AND to_address = ? AND instr(tags, '|draft|') > 0 AND ${accountDraftRowSql(db, 'emails')}`)
-              .all(options.subject, options.to).map((row: { message_id: string }) => row.message_id);
-          } catch { /* The existing ordinary draft cleanup remains available. */ }
-          const result = db
-            // A Sent copy of the same subject and recipient can keep a stale
-            // |draft| tag; the ONE draft predicate keeps the sent reply.
-            .prepare(`DELETE FROM emails WHERE subject = ? AND to_address = ? AND instr(tags, '|draft|') > 0 AND ${accountDraftRowSql(db, 'emails')}`)
-            .run(options.subject, options.to);
-          removeCalendarMetadata(db, owner, removedMessageIds);
-          draftLog('delete:local', { by: 'subject', changes: result.changes });
-        }
-      }
-    } catch (err) {
-      logger.error('[Drafts] Local draft cleanup failed:', errorDiagnostic(err));
-      draftLog('delete:local:error', { error: errorDiagnostic(err) });
-    }
-    // Discarding a draft is the case the user sees: without this the row went
-    // at once and the Drafts badge kept the old number for up to five seconds.
-    pokeReadModel(storage);
-    // Drop the rows from open views. The autosave's replace-in-place deletes the
-    // superseded draft here; without the event it lingered beside its
-    // replacement in the Drafts list as a duplicate until the next sync.
-    if (messageIds.length > 0) {
-      try { sendToWindow('drafts:removed', { threadId: options.threadId ?? '', messageIds }); } catch { /* no window */ }
-    }
-
-    // 2. Delete from IMAP on the TARGET account's engine — using a POOLED
-    //    connection (NOT the primary one that runs IDLE/sync). Selecting the
-    //    Drafts folder + scanning + deleting on the primary connection collided
-    //    with IDLE → "Connection not available", leaving server copies behind to
-    //    be re-synced. The pool gives us a dedicated connection, exactly like the
-    //    app's normal move/delete does. Still serialized so drafts don't fan out.
-    return await serializeDraftImap(async () => {
-    // Persist-first fallback for every path that cannot reach the server NOW.
-    // Deleting only the local row while the server copy survives is not a
-    // deletion at all: the next Drafts sync pulls that copy straight back in as
-    // a fresh row, which then auto-opens in the composer. That is the "the draft
-    // came back" half of the draft complaints. Hand the UIDs to the operation
-    // queue instead — it persists them in pending_operations and drains on
-    // reconnect with the same retry/dead-letter handling as every other IMAP
-    // mutation, so the removal survives an offline discard, a crash, or a quit.
-    const queueServerDelete = async (reason: string): Promise<number> => {
-      const uids = serverDeletableUids(draftRows);
-      // A row with no Drafts UID (a Gmail draft filed under All Mail) is
-      // queued by its Message-ID alone; the queue finds it in Drafts when it
-      // runs. Without this the offline discard queued nothing, reported
-      // success, and the server copy re-synced as the draft "coming back".
-      const byMessageId = messageIdOnlyRows(draftRows);
-      if (!folderPath || (uids.length === 0 && byMessageId.length === 0) || typeof syncEngine?.deleteEmail !== 'function') {
-        draftLog('delete:queue:skip', { reason, hasFolder: !!folderPath, uids: uids.length, byMessageId: byMessageId.length, hasEngine: !!syncEngine });
-        return 0;
-      }
-      // The Message-ID goes with each UID: the local rows are already gone, and
-      // it is how the queue finds the draft again if Drafts is renumbered
-      // (UIDVALIDITY) before the delete runs.
-      const messageIdByUid = new Map(draftRows.map((row) => [Number(row?.uid ?? 0), row?.message_id]));
-      let queued = 0;
-      for (const uid of uids) {
-        try {
-          await syncEngine.deleteEmail(folderPath, uid, messageIdByUid.get(uid) || undefined);
-          queued += 1;
-        } catch (e) {
-          draftLog('delete:queue:error', { uid, error: errorDiagnostic(e) });
-        }
-      }
-      for (const messageId of byMessageId) {
-        try {
-          await syncEngine.deleteEmail(folderPath, 0, messageId);
-          queued += 1;
-        } catch (e) {
-          draftLog('delete:queue:error', { byMessageId: true, error: errorDiagnostic(e) });
-        }
-      }
-      draftLog('delete:queued', { reason, uids: uids.length, byMessageId: byMessageId.length, queued });
-      return queued;
-    };
-
-    if (!syncEngine || !syncEngine.isConnected()) {
-      const queued = await queueServerDelete('offline or no engine');
-      draftLog('delete:imap:skip', { reason: 'offline or no engine', queued });
-      return { success: true, imap: false, queued, reason: 'offline (queued for retry)' };
-    }
-    if (!folderPath) {
-      draftLog('delete:imap:skip', { reason: 'no drafts folder' });
-      return { success: true, imap: false, reason: 'Drafts folder not found' };
-    }
-    const pool = (syncEngine as any).connectionPool;
-    // Select + Message-ID scan + EXPUNGE must not be interleaved with another
-    // SELECT on this connection, or the expunge lands in the wrong mailbox.
-    const runDelete = async (conn: any) => withFolderSelected(conn, folderPath, async () => {
-      // Resolve the server UIDs to delete: stored uid on the row (set at append
-      // time) while Drafts still has the UID space it was stored in, else a
-      // full-folder Message-ID→UID scan (the only reliable locator when HEADER
-      // MESSAGE-ID SEARCH is unsupported, e.g. sarv.com).
-      const live = draftRowsForLiveSpace(conn, draftRows, draftsUidValidity);
-      const resolved = await resolveDraftServerUids(conn, live.rows);
-      const uidsToDelete = new Set<number>(resolved.uids);
-
-      // Legacy subject-only fallback (no message-ids known).
-      if (uidsToDelete.size === 0 && messageIds.length === 0 && options.subject) {
-        const uids = await conn.search({ draft: true, subject: options.subject });
-        uids.forEach((u: number) => uidsToDelete.add(u));
-      }
-
-      draftLog('delete:imap:resolve', {
-        storedUids: serverDeletableUids(draftRows).length,
-        uidSpaceChanged: live.uidSpaceChanged,
-        scanned: resolved.scanned,
-        widened: resolved.widened,
-        unresolved: resolved.unresolved,
-        uidsToDelete: uidsToDelete.size,
-      });
-
-      let totalDeleted = 0;
-      if (uidsToDelete.size > 0) {
-        // \Deleted+EXPUNGE back to back (no race window that leaves orphan
-        // |deleted| rows), of exactly these UIDs.
-        await deleteDraftUids(conn, [...uidsToDelete], folderPath);
-        totalDeleted = uidsToDelete.size;
-      }
-      // A row we could not resolve to any server UID is only safe to report as
-      // deleted when it never had a server copy to begin with (uid 0). If it had
-      // one and the scan still found nothing, say so — the caller must not treat
-      // that as a completed removal.
-      const unscannable = !resolved.scanned && resolved.unresolved > 0;
-      draftLog('delete:imap:done', { deletedUids: totalDeleted, unscannable });
-      return { success: true, imap: true, deleted: totalDeleted, unscannable };
-    });
-    try {
-      // withConnection poisons a timed-out/broken connection instead of returning
-      // it dirty to the pool (which otherwise scrambles the next op's pipeline).
-      const result = pool?.withConnection
-        ? await pool.withConnection(runDelete)
-        : await runDelete(syncEngine.getClient()); // fallback: no pool
-      return result;
+      forgetUnsentMessage(composeId);
+      return { success: true };
     } catch (error) {
-      // The error's class and code only: an ImapFlow command error carries the
-      // command it ran, and the subject-only fallback's SEARCH names the
-      // draft's subject.
-      logger.error('[Drafts] Failed to delete draft from IMAP:', errorDiagnostic(error));
-      // The connection died mid-delete. Local rows are already gone, so without
-      // a durable retry the server copy would re-sync as a brand-new draft.
-      const queued = await queueServerDelete('imap delete failed');
-      draftLog('delete:imap:error', { error: errorDiagnostic(error), queued });
-      return { success: true, imap: false, queued, error: DRAFT_SERVER_DELETE_FAILED_MESSAGE };
+      return ipcFailure('composeJournal:forget', error, 'Could not discard the unsent message.');
     }
-    });
+  });
+  ipcMain.handle('composeJournal:list', async () => {
+    try {
+      return { success: true, data: listUnsentMessages() };
+    } catch (error) {
+      return ipcFailure('composeJournal:list', error, 'Could not read your unsent messages.');
+    }
+  });
+  ipcMain.handle('composeJournal:open', async (_event, composeId: string) => {
+    try {
+      const message = openUnsentMessage(composeId);
+      return { success: true, data: { ...message, savedDraft: await savedDraftOf(message) } };
+    } catch (error) {
+      return ipcFailure('composeJournal:open', error, 'Could not open the unsent message.');
+    }
   });
 
   // TEMP: let the renderer append to the same debug log so one file captures the

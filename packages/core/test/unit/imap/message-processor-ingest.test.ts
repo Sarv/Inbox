@@ -124,7 +124,7 @@ describe('processBatch — insert + idempotence', () => {
     // is how the same mail showed up twice in one folder.
     const { db, mp } = setup();
     const seeded = db.seedEmail({
-      folderId: db.folderId(INBOX), uid: 5, tags: `|${INBOX}|`, messageId: '<dup@test.local>',
+      folderId: db.folderId(INBOX), uid: 5, tags: `|${INBOX}|`, messageId: '<dup@test.local>', subject: 'Message 9', date: Date.UTC(2026, 0, 1) / 1000,
     });
 
     const res = await mp.processBatch(
@@ -143,8 +143,8 @@ describe('processBatch — insert + idempotence', () => {
 
     const res = await mp.processBatch(
       [
-        msg({ uid: 1, envelope: { messageId: '<same@test.local>' } as never }),
-        msg({ uid: 2, envelope: { messageId: '<same@test.local>' } as never }),
+        msg({ uid: 1, envelope: { messageId: '<same@test.local>', subject: 'Same' } as never }),
+        msg({ uid: 2, envelope: { messageId: '<same@test.local>', subject: 'Same' } as never }),
       ],
       db.folder(INBOX), db.asStorage(),
     );
@@ -195,6 +195,18 @@ describe('processBatch — insert + idempotence', () => {
     expect(sent.inserted).toBe(0); // recognised, not re-inserted
     expect(db.allRows()).toHaveLength(1);
     expect(db.tagsOf(db.allRows()[0]!.id).sort()).toEqual([INBOX, SENT]);
+  });
+
+  // The client reads the subject better than it once did. A message stored
+  // under the old reading must be recognised, or it is in the list twice.
+  it('gives a header-less message the SAME id when only its subject is read better now', async () => {
+    const { db, mp } = setup();
+    const before = msg({ uid: 11, envelope: { messageId: '', subject: 'Season\u0019s Greetings' } as never });
+    const now = msg({ uid: 4021, envelope: { messageId: '', subject: 'Season\u2019s Greetings', serverSubject: 'Season\u0019s Greetings' } as never });
+    await mp.processBatch([before], db.folder(INBOX), db.asStorage());
+    const again = await mp.processBatch([now], db.folder(SENT), db.asStorage());
+    expect(again.inserted).toBe(0);
+    expect(db.allRows()).toHaveLength(1);
   });
 
   it('gives a header-less message the SAME id after a UIDVALIDITY renumber', async () => {
@@ -371,6 +383,56 @@ describe('processBatch — user filter rules', () => {
     expect(db.tagsOf(db.allRows()[0].id)).toEqual([INBOX]);
   });
 
+  // THE regression of workflow-tools-7: a rule for incoming mail also took the
+  // user's own mail out of Sent and Drafts, and deleted mail out of Trash, here
+  // and on the server.
+  it.each<[string, { specialUse?: string }, Partial<IMAPMessage>]>([
+    ['Sent', { specialUse: '\\Sent' }, {}],
+    ['INBOX.Drafts', { specialUse: '\\Drafts' }, { flags: ['\\Draft'] }],
+    [TRASH, {}, {}],
+    ['Junk', { specialUse: '\\Junk' }, {}],
+    ['Outbox', {}, {}],
+    ['INBOX.Outbox', {}, {}],
+  ])('leaves mail that arrives in %s alone', async (path, folder, message) => {
+    const { db, mp } = setup();
+    if (path !== TRASH) db.addFolder(path, folder);
+    db.addFolder('Projects');
+    const move = vi.fn().mockResolvedValue(undefined);
+    const star = vi.fn().mockResolvedValue(undefined);
+    mp.setServerActions({ move, star });
+    db.setFilterRules([rule({ actions: [{ type: 'star' }, { type: 'moveToFolder', value: 'Projects' }] })]);
+
+    await mp.processBatch(
+      [msg({ uid: 1, envelope: { from: [{ address: 'news@test.local', name: '' }] } as never, ...message })],
+      db.folder(path), db.asStorage(),
+    );
+
+    expect(db.allRows()[0].folderId).toBe(db.folderId(path));
+    expect(db.tagsOf(db.allRows()[0].id)).not.toContain('starred');
+    expect(move).not.toHaveBeenCalled();
+    expect(star).not.toHaveBeenCalled();
+  });
+
+  // THE regression of workflow-tools-3: mail arrives without its text, so "Body
+  // does not contain X" was true of all of it, and such a rule to delete or
+  // archive took every new email.
+  it('does not act on new mail by a condition on the text, which is not there yet', async () => {
+    const { db, mp } = setup();
+    db.addFolder('Projects');
+    db.setFilterRules([
+      rule({ id: 'all', conditions: [{ field: 'from', operator: 'contains', value: 'news@' }, { field: 'body', operator: 'notContains', value: 'unsubscribe' }], actions: [{ type: 'delete' }] }),
+      rule({ id: 'any', matchType: 'any', conditions: [{ field: 'body', operator: 'notContains', value: 'x' }, { field: 'subject', operator: 'contains', value: 'project' }], actions: [{ type: 'applyLabel', value: 'reading' }] }),
+    ]);
+    const from = (uid: number, subject: string) => msg({ uid, envelope: { subject, from: [{ address: 'news@test.local', name: '' }] } as never });
+
+    await mp.processBatch([from(1, 'weekly'), from(2, 'project plan')], db.folder(INBOX), db.asStorage());
+
+    const tagsBySubject = (subject: string) => db.tagsOf(db.allRows().find((e) => e.subject === subject)!.id);
+    expect(tagsBySubject('weekly')).toEqual([INBOX]);
+    // A rule that needs only one of its conditions is decided by one that can be read.
+    expect(tagsBySubject('project plan').sort()).toEqual([INBOX, 'reading'].sort());
+  });
+
   it('a rule-loading failure never breaks the sync', async () => {
     const { db, mp } = setup();
     vi.spyOn(db, 'getEnabledFilterRules').mockRejectedValue(new Error('bad JSON in rules'));
@@ -397,6 +459,40 @@ describe('processBatch — folder-specific tagging', () => {
     await mp.processBatch([msg({ uid: 1 })], db.folder('[Gmail]/Starred'), db.asStorage());
 
     expect(db.tagsOf(db.allRows()[0].id)).toContain('starred');
+  });
+
+  // Breaks: a mail the user files while a sync runs jumps back to the folder it
+  // left. The star was added to the tags read before the message was linked and
+  // categorised, so writing it also wrote the old folder back.
+  it('adds the star to the tags as they are NOW, not as the batch first read them', async () => {
+    const { db, mp } = setup();
+    const seeded = db.seedEmail({
+      folderId: db.folderId(INBOX), uid: 1, tags: `|${INBOX}|`, messageId: '<m1@test.local>',
+    });
+    const storage = db.asStorage();
+    // SQLite hands out copies; the fake hands out its live row, which would hide this.
+    const lookup = storage.getEmailsByMessageIds.bind(storage);
+    storage.getEmailsByMessageIds = async (ids) => (await lookup(ids)).map((row) => ({ ...row }));
+    // The user moves the mail to Trash while this message is being processed.
+    const link = storage.linkEmailToFolder.bind(storage);
+    storage.linkEmailToFolder = async (id, folderId, uid, flags) => {
+      await link(id, folderId, uid, flags);
+      db.row(id)!.tags = `|${TRASH}|`;
+    };
+
+    await mp.processBatch([msg({ uid: 1, flags: ['\\Flagged'] })], db.folder(INBOX), storage);
+
+    expect(db.tagsOf(seeded.id)).toEqual([TRASH, 'starred']);
+  });
+
+  // Breaks: a row deleted meanwhile throws inside the batch and counts as an error.
+  it('falls back to the tags it had when the row is gone by then', async () => {
+    const { db, mp } = setup();
+    db.seedEmail({ folderId: db.folderId(INBOX), uid: 1, tags: `|${INBOX}|`, messageId: '<m1@test.local>' });
+    const storage = db.asStorage();
+    storage.getEmail = async () => null;
+    const result = await mp.processBatch([msg({ uid: 1, flags: ['\\Flagged'] })], db.folder(INBOX), storage);
+    expect(result.errors).toBe(0);
   });
 
   it('adds `starred` to an EXISTING row when the server now reports \\Flagged', async () => {
@@ -427,9 +523,11 @@ describe('processBatch — folder-specific tagging', () => {
 });
 
 describe('processBatch — external move-BACK vs local move-AWAY', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
   /** A row that lives in TRASH and has LOST the INBOX tag (moved away from Inbox). */
   const seedMovedAway = (db: FakeEmailStorage) => db.seedEmail({
-    folderId: db.folderId(TRASH), uid: 40, tags: `|${TRASH}|`, messageId: '<moved@test.local>',
+    folderId: db.folderId(TRASH), uid: 40, tags: `|${TRASH}|`, messageId: '<moved@test.local>', subject: 'Message 77', date: Date.UTC(2026, 0, 1) / 1000,
   });
 
   it('RELINKS an external move-back and names the SOURCE folder to reconcile', async () => {
@@ -466,12 +564,66 @@ describe('processBatch — external move-BACK vs local move-AWAY', () => {
     expect(res.relinkedFromFolders).toEqual([]);
   });
 
+  /** Every look at the clock finds it later, so each sub-batch has used up its share. */
+  const withSlowWork = () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => (now += 10));
+  };
+  const page = (count: number): IMAPMessage[] => Array.from({ length: count }, (_, i) => msg({ uid: 100 + i }));
+
+  // Breaks (LT-072): a page of 500 messages is stored in one go, and the window, the other
+  // accounts and the mail server wait half a second for it, page after page.
+  it('lets the rest of the app run between the sub-batches of a page', async () => {
+    const { db, mp } = setup();
+    withSlowWork();
+    const seen: number[] = [];
+    let done = false;
+    const watch = () => { seen.push(db.allRows().length); if (!done) setImmediate(watch); };
+    setImmediate(watch);
+    await mp.processBatch(page(40), db.folder(INBOX), db.asStorage(), undefined, { quiet: true });
+    done = true;
+    expect(db.allRows()).toHaveLength(40);
+    expect(new Set(seen)).toEqual(new Set([0, 10, 20, 30]));
+  });
+
+  // Breaks: mail the user deletes while a page of it is being stored comes back to the Inbox.
+  it.each(['uid', 'id'] as const)('does not undo a move the user makes while the page is stored (known by its %s)', async (by) => {
+    const { db, mp } = setup();
+    const row = db.seedEmail({ folderId: db.folderId(INBOX), uid: 77, tags: `|${INBOX}|`, messageId: '<moved@test.local>' });
+    withSlowWork();
+    let asked = 0;
+    const moved = <T,>(item: T) => async () => {
+      asked += 1;
+      if (asked === 1) return new Set<T>();
+      await db.updateEmail(row.id, { tags: `|${TRASH}|`, folderId: db.folderId(TRASH) });
+      return new Set([item]);
+    };
+    if (by === 'uid') mp.setPendingUidsProvider(moved(77));
+    else mp.setPendingMessageIdsProvider(moved('<moved@test.local>'));
+    await mp.processBatch([...page(10), msg({ uid: 77, envelope: { messageId: '<moved@test.local>' } as never })], db.folder(INBOX), db.asStorage());
+    expect(db.tagsOf(row.id)).toEqual([TRASH]);
+  });
+
+  // Breaks: a move that reached the server meanwhile is undone by the page, which was read before it.
+  it.each(['uid', 'id'] as const)('does not undo a move that finished while the page is stored (known by its %s)', async (by) => {
+    const { db, mp } = setup();
+    const row = seedMovedAway(db);
+    withSlowWork();
+    let asked = 0;
+    const waiting = <T,>(item: T) => async () => { asked += 1; return new Set(asked === 1 ? [item] : []); };
+    if (by === 'uid') mp.setPendingUidsProvider(waiting(77));
+    else mp.setPendingMessageIdsProvider(waiting('<moved@test.local>'));
+    await mp.processBatch([...page(10), msg({ uid: 77, envelope: { messageId: '<moved@test.local>' } as never })], db.folder(INBOX), db.asStorage());
+    expect(asked).toBeGreaterThan(1);
+    expect(db.tagsOf(row.id)).toEqual([TRASH]);
+  });
+
   it('never reports FLAG tags as a source folder to reconcile', async () => {
     // The relink scan walks the row's tag string; read/starred/etc. are flags, not
     // folders, and reconciling "read" as a folder path would be nonsense.
     const { db, mp } = setup();
     db.seedEmail({
-      folderId: db.folderId(TRASH), uid: 40, tags: `|${TRASH}|read|starred|`, messageId: '<moved@test.local>',
+      folderId: db.folderId(TRASH), uid: 40, tags: `|${TRASH}|read|starred|`, messageId: '<moved@test.local>', subject: 'Message 77', date: Date.UTC(2026, 0, 1) / 1000,
     });
 
     const res = await mp.processBatch(
@@ -495,6 +647,105 @@ describe('processBatch — external move-BACK vs local move-AWAY', () => {
 
     expect(res.relinkedFromFolders).toEqual([]);
     expect(res.skipped).toBe(1);
+  });
+});
+
+// Sorted mail has a copy in a label folder, with flags of its own. The check for new
+// mail in every folder meets those copies again about a minute after each start.
+// What breaks if this fails: a mark the user or the AI set goes away by itself, and one
+// that was taken off comes back.
+describe('processBatch — a copy in another folder', () => {
+  const COPIES = 'Sarv Inbox/Needs Response';
+  const ID = '<sorted@test.local>';
+
+  /** Mail filed in the Inbox; `known` = this app has seen its copy before. */
+  function filed(over: { tags?: string; known?: boolean } & Record<string, unknown> = {}) {
+    const { tags = '', known = true, ...row } = over;
+    const ctx = setup();
+    ctx.db.addFolder(COPIES, { uidValidity: 1 });
+    const mail = ctx.db.seedEmail({
+      folderId: ctx.db.folderId(INBOX), uid: 7, tags: `|${INBOX}|${known ? `${COPIES}|` : ''}${tags}`, messageId: ID,
+      subject: 'Message 1', date: Date.UTC(2026, 0, 1) / 1000, ...row,
+    } as never);
+    /** The sync reads this message in `path`. */
+    const meet = (path: string, uid: number, flags: string[] = [], gmail: Partial<IMAPMessage> = {}) =>
+      ctx.mp.processBatch([msg({ uid, flags, ...gmail, envelope: { messageId: ID, subject: 'Message 1' } as never })], ctx.db.folder(path), ctx.db.asStorage());
+    return { ...ctx, row: () => ctx.db.row(mail.id)!, tags: () => ctx.db.tagsOf(mail.id), meet };
+  }
+
+  // THE regression (LU-001): Important went from the row, the user's own choice and the
+  // sections, 60 seconds after every start, while the server still had it.
+  it.each([
+    ['the user', true], ['the user, on a copy seen for the first time', false],
+  ])('keeps the Important mark of %s', async (_whose, known) => {
+    const mail = filed({ tags: 'important|', known, serverCategories: ['important'], manualCategories: ['important'], importanceSource: 'user' });
+    await mail.meet(COPIES, 31);
+    expect(mail.tags()).toEqual(expect.arrayContaining([INBOX, COPIES, 'important']));
+    expect(mail.row()).toMatchObject({ serverCategories: ['important'], manualCategories: ['important'], importanceSource: 'user' });
+  });
+
+  it('keeps the Important mark of the AI', async () => {
+    const mail = filed({ tags: 'important|needs_response|', serverCategories: ['important'], importanceSource: 'ai' });
+    await mail.meet(COPIES, 31);
+    expect(mail.tags()).toEqual(expect.arrayContaining(['important', 'needs_response']));
+    expect(mail.row()).toMatchObject({ serverCategories: ['important'], importanceSource: 'ai' });
+  });
+
+  // Breaks: on a server that keeps categories as marks on the message, a copy without
+  // them clears the lot, also what the user chose.
+  it('keeps the categories the server has on the mail itself', async () => {
+    const mail = filed({ tags: 'finance|important|', serverCategories: ['finance', 'important'], manualCategories: ['finance', 'important'] });
+    await mail.meet(COPIES, 31);
+    expect(mail.tags()).toEqual(expect.arrayContaining(['finance', 'important']));
+    expect(mail.row()).toMatchObject({ serverCategories: ['finance', 'important'], manualCategories: ['finance', 'important'] });
+  });
+
+  // A copy is made with the flags of that moment and never hears of a change.
+  it.each([[[]], [undefined]])('does not bring back Important or a star that was taken off (last heard from the server: %j)', async (serverCategories) => {
+    const mail = filed({ serverCategories, manualCategories: [] });
+    await mail.meet(COPIES, 31, ['$Important', '\\Flagged']);
+    expect(mail.tags()).toEqual([INBOX, COPIES]);
+    expect(mail.row()).toMatchObject({ serverCategories: [], manualCategories: [] });
+  });
+
+  // Breaks: Important or a star changed in another mail program never shows here.
+  it('still follows the message the mail is filed under', async () => {
+    const mail = filed({ tags: 'important|', serverCategories: ['important'], manualCategories: ['important'] });
+    await mail.meet(INBOX, 7);
+    expect(mail.tags()).not.toContain('important');
+    expect(mail.row()).toMatchObject({ serverCategories: [], manualCategories: [] });
+    await mail.meet(INBOX, 7, ['$Important', '\\Flagged']);
+    expect(mail.tags()).toEqual(expect.arrayContaining(['important', 'starred']));
+  });
+
+  // Breaks: mail moved in another program keeps for good what was taken off it there.
+  it('takes the marks of its new place once it has moved there', async () => {
+    const mail = filed({ tags: 'important|', serverCategories: ['important'], known: false });
+    await mail.meet('Trash', 40, ['\\Flagged']); // the new place is read first ...
+    await mail.db.unlinkOrDeleteEmailsFromFolder([mail.row().id], mail.db.folderId(INBOX)); // ... then the old one says "gone" ...
+    await mail.meet('Trash', 40, ['\\Flagged']); // ... and the new one is read again for its number
+    expect(mail.row()).toMatchObject({ folderId: mail.db.folderId(TRASH), uid: 40, serverCategories: [] });
+    expect(mail.tags().sort()).toEqual([TRASH, 'starred']);
+  });
+
+  // Breaks: Important and the star of Gmail stay as they were, when the mail is read under a label.
+  it('is the mail itself on Gmail, whose marks belong to the mail', async () => {
+    const mail = filed({ gmailImportant: false });
+    await mail.meet(COPIES, 31, ['\\Flagged'], { labels: ['\\Important', '\\Inbox'] });
+    expect(mail.tags()).toEqual(expect.arrayContaining(['important', 'starred']));
+    await mail.meet(COPIES, 31, [], { labels: ['\\Inbox'] });
+    expect(mail.tags()).not.toContain('important');
+    expect(mail.row().gmailImportant).toBe(false);
+  });
+
+  // Breaks: a mail filed under a category by another program shows no category.
+  it('takes on the category of the folder the copy is in, and keeps the others', async () => {
+    const mail = filed({ tags: 'important|', serverCategories: ['important'], known: false });
+    (mail.db as unknown as { getCategoryDefinitions: () => Promise<unknown> }).getCategoryDefinitions = async () => [{ slug: 'finance', name: 'Finance' }];
+    mail.db.addFolder('Finance', { uidValidity: 1 });
+    await mail.meet('Finance', 3);
+    expect(mail.tags()).toEqual(expect.arrayContaining(['finance', 'important']));
+    expect(mail.row().serverCategories).toEqual(expect.arrayContaining(['finance', 'important']));
   });
 });
 
@@ -535,6 +786,36 @@ describe('processBatch — quiet (historical backfill) mode', () => {
     expect(spamSpy).not.toHaveBeenCalled();
     expect(rulesSpy).not.toHaveBeenCalled();
     vi.restoreAllMocks();
+  });
+
+  // Breaks: an extension that learns whom the user writes to (VIP Senders) never
+  // hears of the Sent history; or the app sorts and announces old sent mail.
+  it('tells of sent mail that comes in quietly with an event of its own, once and without its text', async () => {
+    const { db, mp } = setup();
+    const synced: unknown[] = [];
+    const copies: Array<{ folder: string; email: { toAddress: string; rawBody: string } }> = [];
+    const offSynced = getEventBus().on('email:synced', (e) => { synced.push(e); });
+    const offCopies = getEventBus().on('email:sent-copy', (e) => { copies.push(e as never); });
+    unsubscribe = () => { offSynced(); offCopies(); };
+    const quiet = { quiet: true };
+
+    await mp.processBatch([msg({ uid: 1 })], db.folder(SENT), db.asStorage(), undefined, quiet);
+    await mp.processBatch([msg({ uid: 1 })], db.folder(SENT), db.asStorage(), undefined, quiet);
+    await mp.processBatch([msg({ uid: 2 })], db.folder(INBOX), db.asStorage(), undefined, quiet);
+    expect(synced).toEqual([]);
+    expect(copies.map(({ folder, email }) => [folder, email.toAddress !== '', email.rawBody])).toEqual([[SENT, true, '']]);
+  });
+
+  // Breaks: on Gmail the whole Sent history stays unheard, because it comes in through All Mail.
+  it('also tells of sent mail that comes in through All Mail with the Sent label', async () => {
+    const { db, mp } = setup();
+    db.addFolder('[Gmail]/All Mail');
+    const sentPath = (await db.asStorage().getFolders()).find((f) => f.path === SENT)!.path;
+    const copies: string[] = [];
+    unsubscribe = getEventBus().on('email:sent-copy', (e) => { copies.push(`${(e as { folder: string }).folder} ${(e as { email: { uid: number } }).email.uid}`); });
+    await mp.processBatch([msg({ uid: 1, labels: ['\\Sent'] }), msg({ uid: 2, labels: ['\\Inbox'] })], db.folder('[Gmail]/All Mail'), db.asStorage(), undefined, { quiet: true });
+    expect(copies).toHaveLength(1);
+    expect(copies[0].startsWith(sentPath)).toBe(true);
   });
 
   it('LIVE mode moves a known spammer to the spam folder', async () => {
@@ -1055,6 +1336,36 @@ describe('processBatch — filter rules are mirrored on the server', () => {
     expect(queued(a)).toEqual([['moveToSpam', INBOX, 4, row.id], ['markRead', INBOX, 4]]); // CHANGED: + row id
   });
 
+  // Breaks: "Projects 4" over a folder of ten, and an agent that repeats it, for good: a sync
+  // recounts the folder it reads, never the one a rule or the spam filter put the mail in.
+  it('recounts the folders it filed into and the one it took from, once for the batch', async () => {
+    const { db, mp } = setup();
+    db.addFolder('Projects'); db.addFolder('Spam');
+    db.setFilterRules([rule([{ type: 'markRead' }, { type: 'moveToFolder', value: 'Projects' }])]);
+    const mail = Array.from({ length: 24 }, (_, i) => newsletter(i + 1)); // three storage batches
+    await mp.processBatch([...mail, msg({ uid: 90 }), msg({ uid: 91, rawHeaders: 'X-Spam-Flag: YES\r\n' })], db.folder(INBOX), db.asStorage());
+
+    const counts = (path: string) => [db.folder(path).totalCount, db.folder(path).unreadCount];
+    expect(counts('Projects')).toEqual([24, 0]);
+    expect(counts('Spam')).toEqual([1, 1]);
+    expect(counts(INBOX)).toEqual([1, 1]);
+    expect(db.callCount('recalculateFolderCounts')).toBe(1);
+  });
+
+  // Breaks: a count that cannot be stored costs the user the mail itself. And mail that no
+  // rule touched must not pay for a recount.
+  it('keeps the mail when the recount fails, and recounts nothing when nothing was filed', async () => {
+    const { db, mp } = setup();
+    db.addFolder('Projects');
+    db.setFilterRules([rule([{ type: 'moveToFolder', value: 'Projects' }])]);
+    const recount = vi.spyOn(db, 'recalculateFolderCounts').mockRejectedValue(new Error('disk full'));
+    await expect(mp.processBatch([msg({ uid: 1 })], db.folder(INBOX), db.asStorage())).resolves.toMatchObject({ inserted: 1 });
+    expect(recount).not.toHaveBeenCalled();
+    await expect(mp.processBatch([newsletter(2)], db.folder(INBOX), db.asStorage())).resolves.toMatchObject({ inserted: 1, errors: 0 });
+    expect(recount).toHaveBeenCalledOnce();
+    expect(db.rowsTaggedWith('Projects')).toHaveLength(1);
+  });
+
   // Labels are a local concept here (the UI's own emails:setLabel writes no
   // server op either), so a rule's label queues nothing.
   it('has no server op for a label, and none for a move to a folder that does not exist', async () => {
@@ -1246,7 +1557,7 @@ describe('processBatch — reputation stage', () => {
         rawHeaders: cleanHeaders,
         envelope: {
           from: [{ address: 'billing@brand.example', name: '' }],
-          replyTo: [{ address: 'desk@replies.notorious.example', name: '' }],
+          replyTo: [{ address: 'desk@replies.notorious.example', name: '' }, { address: 'desk@brand.example', name: '' }],
         } as never,
       }),
       msg({
@@ -1261,6 +1572,62 @@ describe('processBatch — reputation stage', () => {
 
     expect(lookup).toHaveBeenNthCalledWith(1, { ip: '185.199.108.1', domains: ['brand.example', 'notorious.example'] });
     expect(lookup).toHaveBeenNthCalledWith(2, { ip: '185.199.108.1', domains: ['brand.example'] });
+  });
+
+  const from = (uid: number, domain = `sender${uid}.example`, over = {}) =>
+    msg({ uid, rawHeaders: cleanHeaders, envelope: { from: [{ address: `a@${domain}`, name: '' }] } as never, ...over });
+  const idOf = (message: IMAPMessage) => message.envelope.messageId;
+
+  // THE regression: one sender after another was asked about, up to 1.7 s each,
+  // so the newest mail of a large mailbox came in ten at a time for minutes.
+  it('asks about many senders at once, up to a limit, and still waits for each answer', async () => {
+    const { db, mp } = setup();
+    db.addFolder('Spam');
+    let asking = 0;
+    let most = 0;
+    mp.setReputationLookup(async ({ domains }) => {
+      most = Math.max(most, ++asking);
+      await new Promise((resolve) => { setTimeout(resolve, 1); });
+      asking -= 1;
+      return domains?.[0] === 'sender37.example' ? await listed(5)() : null;
+    });
+    const mail = Array.from({ length: 40 }, (_, i) => from(i + 1));
+
+    await mp.processBatch(mail, db.folder(INBOX), db.asStorage());
+
+    expect(most).toBe(12);
+    expect(db.allRows()).toHaveLength(40);
+    expect(db.allRows().filter((row) => row.folderId === db.folderId('Spam')).map((row) => row.fromAddress)).toEqual(['a@sender37.example']);
+  });
+
+  // Breaks: every sync tells the blocklists about senders of mail that is here already, or that the user has just deleted.
+  it('asks only about new mail, and about each message once', async () => {
+    const { db, mp } = setup();
+    const known = from(1);
+    const deleted = from(2);
+    await mp.processBatch([known], db.folder(INBOX), db.asStorage());
+    mp.setPendingMessageIdsProvider(async () => new Set([idOf(deleted)]));
+    const lookup = vi.fn().mockResolvedValue(null);
+    mp.setReputationLookup(lookup);
+
+    await mp.processBatch([known, deleted, from(3), from(4, 'four.example', { messageIdSynthesized: false })], db.folder(INBOX), db.asStorage());
+
+    expect(lookup.mock.calls.map(([subject]) => subject.domains)).toEqual([['sender3.example'], ['four.example']]);
+  });
+
+  // Breaks: a blocklist that fails, or a database that is busy at that moment, costs the whole batch.
+  it('stores the mail when a lookup or the look at what is known fails', async () => {
+    const { db, mp } = setup();
+    mp.setReputationLookup(vi.fn().mockRejectedValueOnce(new Error('dns')).mockResolvedValue(null));
+    await mp.processBatch([from(1), from(2)], db.folder(INBOX), db.asStorage());
+    expect(db.allRows()).toHaveLength(2);
+
+    const lookup = vi.fn().mockResolvedValue(null);
+    mp.setReputationLookup(lookup);
+    vi.spyOn(db, 'getRowIdentities').mockRejectedValueOnce(new Error('database is locked'));
+    await mp.processBatch([from(3), from(4)], db.folder(INBOX), db.asStorage());
+    expect(db.allRows()).toHaveLength(4);
+    expect(lookup).toHaveBeenCalledTimes(2);
   });
 
   // Regression: a lookup that found nothing, failed, or was switched off must
@@ -1581,6 +1948,77 @@ describe('processBatch — Autocrypt sink', () => {
     expect(sink).not.toHaveBeenCalled();
   });
 
+  // Breaks: a forged mail plants the forger's key for a contact, and the next
+  // reply to that contact is encrypted so that only the forger can read it.
+  // Failed authentication, or lying in Spam, is what makes a sighting worthless.
+  it.each([
+    {
+      name: 'mail that failed SPF, DKIM and DMARC',
+      path: INBOX,
+      over: { authHeaders: 'Authentication-Results: mx.test.local; spf=fail; dkim=fail; dmarc=fail\r\n' },
+    },
+    { name: 'mail in the Spam folder', path: 'Spam', over: {} },
+    { name: 'mail the server flagged as junk', path: INBOX, over: { flags: ['$Junk'] } },
+    { name: 'mail Gmail labelled as spam', path: INBOX, over: { labels: ['\\Junk'] } },
+    {
+      name: 'mail in Spam that passed authentication',
+      path: 'Spam',
+      over: { authHeaders: 'Authentication-Results: mx.test.local; spf=pass; dkim=pass; dmarc=pass\r\n' },
+    },
+  ])('takes no key from $name', async ({ path, over }) => {
+    const { db, mp } = setup();
+    if (path !== INBOX) db.addFolder(path, { specialUse: '\\Junk' });
+    const sink = vi.fn();
+    mp.setAutocryptSink(sink);
+
+    await mp.processBatch([msg({ uid: 1, rawHeaders: autocrypt, ...over })], db.folder(path), db.asStorage());
+
+    expect(db.allRows()).toHaveLength(1);
+    expect(sink).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a sender the app itself judged to be spam still sets an encryption
+  // key, although their mail is filed away as spam in the same breath.
+  it('takes no key from mail the app judged to be spam', async () => {
+    const { db, mp } = setup();
+    vi.spyOn(db, 'isSpammer').mockResolvedValue(true);
+    const sink = vi.fn();
+    mp.setAutocryptSink(sink);
+
+    await mp.processBatch([msg({ uid: 1, rawHeaders: autocrypt })], db.folder(INBOX), db.asStorage());
+
+    expect(db.tagsOf(db.allRows()[0].id)).toContain('spam');
+    expect(sink).not.toHaveBeenCalled();
+  });
+
+  // Breaks the other way: keys are never learned again from honest mail, on a
+  // server that writes a passing verdict or on one that writes none at all.
+  it.each([
+    { name: 'a passing verdict', vouched: true, over: {
+      authHeaders: 'Authentication-Results: mx.test.local; spf=pass; dkim=pass; dmarc=pass\r\n',
+      rawHeaders: `Authentication-Results: mx.test.local; spf=pass; dkim=pass; dmarc=pass\r\nReceived: from a.test ([8.8.4.4]) by mx.test.local with ESMTPS id 1; Thu, 1 Jan 2026 00:00:01 +0000\r\n${autocrypt}`,
+    } },
+    // A server that writes no result of its own: the sender's stands on top.
+    { name: 'a passing verdict the sender typed', vouched: false, over: {
+      authHeaders: 'Authentication-Results: mx.test.local; spf=pass; dkim=pass; dmarc=pass\r\n',
+      rawHeaders: `Received: from a.test ([8.8.4.4]) by mx.test.local with ESMTPS id 1; Thu, 1 Jan 2026 00:00:01 +0000\r\nAuthentication-Results: mx.test.local; spf=pass; dkim=pass; dmarc=pass\r\n${autocrypt}`,
+    } },
+    { name: 'no verdict', vouched: false, over: {} as { authHeaders?: string } },
+    // SPF and DKIM passed for the forger's own domain: that vouches for nothing about From.
+    { name: 'a pass for some other domain only', vouched: false, over: { authHeaders: 'Authentication-Results: mx.test.local; spf=pass smtp.mailfrom=evil.example; dkim=pass header.d=evil.example; dmarc=none\r\n' } },
+  ])('still learns a key from mail with $name', async ({ over, vouched }) => {
+    const { db, mp } = setup();
+    const sink = vi.fn();
+    mp.setAutocryptSink(sink);
+
+    await mp.processBatch([msg({ uid: 1, rawHeaders: autocrypt, ...over })], db.folder(INBOX), db.asStorage());
+
+    expect(sink).toHaveBeenCalledTimes(1);
+    // Breaks (LT-006, LT-019): a key out of a forged mail counts as much as one the
+    // sender's own domain vouched for: a green "Signed", and replies the forger can read.
+    expect(sink.mock.calls[0][0].vouched).toBe(vouched);
+  });
+
   // Breaks: a keyring failure would drop the message it rode in on — the sink
   // is advisory, the mail is not.
   it('still stores the message when the sink throws', async () => {
@@ -1657,7 +2095,9 @@ describe('provider spam and independent Gmail importance', () => {
     const row = db.allRows()[0];
     expect(row.spamScore ?? 0).toBeLessThan(80);
     expect(row.tags).toContain('|spam|');
-    expect(row.tags).toContain('|read|');
+    // CHANGED (workflow-tools-7): a filter does nothing at all to mail that is in
+    // a Spam folder. It used to mark it read, which hid it there from the user.
+    expect(row.tags.includes('|read|')).toBe(path === INBOX);
     expect(row.folderId).toBe(db.folder(path).id);
   });
 });

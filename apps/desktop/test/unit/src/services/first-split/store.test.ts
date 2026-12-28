@@ -160,6 +160,23 @@ describe('runFirstSplit', () => {
     expect(complete).toHaveBeenCalledTimes(MAX_AUTOMATIC_RUNS_PER_KEY + 1);
   });
 
+  // Breaks: a filter switched on after the pane read the cache, or a background job that asks late,
+  // still sends the mail to the AI (LT-029); or the reader's click is refused.
+  it('starts no automatic run for an email a filter keeps from the AI, but runs a click', async () => {
+    const kept = { ...deps(), bridge: { ...bridge, get: async (...args: Parameters<FakeBridge['get']>) => {
+      const answer = await bridge.get(...args);
+      return { ...answer, data: { ...answer.data!, keptFromAI: true } };
+    } } };
+    for (const trigger of ['open', 'background', 'open'] as const) expect((await runFirstSplit(A, { trigger }, kept)).state).toBe('guarded');
+    expect((await runFirstSplit(A, { trigger: 'open', force: true }, kept)).state).toBe('guarded');
+    expect(complete).not.toHaveBeenCalled();
+    expect(bridge.saves).toHaveLength(0);
+    expect((await runFirstSplit(A, { trigger: 'manual' }, kept)).state).toBe('saved');
+    // The filter is gone: opening splits again at once.
+    bridge.seed('acct-a', 't3', loopedInEmail());
+    expect((await runFirstSplit({ accountId: 'acct-a', threadId: 't3' }, { trigger: 'open' }, deps())).state).toBe('saved');
+  });
+
   // Regression: the guard counted EVERY automatic run, so a key whose runs
   // kept PERSISTING a transient row (with its backoff) stopped at two per
   // session — the stored attempts cap (5) could never be reached, and the

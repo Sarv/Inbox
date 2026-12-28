@@ -19,6 +19,13 @@ describe('persisted classification authority', () => {
   }
   const row = (id: string): any => db.prepare('SELECT * FROM emails WHERE id = ?').get(id);
   const save = (id: string): number => ai.saveEmailCategoriesBatch([{ emailId: id, categories: [{ slug: 'important', confidence: 0.9 }], isSpam: false, reasoning: 'AI', processedAt: 2000, confidence: 0.9 }]);
+  /** The background AI's verdict on a mail, as the pipeline stores it. */
+  function aiSaid(id: string, slugs: string[]): void {
+    ai.saveEmailCategoriesBatch([{ emailId: id, categories: slugs.map((slug) => ({ slug, confidence: 0.9 })), isSpam: false, reasoning: 'AI', processedAt: 2000, confidence: 0.9 }]);
+    const agent = new AgentRepository(() => db);
+    agent.recordAiCategories(id, `|${slugs.join('|')}|`);
+    agent.markAgentDone(id, {});
+  }
   beforeEach(() => {
     db = newMigratedDb();
     db.prepare('INSERT INTO folders (id,name,path) VALUES (?,?,?)').run('f', 'INBOX', 'INBOX');
@@ -101,6 +108,85 @@ describe('persisted classification authority', () => {
     emails.setServerCategories('webmail', []);
     expect(row('webmail').tags).toBe('|INBOX|starred|');
     expect(JSON.parse(row('webmail').manual_categories)).toEqual([]);
+  });
+
+  // Breaks: marking a mail Important on an ordinary server takes away Meetings or Finance at the
+  // next flag sync, set by hand or by the AI, because the server can only answer "Important".
+  it.each([[true, 'one that keeps categories'], [false, 'an ordinary one']])('changes only Important when Important is all the server says (keeps: %s, %s)', (keeps) => {
+    seed('by-hand'); seed('by-ai');
+    emails.setServerCategories('by-hand', [], undefined, keeps);
+    emails.setManualCategories('by-hand', ['finance', 'important']);
+    emails.setServerCategories('by-hand', ['important'], undefined, keeps);
+    expect(row('by-hand').tags).toBe('|INBOX|starred|finance|important|');
+    expect(JSON.parse(row('by-hand').manual_categories)).toEqual(['finance', 'important']);
+    expect(row('by-hand').importance_source).toBe('user');
+    // The mark is taken off in another mail app: only the mark goes.
+    emails.setServerCategories('by-hand', [], undefined, keeps);
+    expect(row('by-hand').tags).toBe('|INBOX|starred|finance|');
+    expect(JSON.parse(row('by-hand').manual_categories)).toEqual(['finance']);
+    // ... and put on again there.
+    emails.setServerCategories('by-hand', ['important'], undefined, keeps);
+    expect(JSON.parse(row('by-hand').manual_categories)).toEqual(['finance', 'important']);
+
+    aiSaid('by-ai', ['finance']);
+    const verdict = row('by-ai');
+    emails.setServerCategories('by-ai', ['important'], undefined, keeps);
+    expect(row('by-ai').tags).toBe('|INBOX|starred|finance|important|');
+    expect(row('by-ai').importance_source).toBe('provider');
+    for (const column of ['agent_status', 'ai_categories', 'ai_processed_at', 'ai_confidence', 'ai_reasoning', 'label_status', 'manual_categories']) {
+      expect([column, row('by-ai')[column]]).toEqual([column, verdict[column]]);
+    }
+    emails.setServerCategories('by-ai', [], undefined, keeps);
+    expect(row('by-ai').tags).toBe('|INBOX|starred|finance|');
+  });
+
+  // Breaks: Important taken off in another mail app comes back, because the AI's answer still says so.
+  it('takes Important out of the AI answer with the mark, and leaves the rest of it', () => {
+    seed('both');
+    aiSaid('both', ['finance', 'important']);
+    const { importance_source } = row('both');
+    emails.setServerCategories('both', ['important'], undefined, false);
+    expect(row('both').importance_source).toBe(importance_source); // the AI's own mark, back from the server
+    emails.setServerCategories('both', [], undefined, false);
+    expect(row('both').tags).toBe('|INBOX|starred|finance|');
+    expect(row('both').ai_categories).toBe('|finance|');
+    expect(row('both').importance_source).toBe('none');
+    expect(row('both').agent_status).toBe('done');
+  });
+
+  // Breaks: on an ordinary server a mail read again (moved, or its folder numbered anew), or filed in
+  // a folder called like a category, loses the category the user or the AI gave it.
+  it('takes nothing from an ordinary server for a list of categories', () => {
+    seed('filed'); seed('sorted'); seed('chosen');
+    emails.setServerCategories('filed', ['promotions'], undefined, false);
+    emails.setManualCategories('filed', ['finance']);
+    emails.setServerCategories('filed', [], undefined, false);
+    expect(row('filed').tags).toBe('|INBOX|starred|finance|');
+    aiSaid('sorted', ['finance']);
+    emails.setServerCategories('sorted', ['promotions'], undefined, false); // a folder's name
+    expect(row('sorted').tags).toBe('|INBOX|starred|finance|promotions|');
+    emails.setServerCategories('sorted', [], undefined, false);
+    expect(row('sorted').tags).toBe('|INBOX|starred|finance|');
+    expect(row('sorted').ai_categories).toBe('|finance|');
+    // Left out of the server's answer, but chosen by hand here: it stays.
+    emails.setServerCategories('chosen', ['promotions'], undefined, false);
+    emails.setManualCategories('chosen', ['promotions', 'finance']);
+    emails.setServerCategories('chosen', [], undefined, false);
+    expect(row('chosen').tags).toBe('|INBOX|starred|promotions|finance|');
+    // A server that does keep them is still believed.
+    emails.setManualCategories('chosen', ['promotions', 'finance']);
+    emails.setServerCategories('chosen', ['promotions'], undefined, true);
+    expect(row('chosen').tags).toBe('|INBOX|starred|promotions|');
+  });
+
+  // Breaks: a category given to a mail by an older version (no AI answer kept) is sorted again.
+  it('does not queue a mail for the AI again that has a category, and does queue one that has none', () => {
+    seed('older'); seed('bare');
+    db.prepare("UPDATE emails SET tags = tags || 'finance|', agent_status = 'done' WHERE id = 'older'").run();
+    db.prepare("UPDATE emails SET agent_status = 'done' WHERE id = 'bare'").run();
+    for (const id of ['older', 'bare']) for (const said of [['important'], []]) emails.setServerCategories(id, said, undefined, false);
+    expect([row('older').tags, row('older').agent_status]).toEqual(['|INBOX|starred|finance|', 'done']);
+    expect([row('bare').tags, row('bare').agent_status]).toEqual(['|INBOX|starred|', 'pending']);
   });
 
   // Regression: provider authority in one mailbox must not block unclassified copies elsewhere.

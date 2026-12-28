@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { RealtimeManager, type RealtimeConfig, type RealtimeEvent } from '../../../src/imap/realtime-manager';
 import { FakeImapServer } from '../../../src/test-support/fake-imap-server';
+import { captureLogs } from '../../../src/test-support/log-capture';
+import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
 
 
 // The RealtimeManager owns every timer that keeps mail flowing: IDLE, the polling
@@ -483,6 +485,380 @@ describe('RealtimeManager — stop / restart', () => {
   });
 });
 
+// IDLE announces only what happens AFTER it starts. If one of these fails, a
+// laptop that wakes up shows "Live" while the mail that arrived during the sleep
+// stays on the server until the next message or the periodic sync, minutes later.
+describe('RealtimeManager — mail that arrived while nobody was watching', () => {
+  const SYNCED: Folder = { id: 'f1', path: 'INBOX', lastSyncUid: 1, lastKnownMessageCount: 1 };
+  /** A folder synced up to its first message, with `missed` more on the server. */
+  const withMissedMail = async (options: Parameters<typeof makeRealtime>[0] = {}, missed = 1) => {
+    const setup = await makeRealtime({ folder: { ...SYNCED }, ...options });
+    setup.client.addMessage('INBOX', { subject: 'seen before the sleep' });
+    for (let i = 0; i < missed; i++) setup.client.addMessage('INBOX', { subject: `missed ${i}` });
+    setup.processor.processBatch.mockImplementation(async (messages: any[]) => ({
+      ...EMPTY_BATCH, inserted: messages.length, insertedIds: messages.map((m) => `e${m.uid}`),
+    }));
+    setup.storage.updateFolder.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      Object.assign(setup.storage.folder, patch);
+    });
+    return setup;
+  };
+
+  // Wake, account switch and app start all come through start().
+  it('fetches and announces it once IDLE is up, with no event from the server', async () => {
+    const { realtime, storage, processor, events, newMessages } = await withMissedMail();
+
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(processor.processBatch).toHaveBeenCalledTimes(1);
+    expect(events).toContainEqual({ type: 'new', folderPath: 'INBOX', emailId: 'e2' });
+    expect(newMessages).toEqual([[1, 'INBOX']]);
+    expect(storage.folder.lastSyncUid).toBe(2);
+  });
+
+  // A dropped connection that repaired itself: nothing in the window asks for a sync.
+  it('fetches it after a repaired connection hands over a new client', async () => {
+    const { realtime, client, processor } = await withMissedMail({}, 0);
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+
+    client.addMessage('INBOX', { subject: 'arrived during the drop' });
+    await realtime.updateClient(client as any);
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(processor.processBatch).toHaveBeenCalledTimes(1);
+  });
+
+  // The last poll and the start of IDLE are up to 30 seconds apart.
+  it('looks once more when polling is upgraded to IDLE', async () => {
+    const { realtime, client, processor } = await withMissedMail({}, 0);
+    vi.spyOn(client, 'startIdle').mockRejectedValueOnce(new Error('busy'));
+    expect(await realtime.start('INBOX')).toBe('polling');
+    realtime.setConfig({ pollingIntervalMs: 60 * 60_000 }); // no poll of its own finds it
+    await vi.advanceTimersByTimeAsync(0);
+    client.addMessage('INBOX', { subject: 'after the last poll' });
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(realtime.getMode()).toBe('idle');
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(processor.processBatch).toHaveBeenCalledTimes(1);
+  });
+
+  // Starting live mail must stay instant: the window waits for its answer.
+  it('does not hold up the start', async () => {
+    const { realtime, client } = await withMissedMail();
+    vi.spyOn(client, 'fetchMessagesByUidRange').mockReturnValue(new Promise(() => {}) as any);
+
+    await expect(realtime.start('INBOX')).resolves.toBe('idle');
+  });
+
+  // The first sync after a launch runs at the same moment: both fetching the same
+  // mail would insert and announce it twice.
+  it('waits for a running sync, then looks', async () => {
+    const { realtime, client, storage, onSyncRequest, processor } = await withMissedMail();
+    let syncing = true;
+    realtime.initialize({ client: client as any, storage: storage as any, onSyncRequest, isSyncing: () => syncing });
+    await realtime.start('INBOX');
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+
+    syncing = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(processor.processBatch).toHaveBeenCalledTimes(1);
+  });
+
+  // A server notice that lands during the check must neither start a second fetch
+  // of the same mail nor be dropped.
+  it('folds a server notice into the check that is running, and looks again', async () => {
+    const { realtime, client, processor, newMessages } = await withMissedMail();
+    const gate = deferred<void>();
+    const fetchRange = client.fetchMessagesByUidRange.bind(client);
+    const spy = vi.spyOn(client, 'fetchMessagesByUidRange').mockImplementationOnce(async (...args: any[]) => {
+      const messages = await (fetchRange as any)(...args);
+      await gate.promise;
+      return messages;
+    });
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+
+    client.addMessage('INBOX', { subject: 'arrived during the check' });
+    client.emitIdle({ type: 'new' } as any);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(processor.processBatch.mock.calls.map(([messages]) => messages.map((m: any) => m.uid))).toEqual([[2], [3]]);
+    expect(newMessages).toEqual([[1, 'INBOX'], [1, 'INBOX']]);
+  });
+
+  // A wake is exactly when the first command times out: one blip must not cost
+  // the mail its only check, and a dead server must not be asked for ever.
+  it('tries a failed check again, three times at most', async () => {
+    const { realtime, client, processor } = await withMissedMail();
+    const spy = vi.spyOn(client, 'fetchMessagesByUidRange').mockRejectedValueOnce(new Error('timed out'));
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(processor.processBatch).toHaveBeenCalledTimes(1);
+
+    client.addMessage('INBOX', { subject: 'never fetched' });
+    spy.mockClear();
+    spy.mockRejectedValue(new Error('timed out'));
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it('tries again when the folder could not be read from the local store', async () => {
+    const { realtime, storage, processor } = await withMissedMail();
+    storage.getFolderByPath.mockRejectedValueOnce(new Error('db locked'));
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(processor.processBatch).toHaveBeenCalledTimes(1);
+  });
+
+  /** A session that has settled: nothing pending, everything stored, and mail that no notice tells of. */
+  const settled = async () => {
+    const made = await withMissedMail({ config: { periodicSyncIntervalMs: 24 * 60 * 60_000 } }, 0);
+    await made.realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(5_000);
+    made.processor.processBatch.mockClear();
+    made.client.addMessage('INBOX', { subject: 'part of the count the SELECT gave' });
+    return made;
+  };
+  const uidsStored = (processor: { processBatch: { mock: { calls: any[][] } } }) =>
+    processor.processBatch.mock.calls.map(([messages]) => messages.map((m: any) => m.uid));
+
+  // THE regression: of three mails that came a second apart, the third waited for the
+  // periodic sync, up to 5 minutes, while the app said "Live": the flag sync that followed
+  // the first had selected the folder, which the server takes for having told of it.
+  it('finds what the SELECT of a flag sync swallowed', async () => {
+    const { client, processor } = await settled();
+    client.emitIdle({ type: 'update' } as any);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(uidsStored(processor)).toEqual([[2]]);
+  });
+
+  // Breaks: mail that came and was moved away at once costs a look at every flag change, for good.
+  it('asks once for a gap that stays', async () => {
+    const { client, storage, processor } = await settled();
+    client.expungeOnServer('INBOX', 2);
+    const asked = vi.spyOn(client, 'fetchMessagesByUidRange');
+    for (let i = 0; i < 3; i += 1) {
+      client.emitIdle({ type: 'update' } as any);
+      await vi.advanceTimersByTimeAsync(2_000);
+    }
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+    expect(storage.folder.lastSyncUid).toBe(1);
+    // Later mail is found all the same.
+    client.addMessage('INBOX', { subject: 'after the gap' });
+    client.emitIdle({ type: 'update' } as any);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(uidsStored(processor)).toEqual([[3]]);
+  });
+
+  // Breaks: one FETCH that times out costs that mail every further look, and it waits up to 5
+  // minutes for the periodic sync while the app says "Live". The server tells of it only once.
+  it('looks again by itself for mail whose fetch failed, three times at most', async () => {
+    const { realtime, client, processor } = await settled();
+    const asked = vi.spyOn(client, 'fetchMessagesByUidRange').mockRejectedValueOnce(new Error('timed out'));
+    client.emitIdle({ type: 'new' } as any);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(uidsStored(processor)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(uidsStored(processor)).toEqual([[2]]);
+
+    // A server that never answers is not asked for ever.
+    client.addMessage('INBOX', { subject: 'never fetched' });
+    asked.mockClear();
+    asked.mockRejectedValue(new Error('timed out'));
+    client.emitIdle({ type: 'new' } as any);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(asked).toHaveBeenCalledTimes(3);
+    await realtime.stop();
+  });
+
+  // Breaks: of a burst whose second part could not be fetched only the first is there, and the
+  // next sign of life of the folder does not bring the rest.
+  it('asks for the rest of a fetch that stopped half-way', async () => {
+    const { client, processor } = await settled();
+    for (let i = 0; i < 300; i += 1) client.addMessage('INBOX', { subject: `burst ${i}` });
+    const fetchRange = client.fetchMessagesByUidRange.bind(client);
+    let windows = 0;
+    vi.spyOn(client, 'fetchMessagesByUidRange').mockImplementation(async (...args: any[]) => {
+      windows += 1;
+      if (windows === 2) throw new Error('timed out');
+      return (fetchRange as any)(...args);
+    });
+    client.emitIdle({ type: 'new' } as any);
+    await vi.advanceTimersByTimeAsync(0);
+    const first = uidsStored(processor).flat().length;
+    expect(first).toBeGreaterThan(0);
+    expect(first).toBeLessThan(301);
+    client.emitIdle({ type: 'update' } as any);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(uidsStored(processor).flat()).toEqual(Array.from({ length: 301 }, (_, i) => i + 2));
+  });
+
+  // Breaks: a look right after the start overtakes the sync that starts with it, and the same mail
+  // is fetched and announced twice; or a first fetch that fails puts the look off by 30 seconds.
+  it('leaves a look that is due as it is', async () => {
+    const { realtime, client, processor } = await withMissedMail();
+    await realtime.start('INBOX');
+    await client.selectFolder('INBOX');
+    await realtime.noticeUnannouncedMail();
+    vi.spyOn(client, 'fetchMessagesByUidRange').mockRejectedValueOnce(new Error('timed out'));
+    client.emitIdle({ type: 'new' } as any);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(uidsStored(processor)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(uidsStored(processor)).toEqual([[2]]);
+  });
+
+  // Breaks: the look runs on a folder that is not open, before the first sync, or after the end of live mail.
+  it('looks only at the watched folder, once something of it is stored', async () => {
+    const { realtime, client, storage, processor } = await settled();
+    for (let i = 0; i < 5; i += 1) client.addMessage('Trash', { subject: 'thrown away' });
+    await client.selectFolder('Trash');
+    await realtime.noticeUnannouncedMail();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+    await client.selectFolder('INBOX');
+    storage.folder.lastSyncUid = 0;
+    await realtime.noticeUnannouncedMail();
+    storage.folder.lastSyncUid = 1;
+    storage.getFolderByPath.mockRejectedValueOnce(new Error('db locked'));
+    await expect(realtime.noticeUnannouncedMail()).resolves.toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+    await realtime.stop();
+    await realtime.noticeUnannouncedMail();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+  });
+
+  // Fetching a never-synced folder from UID 1 upwards would load its oldest mail
+  // first, as if it were new. That is the engine's full pass.
+  it('hands a folder with nothing fetched yet to the full sync', async () => {
+    const { realtime, client, onSyncRequest, processor } = await makeRealtime();
+    client.addMessage('INBOX', { subject: 'old mail' });
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(onSyncRequest).toHaveBeenCalledExactlyOnceWith(['INBOX']);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+  });
+
+  it('asks for nothing when the folder is empty on the server too', async () => {
+    const { realtime, onSyncRequest } = await makeRealtime();
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onSyncRequest).not.toHaveBeenCalled();
+  });
+
+  // After the server renumbers a mailbox, the stored UID names other messages:
+  // "newer than that" would skip real mail or fetch the wrong part.
+  it('hands a renumbered mailbox to the full sync instead of trusting the old UID', async () => {
+    const { realtime, client, storage, onSyncRequest, processor } = await withMissedMail();
+    (storage.folder as any).uidValidity = 999;
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(client.getCurrentFolder()).toBe('INBOX');
+    expect(onSyncRequest).toHaveBeenCalledExactlyOnceWith(['INBOX']);
+    expect(processor.processBatch).not.toHaveBeenCalled();
+  });
+
+  it('retries the full sync after a failure, but not when one is already running', async () => {
+    const busy = await makeRealtime();
+    busy.client.addMessage('INBOX', { subject: 'old mail' });
+    busy.onSyncRequest.mockRejectedValue(new Error('Sync already in progress'));
+    await busy.realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(busy.onSyncRequest).toHaveBeenCalledTimes(1);
+
+    const failing = await makeRealtime();
+    failing.client.addMessage('INBOX', { subject: 'old mail' });
+    failing.onSyncRequest.mockRejectedValueOnce(new Error('connection lost'));
+    await failing.realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(failing.onSyncRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('a manager without an engine behind it has nothing to ask, and does not retry', async () => {
+    const { realtime, client, storage } = await makeRealtime();
+    client.addMessage('INBOX', { subject: 'old mail' });
+    realtime.initialize({ client: client as any, storage: storage as any });
+    await realtime.start('INBOX');
+    await vi.advanceTimersByTimeAsync(1500);
+    storage.getFolderByPath.mockClear();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(storage.getFolderByPath).not.toHaveBeenCalled();
+  });
+
+  // Work of a session that is over must not touch the connection of the next one.
+  it('does nothing after stop(), on a dead connection, or for an older session', async () => {
+    const stopped = await withMissedMail();
+    await stopped.realtime.start('INBOX');
+    await stopped.realtime.stop();
+    expect((stopped.realtime as any).missedMailTimer).toBeNull();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stopped.processor.processBatch).not.toHaveBeenCalled();
+    (stopped.realtime as any).scheduleMissedMailCheck();
+    expect((stopped.realtime as any).missedMailTimer).toBeNull();
+
+    const down = await withMissedMail();
+    await down.realtime.start('INBOX');
+    await down.client.disconnect();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(down.processor.processBatch).not.toHaveBeenCalled();
+
+    const older = await withMissedMail();
+    await older.realtime.start('INBOX');
+    const epoch = (older.realtime as any).epoch;
+    await older.realtime.stop();
+    await (older.realtime as any).checkForMissedMail(epoch, 0);
+    expect(older.processor.processBatch).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a check armed just before the drop runs into the connection that is
+  // being replaced, and every drop writes an error to app.log.
+  it('is not run on a connection that has just been given up', async () => {
+    const { realtime, storage } = await withMissedMail();
+    await realtime.start('INBOX');
+    await (realtime as any).handleReconnect();
+    storage.getFolderByPath.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(storage.getFolderByPath).not.toHaveBeenCalled();
+  });
+
+  it('leaves the connection alone when the session ended while the folder was being read', async () => {
+    const { realtime, client, storage } = await makeRealtime();
+    client.addMessage('INBOX', { subject: 'old mail' });
+    await realtime.start('INBOX');
+    const read = deferred<Folder>();
+    storage.getFolderByPath.mockReturnValueOnce(read.promise);
+    await vi.advanceTimersByTimeAsync(500);
+    await realtime.stop();
+    const before = client.callCount('selectFolder');
+
+    read.resolve(storage.folder);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.callCount('selectFolder')).toBe(before);
+  });
+});
+
 describe('RealtimeManager — IDLE events', () => {
   it('fetches, stores and announces new mail per email (not just a count)', async () => {
     const { realtime, client, storage, processor, events, newMessages } = await makeRealtime();
@@ -646,6 +1022,60 @@ describe('RealtimeManager — IDLE events', () => {
 
     expect(events).toContainEqual({ type: 'deleted', folderPath: 'INBOX' });
     expect(processor.syncFlags).toHaveBeenCalledTimes(1);
+  });
+
+  describe('mail deleted elsewhere, on a server that does not say which', () => {
+    const watching = async () => {
+      const made = await makeRealtime({ qresync: false });
+      await made.realtime.start('INBOX');
+      await vi.advanceTimersByTimeAsync(1500);
+      made.processor.syncFlags.mockClear();
+      return made;
+    };
+    /** What each flag sync so far was told: whether it compares the whole folder. */
+    const compared = (processor: ReturnType<typeof makeProcessor>) => processor.syncFlags.mock.calls.map((call) => call[5]?.forceDeletion === true);
+
+    // THE regression: the mail stayed in the list for up to 5 minutes, and a
+    // click on it could not open it.
+    it('is looked for at once', async () => {
+      const { client, processor } = await watching();
+      client.emitIdle({ type: 'expunge', seqNo: 2 } as any);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(compared(processor)).toEqual([true]);
+      // Breaks: a read mark in webmail lists the whole mailbox every time.
+      client.emitIdle({ type: 'update' } as any);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(compared(processor)).toEqual([true, false]);
+    });
+
+    // Breaks: somebody tidying up on the phone makes the app list the mailbox
+    // every other second; or the last mail they deleted stays.
+    it('is looked for at most every 15 s, and the last one is not forgotten', async () => {
+      const { client, processor } = await watching();
+      for (let i = 0; i < 6; i++) {
+        client.emitIdle({ type: 'expunge', seqNo: 2 } as any);
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      expect(compared(processor).filter(Boolean)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(compared(processor).filter(Boolean)).toHaveLength(2);
+      const calls = processor.syncFlags.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(processor.syncFlags).toHaveBeenCalledTimes(calls); // and nothing goes on afterwards
+    });
+
+    // Breaks: one timeout, and the mail is there for 5 minutes again.
+    it('is looked for again by the next sync when the look failed', async () => {
+      const { client, processor } = await watching();
+      processor.syncFlags.mockRejectedValueOnce(new Error('SEARCH timed out'));
+      client.emitIdle({ type: 'expunge', seqNo: 2 } as any);
+      await vi.advanceTimersByTimeAsync(1500);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(compared(processor)).toEqual([true]); // no hammering of a server in trouble
+      client.emitIdle({ type: 'update' } as any);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(compared(processor)).toEqual([true, true]);
+    });
   });
 
   it('reports a failure while handling new mail without killing the IDLE loop', async () => {
@@ -1248,5 +1678,40 @@ describe('RealtimeManager — remaining edge paths', () => {
     await vi.advanceTimersByTimeAsync(5000);
 
     expect(processor.syncFlags).not.toHaveBeenCalled();
+  });
+});
+
+// app.log is attached to bug reports. Breaks: a failed count or a message that
+// could not be removed writes the error's own text there, which can quote the
+// folder's name, a path or the query.
+describe('RealtimeManager — what a failure writes to the log', () => {
+  const worded = () => Object.assign(new Error('UPDATE "Clients/Sentinel" failed'), { code: 'SQLITE_BUSY' });
+
+  it.each(['idle', 'polling'])('names it by its code (%s)', async (mode) => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { realtime, client, storage, processor } = await makeRealtime({ idle: mode === 'idle' });
+      storage.recalculateFolderCounts.mockRejectedValue(worded());
+      processor.syncFlags.mockResolvedValue({ updated: 1, deleted: 0 });
+      await realtime.start('INBOX');
+      await vi.advanceTimersByTimeAsync(35_000);
+      if (mode === 'idle') {
+        storage.getEmailByFolderAndUid.mockResolvedValueOnce({ id: 'e9' });
+        client.emitIdle({ type: 'expunge', uid: 42 } as any);
+        await vi.advanceTimersByTimeAsync(1_000);
+        storage.getEmailByFolderAndUid.mockRejectedValueOnce(worded());
+        client.emitIdle({ type: 'expunge', uid: 43 } as any);
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      await realtime.stop();
+    } finally {
+      logs.stop();
+    }
+    expect(logs.containing('Sentinel')).toEqual([]);
+    for (const line of mode === 'idle'
+      ? ['folder unread refresh after flag change failed', 'debounced recount failed', 'handleExpunge failed']
+      : ['recalculateFolderCounts failed']) {
+      expect(logs.containing(line).some((written) => written.includes('SQLITE_BUSY')), line).toBe(true);
+    }
   });
 });

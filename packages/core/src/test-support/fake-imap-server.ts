@@ -31,15 +31,16 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { EventEmitter } from 'events';
 
 import { expungeExactly } from '../imap/expunge-exactly';
-import type {
-  FetchOptions,
-  FlagChange,
-  FolderStatus,
-  IMAPConfig,
-  IMAPEvent,
-  IMAPFolder,
-  IMAPMessage,
-  SearchCriteria,
+import {
+  IMAPError,
+  type FetchOptions,
+  type FlagChange,
+  type FolderStatus,
+  type IMAPConfig,
+  type IMAPEvent,
+  type IMAPFolder,
+  type IMAPMessage,
+  type SearchCriteria,
 } from '../types/imap';
 import { messageIdKey } from '../utils/message-id';
 import { createMutex, type Mutex } from '../utils/mutex';
@@ -51,7 +52,10 @@ export interface FakeMessageInit {
   subject?: string;
   from?: string;
   to?: string[];
+  /** The Date header. Pass an `Invalid Date` for one that cannot be read. */
   date?: Date;
+  /** When the server received the message (INTERNALDATE). Defaults to `date`. */
+  internalDate?: Date;
   flags?: string[];
   /** Raw RFC822 source. Synthesised from the headers above when omitted. */
   body?: string;
@@ -69,6 +73,7 @@ export interface FakeMessage {
   from: string;
   to: string[];
   date: Date;
+  internalDate: Date;
   flags: Set<string>;
   body: string;
   labels: string[];
@@ -236,13 +241,15 @@ export class FakeImapServer {
     const uid = init.uid ?? folder.uidNext;
     folder.uidNext = Math.max(folder.uidNext, uid + 1);
     folder.highestModseq += 1;
+    const date = init.date ?? new Date(Date.UTC(2026, 0, 1, 0, 0, uid % 60));
     const base = {
       uid,
       messageId: init.messageId ?? nextMessageId(),
       subject: init.subject ?? `Message ${uid}`,
       from: init.from ?? 'sender@test.local',
       to: init.to ?? ['me@test.local'],
-      date: init.date ?? new Date(Date.UTC(2026, 0, 1, 0, 0, uid % 60)),
+      date,
+      internalDate: init.internalDate ?? date,
       flags: new Set(init.flags ?? []),
       body: '',
       labels: init.labels ?? [],
@@ -357,6 +364,11 @@ export class FakeImapServer {
     return this.requireFolder(path).messages.map((m) => m.uid).sort((a, b) => a - b);
   }
 
+  /** Which mail a folder holds, whatever its UIDs — for "where did it end up" assertions. */
+  messageIdsIn(path: string): string[] {
+    return this.requireFolder(path).messages.map((m) => m.messageId);
+  }
+
   flagsOf(path: string, uid: number): string[] {
     return [...this.requireMessage(path, uid).flags].sort();
   }
@@ -366,9 +378,22 @@ export class FakeImapServer {
     return this.calls.filter((c) => c === method).length;
   }
 
+  private readonly closedFolders = new Set<string>();
+
+  /** The server has this folder and lists it, and will not open it (from now on). */
+  refuseToOpen(path: string): void {
+    this.closedFolders.add(path);
+  }
+
   private requireFolder(path: string): FakeFolder {
     const folder = this.folders.get(path);
-    if (!folder) throw new Error(`FakeImapServer: no such folder "${path}"`);
+    if (!folder) {
+      // As ImapFlow answers it: refused by the server, whose list does not have it either.
+      throw Object.assign(
+        new IMAPError(`FakeImapServer: no such folder "${path}"`, 'SELECT_FOLDER_ERROR', 'no such folder', undefined, 'NO'),
+        { mailboxMissing: true },
+      );
+    }
     return folder;
   }
 
@@ -425,8 +450,8 @@ export class FakeImapServer {
         bcc: [],
         date: m.date,
       },
-      date: m.date,
-      internalDate: m.date,
+      date: m.internalDate,
+      internalDate: m.internalDate,
       size: m.body.length,
       // Headers-only fetches (fetchBody omitted/false) must NOT carry a body —
       // the backfill and envelope paths rely on that to stay cheap, and a fake
@@ -491,6 +516,7 @@ export class FakeImapServer {
   private async selectFolderUnlocked(folderPath: string): Promise<FolderStatus> {
     this.note('selectFolder');
     const folder = this.requireFolder(folderPath);
+    if (this.closedFolders.has(folderPath)) throw new IMAPError(`FakeImapServer: "${folderPath}" may not be opened`, 'SELECT_FOLDER_ERROR', 'Permission denied', undefined, 'NO');
     this.selected = folderPath;
     return {
       path: folder.path,
@@ -641,7 +667,7 @@ export class FakeImapServer {
   async fetchUidsSince(since: Date, expectedPath?: string): Promise<number[]> {
     this.note('fetchUidsSince');
     return this.requireSelectedPath(expectedPath)
-      .messages.filter((m) => m.date >= since)
+      .messages.filter((m) => m.internalDate >= since)
       .map((m) => m.uid);
   }
 
@@ -657,6 +683,21 @@ export class FakeImapServer {
     // Keyed exactly as the real client keys it, so a test cannot pass against
     // the fake on a lookup that would miss in production.
     return new Map(window.map((m) => [messageIdKey(m.messageId), m.uid]));
+  }
+
+  /** Every UID of each Message-ID, as the real client lists them. */
+  async fetchMessageIdToUidsMap(
+    expectedPath?: string,
+    options?: { recent?: number },
+  ): Promise<Map<string, number[]>> {
+    this.note('fetchMessageIdToUidsMap');
+    const listed = new Map<string, number[]>();
+    const { messages } = this.requireSelectedPath(expectedPath);
+    for (const m of options?.recent ? messages.slice(-options.recent) : messages) {
+      const key = messageIdKey(m.messageId);
+      if (key) listed.set(key, [...(listed.get(key) ?? []), m.uid]);
+    }
+    return listed;
   }
 
   supportsCondstore(): boolean {
@@ -722,26 +763,31 @@ export class FakeImapServer {
     });
   }
 
-  async addFlags(uids: number[], flags: string[]): Promise<void> {
+  /** Answers the UIDs that name no message here, as the real client does. */
+  async addFlags(uids: number[], flags: string[]): Promise<number[]> {
     this.note('addFlags');
     const folder = this.requireSelected();
+    const missing = uids.filter((uid) => !folder.messages.some((m) => m.uid === uid));
     for (const m of folder.messages) {
       if (!uids.includes(m.uid)) continue;
       for (const f of flags) m.flags.add(f);
       folder.highestModseq += 1;
       m.modseq = folder.highestModseq;
     }
+    return missing;
   }
 
-  async removeFlags(uids: number[], flags: string[]): Promise<void> {
+  async removeFlags(uids: number[], flags: string[]): Promise<number[]> {
     this.note('removeFlags');
     const folder = this.requireSelected();
+    const missing = uids.filter((uid) => !folder.messages.some((m) => m.uid === uid));
     for (const m of folder.messages) {
       if (!uids.includes(m.uid)) continue;
       for (const f of flags) m.flags.delete(f);
       folder.highestModseq += 1;
       m.modseq = folder.highestModseq;
     }
+    return missing;
   }
 
   async setImportance(uids: number[], important: boolean, expectedUidValidity: number): Promise<void> {
@@ -791,6 +837,7 @@ export class FakeImapServer {
         from: moved.from,
         to: moved.to,
         date: moved.date,
+        internalDate: moved.internalDate,
         flags: [...moved.flags],
         body: moved.body,
       });
@@ -799,20 +846,23 @@ export class FakeImapServer {
     return map;
   }
 
-  async copyMessages(uids: number[], destinationFolder: string): Promise<void> {
+  async copyMessages(uids: number[], destinationFolder: string): Promise<Map<number, number>> {
     this.note('copyMessages');
-    for (const m of this.requireSelected().messages) {
+    const map = new Map<number, number>();
+    for (const m of [...this.requireSelected().messages]) {
       if (!uids.includes(m.uid)) continue;
-      this.addMessage(destinationFolder, {
+      map.set(m.uid, this.addMessage(destinationFolder, {
         messageId: m.messageId,
         subject: m.subject,
         from: m.from,
         to: m.to,
         date: m.date,
+        internalDate: m.internalDate,
         flags: [...m.flags],
         body: m.body,
-      });
+      }));
     }
+    return map;
   }
 
   async createMailbox(path: string): Promise<void> {

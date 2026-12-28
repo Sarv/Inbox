@@ -2,6 +2,7 @@ import { describeAiAction, iconAiActions, type AiAction } from '@sarvinbox/core/
 import { format } from 'date-fns';
 import { Sparkles } from 'lucide-react';
 
+import { clockPattern } from '../../utils/clock';
 import { Tooltip } from '../Tooltip';
 
 /** Lines a tooltip lists before folding the rest into "and N earlier". */
@@ -13,7 +14,7 @@ export function threadAiActions(emails: ReadonlyArray<{ aiActions?: AiAction[] }
 }
 
 function line(action: AiAction): string {
-  return `${describeAiAction(action.kind)} · ${action.auto ? 'automatically' : 'you approved'} · ${format(new Date(action.at * 1000), 'd MMM, h:mm a')}`;
+  return `${describeAiAction(action.kind)} · ${action.auto ? 'automatically' : 'you approved'} · ${format(new Date(action.at * 1000), `d MMM, ${clockPattern()}`)}`;
 }
 
 /**

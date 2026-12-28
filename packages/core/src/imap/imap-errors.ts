@@ -26,6 +26,8 @@ type AnyErr = Error & {
   authenticationFailed?: boolean;
   /** ImapFlow: the bracketed response code of that reply, e.g. `AUTHENTICATIONFAILED`. */
   serverResponseCode?: string;
+  /** ImapFlow: the refused folder is not in the server's list either (kept by `toImapError`). */
+  mailboxMissing?: boolean;
   /** ImapFlow: 'NO' | 'BAD' — set only when the SERVER answered the command. */
   responseStatus?: string;
   status?: number;
@@ -82,6 +84,14 @@ export function extractOpFailureDetail(error: unknown): {
     .join(' ')
     .trim() || undefined;
   return { message, attemptedCommand, serverResponse };
+}
+
+/**
+ * The server has no message under this UID (any more). Final for that message:
+ * a UID is never given to another one, so asking again gets the same answer.
+ */
+export function isMessageGoneError(error: unknown): boolean {
+  return error instanceof Error && (error as AnyErr).code === 'MESSAGE_NOT_FOUND';
 }
 
 /**
@@ -151,7 +161,8 @@ export function isConnectionRefusedError(error: unknown): boolean {
  */
 export function isNetworkTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return isTimeoutError(error) || isConnectTimeoutError(error) || hasTimeoutWording(haystack(error));
+  // nodemailer's "Greeting never received" says so in its code only.
+  return isTimeoutError(error) || isConnectTimeoutError(error) || (error as AnyErr).code === 'ETIMEDOUT' || hasTimeoutWording(haystack(error));
 }
 
 /**
@@ -183,6 +194,11 @@ export function isConnectionError(error: unknown): boolean {
     // dead-lettering a valid op (the label-mirror ops that piled up as "failed"
     // on disconnect/shutdown).
     m.includes('connection not available') ||
+    // ImapFlow's word for a server that hung up before its greeting (codes
+    // ClosedAfterConnectTLS / ClosedAfterConnectText): the wrong security for
+    // the port, or a server that is restarting.
+    m.includes('unexpected close') ||
+    String((error as AnyErr).code ?? '').startsWith('ClosedAfterConnect') ||
     m.includes('socket') ||
     m.includes('epipe') ||
     m.includes('econnreset') ||
@@ -388,6 +404,36 @@ export function isRateLimited(error: unknown): boolean {
     m.includes('rate limit') ||
     m.includes('try again later')
   );
+}
+
+/**
+ * The SERVER answered this command NO or BAD and meant it: a folder that is
+ * gone or may not be read. Not a connection failure (nothing was answered), not
+ * a sign-in, and not a "not now" (throttling, a connection cap, a response code
+ * that passes on its own), all of which are asked again.
+ */
+export function isServerRefusal(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const e = error as AnyErr;
+  if (e.responseStatus !== 'NO' && e.responseStatus !== 'BAD') return false;
+  if (NOT_A_CREDENTIAL_VERDICT_CODES.has(String(e.serverResponseCode ?? '').toUpperCase())) return false;
+  return !isTransientFailure(error) && !isAuthError(error);
+}
+
+/** The server refused to open a folder because it has none by that name (any more). */
+export function isMailboxMissing(error: unknown): boolean {
+  if (!isServerRefusal(error)) return false;
+  const { mailboxMissing, serverResponseCode } = error as AnyErr;
+  return mailboxMissing === true || String(serverResponseCode ?? '').toUpperCase() === 'NONEXISTENT';
+}
+
+/**
+ * "Not now": the line dropped, the server asked for a pause, or it has no
+ * connection to spare. The same request is right and is asked again later,
+ * which costs no try and is nothing to tell the user.
+ */
+export function isTransientFailure(error: unknown): boolean {
+  return isConnectionError(error) || isRateLimited(error) || isQuotaError(error);
 }
 
 /**

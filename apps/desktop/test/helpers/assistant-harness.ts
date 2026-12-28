@@ -330,9 +330,11 @@ export async function createAssistantHarness(options: {
     revertSpamVerdict: (accountId, rows) => revertAgentSpamVerdicts(target(accountId), verdictDeps(accountId), rows),
   });
   /** A verdict's server queue is the recording engine; reports to the reputation service are recorded, never sent. */
+  const ownAddresses = () => new Set(accounts.map(account => account.email.toLowerCase()));
   const verdictDeps = (accountId: string): VerdictDeps => {
     const { storage, engine: queue } = target(accountId);
     return { storage: storage as unknown as VerdictDeps['storage'], queue: { moveToSpam: queue.moveToSpam, move: (path, uid, destination) => queue.move(path, uid, destination) },
+      ownAddresses,
       report: report => engine.reports.push({ accountId, verdict: report.verdict }) };
   };
 
@@ -340,7 +342,7 @@ export async function createAssistantHarness(options: {
   const harnessSettingActions = () => createAgentSettingActions(async accountId => {
     const { storage, assertCurrent } = target(accountId);
     return { storage: storage as unknown as AgentSettingStorage, assertCurrent };
-  });
+  }, ownAddresses);
 
   const deps: InboxAssistantServiceDeps = {
     accounts: () => accounts,

@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { UpdateState } from '../../../../electron/services/update-policy';
 import { UpdateReadyBanner } from '../../../../src/components/UpdateReadyBanner';
+import { isPopupOpen } from '../../../../src/utils/keyboard-scope';
 import { toEpochSeconds, updateReminderPresets } from '../../../../src/utils/time-presets';
-import { act, cleanup, render, settle } from '../../../helpers/render';
+import { act, cleanup, fire, render, settle } from '../../../helpers/render';
 
 /**
  * The in-app "update ready" banner.
@@ -122,6 +123,16 @@ describe('UpdateReadyBanner', () => {
     expect((buttonStartingWith(view, 'Restart now') as HTMLButtonElement).disabled).toBe(false);
   });
 
+  // The user was asked about a message and goes on writing it: "no longer
+  // ready" is untrue, and a button stuck on "Restarting…" is no way back.
+  it('is itself again when the user chose to go on writing', async () => {
+    updater.install.mockImplementation(async () => ({ success: false, code: 'CANCELLED' }));
+    const view = await mount(state());
+    await click(buttonStartingWith(view, 'Restart now'));
+    expect(view.container.textContent).not.toContain('no longer ready');
+    expect((buttonStartingWith(view, 'Restart now') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   // Regression: "Tonight" sending no time (or milliseconds), so every choice
   // became the 6h default — or "already due" and the banner never left.
   it('sends the picked reminder time as epoch seconds', async () => {
@@ -153,5 +164,17 @@ describe('UpdateReadyBanner', () => {
     expect(trigger?.getAttribute('aria-expanded')).toBe('false');
     expect(buttonStartingWith(view, 'In 1 hour')).toBeNull();
     expect(updater.remindLater).not.toHaveBeenCalled();
+  });
+
+  // Regression: with the menu open over the mail, E archived the mail under it, and
+  // Escape left the mail page with the menu still there.
+  it('is a popup the mail keys wait for, and closes on Escape', async () => {
+    const view = await mount(state());
+    await click(buttonStartingWith(view, 'Remind me later'));
+    expect(isPopupOpen()).toBe(true);
+    fire(document.body, 'keydown', { key: 'Escape' });
+    await settle();
+    expect(buttonStartingWith(view, 'In 1 hour')).toBeNull();
+    expect(isPopupOpen()).toBe(false);
   });
 });

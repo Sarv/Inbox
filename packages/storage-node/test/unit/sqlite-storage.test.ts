@@ -297,6 +297,7 @@ describe('SQLiteStorage before initialize()', () => {
     ['getThreadDepths', (s) => s.getThreadDepths(['t'])],
     ['getSenderRepetitionStats', (s) => s.getSenderRepetitionStats(['a@b.test'])],
     ['getPhoneMiningState', (s) => s.getPhoneMiningState()],
+    ['countInboundTexts', (s) => s.countInboundTexts('a@b.test')],
     ['getNewestEmailDateBySender', (s) => s.getNewestEmailDateBySender()],
     ['setPhoneMiningState', (s) => s.setPhoneMiningState('a@b.test', 1, {})],
     ['getEmailIdsWithoutBody', (s) => s.getEmailIdsWithoutBody()],
@@ -605,6 +606,16 @@ describe('SQLiteStorage folder operations', () => {
     expect(await storage.invalidateFolderMembership('f-trash')).toEqual({ unlinked: 1, deleted: 1, kept: 0 });
     expect((await storage.getEmail('iv1'))!.folderId).toBe('f-arch');
     expect(await storage.getEmail('iv2')).toBeNull();
+  });
+
+  // Breaks: a folder the server numbered anew loses its mail's labels and snooze times, or never learns which rows wait for a number.
+  it('releaseFolderUids keeps the rows and says which wait for their new number', async () => {
+    const storage = ctx.get();
+    await storage.insertEmail(makeEmail({ id: 'ru1', folderId: 'f-trash', uid: 71, tags: '|Trash|Label|' }));
+
+    expect(await storage.releaseFolderUids('f-trash')).toEqual({ released: 1 });
+    expect(await storage.getEmail('ru1')).toMatchObject({ folderId: 'f-trash', uid: null, tags: '|Trash|Label|' });
+    expect(await storage.rowsAwaitingUid('f-trash')).toEqual([{ id: 'ru1', messageId: (await storage.getEmail('ru1'))!.messageId }]);
   });
 
   it('exposes lightweight uid/tag projections and tag-based counts for the sync reconcile', async () => {
@@ -957,6 +968,7 @@ describe('SQLiteStorage contact and sender-stat operations', () => {
     // The mining watermark lives ON the contact row, so the contact must exist —
     // the scan skips senders it has already mined through.
     await storage.upsertContact({ email: 'erin@corp.test', firstSeen: T0, lastSeen: T0 });
+    expect(storage.countInboundTexts('erin@corp.test')).toEqual({ mails: expect.any(Number), texts: expect.any(Number) });
     storage.setPhoneMiningState('erin@corp.test', T0 + 5, { '+15550001111': 3 });
     const state = storage.getPhoneMiningState();
     expect(state.get('erin@corp.test')).toEqual({ through: T0 + 5, phones: { '+15550001111': 3 } });
@@ -1255,9 +1267,10 @@ describe('SQLiteStorage filter rules and labels', () => {
     const storage = ctx.get();
     expect(await storage.getLabels()).toEqual([]);
 
-    const local = await storage.createLabel({ name: 'Personal', color: '#2563eb' });
+    // Not "Personal": that is an AI category (see label-rename.test.ts).
+    const local = await storage.createLabel({ name: 'Family', color: '#2563eb' });
     const mirrored = await storage.createLabel({ name: 'Work' }, true);
-    expect(local).toMatchObject({ name: 'Personal', color: '#2563eb', syncedToServer: false });
+    expect(local).toMatchObject({ name: 'Family', color: '#2563eb', syncedToServer: false });
     expect(mirrored.syncedToServer).toBe(true);
 
     expect(await storage.updateLabel(local.id, { color: '#ff0000' })).toMatchObject({ color: '#ff0000' });
@@ -1376,6 +1389,20 @@ describe('SQLiteStorage pending operations queue', () => {
     expect(await storage.getPendingOperationUidsByFolder('INBOX')).toContain(1);
     await storage.deletePendingOperation(ids[1]);
     expect((await storage.getPendingOperationUidsByFolder('INBOX')).sort()).toEqual([1, 3, 4]);
+  });
+
+  // Breaks: read, then unread, within one second could replay the wrong way round after a restart (created_at has
+  // whole seconds). Without the id in the ORDER BY, SQLite is free to pick any order for such ties: an index is enough.
+  it('lists actions of the same second in the order they were taken', async () => {
+    const storage = ctx.get();
+    const taken = ['markUnread', 'markRead', 'archive'];
+    for (const type of taken) await storage.savePendingOperation({ type, folderPath: 'INBOX', uid: 7, retryCount: 0 });
+    const db = (storage as unknown as { db: { exec(sql: string): void } }).db;
+    db.exec('CREATE INDEX test_ties ON pending_operations(created_at, type); UPDATE pending_operations SET created_at = 1700000000');
+    expect((await storage.getPendingOperations()).map((op) => op.type)).toEqual(taken);
+    // Time still comes first.
+    db.exec("UPDATE pending_operations SET created_at = 1699999999 WHERE type = 'archive'");
+    expect((await storage.getPendingOperations()).map((op) => op.type)).toEqual(['archive', 'markUnread', 'markRead']);
   });
 
   it('saves, lists, retries, dead-letters and prunes operations', async () => {
@@ -1745,6 +1772,80 @@ describe('SQLiteStorage pending sends (outbox)', () => {
     expect(await storage.deleteFailedSends()).toBe(1);
     expect(await storage.deleteFailedSends()).toBe(0);
     expect(await storage.getPendingSendCounts()).toEqual({ pending: 0, failed: 0 });
+  });
+
+  // Breaks (W20): Discard takes away the row of a message that is being sent at
+  // that moment: it is delivered, and nothing is left to say so.
+  it('discards a send in any state but the middle of being sent', async () => {
+    const storage = ctx.get();
+    const id = await storage.savePendingSend({ to: 'a@example.test' });
+    await storage.updatePendingSendStatus(id, 'executing');
+    expect(await storage.discardPendingSend(id)).toBe(false);
+    expect(await storage.getAllSends()).toHaveLength(1);
+    await storage.updatePendingSendStatus(id, 'pending');
+    expect(await storage.discardPendingSend(id)).toBe(true);
+    expect(await storage.getAllSends()).toEqual([]);
+    // Gone already (a second press, or sent meanwhile): nothing is left to send.
+    expect(await storage.discardPendingSend(id)).toBe(true);
+    const failed = await storage.savePendingSend({ to: 'a@example.test' });
+    await storage.markPendingSendFailed(failed, '550');
+    expect(await storage.discardPendingSend(failed)).toBe(true);
+    expect(await storage.getPendingSendCounts()).toEqual({ pending: 0, failed: 0 });
+  });
+
+  // Regression (workflow-tools-1): Retry kept the used-up count, so the first
+  // passing failure after it gave the message up at once. It is a fresh start:
+  // no tries used, and the waiting time begins now.
+  it('gives a retried send all its tries and its whole waiting time again', async () => {
+    const storage = ctx.get();
+    const id = await storage.scheduleSend({ to: 'd@example.test' }, T0);
+    const db = (storage as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    db.prepare('UPDATE pending_sends SET created_at = ? WHERE id = ?').run(T0 - 100, id);
+    await storage.updatePendingSendAttempt(id, 5, 'ETIMEDOUT', T0 + 60);
+    await storage.markPendingSendFailed(id, 'gave up');
+
+    await storage.resetPendingSend(id);
+    const [send] = await storage.getAllSends();
+    expect(send).toMatchObject({ status: 'pending', retryCount: 0, nextRetryAt: null, scheduledAt: null });
+    expect(send!.createdAt).toBeGreaterThan(T0);
+  });
+
+  // Breaks: Retry (or Retry all) pressed as a message leaves puts it back in
+  // the queue, and the recipient gets it twice.
+  it('never puts back a send being transmitted or already accepted', async () => {
+    const storage = ctx.get();
+    const sending = await storage.savePendingSend({ to: 'a@example.test' });
+    await storage.claimPendingSend(sending, T0);
+    const accepted = await storage.savePendingSend({ to: 'b@example.test' });
+    await storage.markSendAppendPending(accepted, 'raw-mime', '<mid-1@example.test>');
+
+    await storage.resetPendingSend(sending);
+    await storage.resetPendingSend(accepted);
+    expect((await storage.getAllSends()).map((send) => send.status).sort()).toEqual(['append_pending', 'executing']);
+    expect(await storage.getDueSends(T0)).toEqual([]);
+  });
+
+  // Breaks: a message written last week for today is given up on the first time
+  // the server cannot be reached, as if it had waited a week already.
+  it('counts a released send as waiting from when it was due, or from now when sent early', async () => {
+    const storage = ctx.get();
+    const db = (storage as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    const written = (id: number) => db.prepare('UPDATE pending_sends SET created_at = ? WHERE id = ?').run(T0 - 500, id);
+    const createdAt = async (id: number) => (await storage.getAllSends()).find((send) => send.id === id)!.createdAt;
+    const realNow = () => (db.prepare('SELECT unixepoch() AS now') as unknown as { get: () => { now: number } }).get().now;
+
+    const overdue = await storage.scheduleSend({ to: 'a@example.test' }, T0);
+    const before = realNow();
+    const early = await storage.scheduleSend({ to: 'b@example.test' }, before + 86_400);
+    const plain = await storage.savePendingSend({ to: 'c@example.test' }, T0);
+    for (const id of [overdue, early, plain]) {
+      written(id);
+      await storage.clearSendHold(id);
+    }
+    expect(await createdAt(overdue)).toBe(T0);
+    expect(await createdAt(early)).toBeGreaterThanOrEqual(before);
+    expect(await createdAt(early)).toBeLessThanOrEqual(realNow());
+    expect(await createdAt(plain)).toBe(T0 - 500);
   });
 
   // Regression: a row SMTP has ALREADY accepted lingers only until its Sent

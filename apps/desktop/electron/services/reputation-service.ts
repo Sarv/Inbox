@@ -171,7 +171,8 @@ export class ReputationCache implements ReputationCacheStore {
     return {
       status: r.status, hits,
       ...(r.user_reports != null ? { userReports: r.user_reports } : {}),
-      ...(r.note ? { note: r.note } : {}),
+      // Builds before 1.5.5 stored the caught error's text behind these words.
+      ...(r.note ? { note: r.note.startsWith('Lookup failed:') ? 'Lookup failed' : r.note } : {}),
     };
   }
 
@@ -460,6 +461,23 @@ export function onReputationSettingsChanged(listener: () => void): () => void {
 /** The settings currently in force, or null while they cannot be read (nothing is asked). */
 export function getReputationSettings(): ReputationSettings | null {
   return current();
+}
+
+/**
+ * Whether the blocklists are asked, and if not, why, for the Security page:
+ * switched off (or no list chosen), set to a Sarv service that cannot be asked,
+ * named DNS servers that are no addresses, or settings that cannot be read.
+ * "Off" is the user's choice; the others are not what they chose.
+ */
+export type BlocklistStatus = 'on' | 'off' | 'no-service' | 'bad-servers' | 'unreadable';
+
+export function blocklistStatus(): BlocklistStatus {
+  const settings = current();
+  if (!settings) return 'unreadable';
+  if (stage) return 'on';
+  if (!settings.enabled) return 'off';
+  if (settings.provider === 'sarv') return 'no-service';
+  return settings.zones.some((name) => CATALOGUE.has(name)) ? 'bad-servers' : 'off';
 }
 
 /** The provider name the stage asks — for the Security page — or null when nobody is asked. */

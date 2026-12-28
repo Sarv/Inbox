@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  canConfirmKey,
+  confirmKeyQuestion,
   keyAddressChoices,
   keySourceLabel,
   keyWarnings,
@@ -47,9 +49,20 @@ describe('encryption-view', () => {
   // Breaks: a key fetched from a third-party server looks like one the user imported.
   it('names every key source', () => {
     expect(keySourceLabel('manual')).toBe('Imported by you');
-    expect(keySourceLabel('autocrypt')).toContain('Autocrypt');
+    // Breaks (LT-006, LT-019): a key anyone may have sent looks like one the sender's domain vouched for;
+    // or a key learned before the app asked is said to come from a mail nobody vouched for, which may be wrong.
+    expect(keySourceLabel('autocrypt')).toBe('From a mail (Autocrypt), not confirmed');
+    expect(keySourceLabel('autocrypt-verified')).toBe('From their mail (Autocrypt)');
+    expect((['manual', 'wkd', 'keyserver', 'autocrypt-verified', 'autocrypt'] as const).filter(canConfirmKey)).toEqual(['autocrypt']);
     expect(keySourceLabel('wkd')).toContain('WKD');
     expect(keySourceLabel('keyserver')).toContain('keys.openpgp.org');
+  });
+
+  // Breaks: the user is asked to compare a key by half of its fingerprint, which a forger can match.
+  it('asks for the whole fingerprint, in readable groups', () => {
+    const question = confirmKeyQuestion({ email: 'gee@example.org', fingerprint: '0123456789ABCDEF0123456789ABCDEF01234567' });
+    expect(question).toContain('gee@example.org');
+    expect(question).toContain('0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567');
   });
 
   // Breaks: a missing expiry renders as "Invalid Date" or the epoch.

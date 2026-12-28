@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 import { x as extract } from 'tar';
 
-import { isAllowedArchiveEntry, isSeedableId, seedPaths } from './extension-seed.mjs';
+import { isAllowedArchiveEntry, isSeedableId, missingPanelPages, seedPaths } from './extension-seed.mjs';
 
 const DESKTOP_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CONFIG_PATH = join(DESKTOP_DIR, 'extensions.config.json');
@@ -116,6 +116,8 @@ async function seed(entry) {
   if (manifest.id !== entry.id || manifest.version !== entry.version) {
     fail(`${entry.id}: archive declares ${manifest.id}@${manifest.version}, registry offered ${entry.id}@${entry.version}`);
   }
+  const missing = missingPanelPages(manifest, (page) => existsSync(join(target, page)));
+  if (missing.length > 0) fail(`${entry.id}: archive did not unpack the panel page(s) its manifest names: ${missing.join(', ')}`);
 
   console.log(`  OK: ${entry.id}@${entry.version} (${archive.length} bytes, sha256 verified)`);
 }

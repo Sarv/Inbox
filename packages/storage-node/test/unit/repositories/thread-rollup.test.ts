@@ -88,14 +88,17 @@ describe('deriveRollup', () => {
     expect(r.hasUnread).toBe(false);
   });
 
-  it('excludes unsent drafts from live count and last date, but sets has_draft', () => {
+  it('excludes unsent drafts from the live count, but sets has_draft', () => {
     const r = deriveRollup('t1', [
       email('INBOX|read', { date: 100 }),
       email('Drafts|draft', { date: 999 }), // newer, but a draft
     ], CTX);
     expect(r.hasDraft).toBe(true);
     expect(r.liveMessageCount).toBe(1);       // the draft is not counted
-    expect(r.lastMessageDate).toBe(100);      // the draft does not bump the date
+    // Changed deliberately: the draft being written moves its conversation up in
+    // All Email, Starred and Important, as it does in the folder lists. The two
+    // disagreed (the value was never written to a row that already existed).
+    expect(r.lastMessageDate).toBe(999);
     // The draft still produces a Drafts folder row (browsable), not an INBOX one.
     const paths = r.folders.map((f) => f.folderId).sort();
     expect(paths).toEqual(['f-drafts', 'f-inbox']);
@@ -107,14 +110,16 @@ describe('deriveRollup', () => {
     expect(byFolder).toEqual({ 'f-inbox': 42, 'f-reminders': 42 });
   });
 
-  it('keeps folder-local last dates for a thread spanning INBOX and Sent', () => {
+  // Breaks: a conversation is placed by one time (its last mail in this folder)
+  // and shows another (the user's reply in Sent), so its row looks out of order
+  // and its page holds the wrong conversations. (Folder-local until rollup v4.)
+  it('orders a thread spanning INBOX and Sent by the time and score of the whole conversation', () => {
     const r = deriveRollup('t1', [
-      email('INBOX', { date: 100 }),
-      email('Sent|read', { date: 200 }), // a sent reply, separate message
+      email('INBOX', { date: 100, priority_score: 30 }),
+      email('Sent|read', { date: 200, priority_score: 70 }), // a sent reply, separate message
     ], CTX);
-    const byFolder = Object.fromEntries(r.folders.map((f) => [f.folderId, f.lastMessageDate]));
-    expect(byFolder['f-inbox']).toBe(100);
-    expect(byFolder['f-sent']).toBe(200);
+    expect(Object.fromEntries(r.folders.map((f) => [f.folderId, [f.lastMessageDate, f.maxPriorityScore]])))
+      .toEqual({ 'f-inbox': [200, 70], 'f-sent': [200, 70] });
   });
 
   it('treats a thread as labelled if ANY live mail carries a category (not unlabelled)', () => {
@@ -196,7 +201,8 @@ function newDb(): Database.Database {
       tags TEXT NOT NULL DEFAULT '||', date INTEGER NOT NULL,
       has_attachments INTEGER NOT NULL DEFAULT 0, priority_score INTEGER,
       from_name TEXT, from_address TEXT NOT NULL, subject TEXT,
-      updated_at INTEGER NOT NULL DEFAULT 0
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      snooze_until INTEGER, snooze_original_tags TEXT
     );
     CREATE TABLE threads (
       id TEXT PRIMARY KEY, subject TEXT NOT NULL,

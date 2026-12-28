@@ -48,8 +48,17 @@ interface RegistryStatus {
   fromCache: boolean;
 }
 
+/** An installed extension, as far as the consent dialog for replacing it needs. */
+export interface InstalledCopy {
+  id: string;
+  version: string;
+  grantedPermissions: readonly string[];
+}
+
 interface ExtensionBrowserProps {
-  /** Called after a successful install so the Installed tab picks it up. */
+  /** What is installed now, so an update can say what it replaces and what it asks for on top. */
+  installed: readonly InstalledCopy[];
+  /** Called after every install attempt, so the Installed tab shows what is really there. */
   onInstalled: () => void;
   /**
    * Open straight onto this extension's page instead of the list.
@@ -64,12 +73,13 @@ interface ExtensionBrowserProps {
 /** The filter value meaning "every shelf". */
 const ALL_CATEGORIES = 'all';
 
-export function ExtensionBrowser({ onInstalled, initialExtensionId }: ExtensionBrowserProps) {
+export function ExtensionBrowser({ installed, onInstalled, initialExtensionId }: ExtensionBrowserProps) {
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [registries, setRegistries] = useState<RegistryStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState<PendingInstall | null>(null);
+  /** What the open dialog is about, and the copy it would replace, both as they were when it opened. */
+  const [pending, setPending] = useState<(PendingInstall & { replaces?: InstalledCopy }) | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   /** The extension whose detail record is being fetched, so its button can wait. */
@@ -181,12 +191,16 @@ export function ExtensionBrowser({ onInstalled, initialExtensionId }: ExtensionB
       try {
         const detailed = await loadDetail(item);
         if (!detailed.download) throw new Error('The registry did not return a download for this extension');
-        setPending({ ...detailed, download: detailed.download });
+        setPending({
+          ...detailed,
+          download: detailed.download,
+          replaces: installed.find((copy) => copy.id === detailed.id),
+        });
       } catch (err) {
         setDetailError(`${item.name}: ${(err as Error).message}`);
       }
     },
-    [loadDetail]
+    [installed, loadDetail]
   );
 
   const confirmInstall = useCallback(
@@ -201,13 +215,15 @@ export function ExtensionBrowser({ onInstalled, initialExtensionId }: ExtensionB
         );
         if (!result?.success) throw new Error(result?.error ?? 'The install did not complete');
         setPending(null);
-        onInstalled();
-        // Re-read so the card flips to Installed without a full-page refresh.
-        await load();
       } catch (err) {
         setInstallError((err as Error).message);
       } finally {
         setInstalling(false);
+        // Whatever came of it: a failed attempt can leave the extension installed (one
+        // this computer would not start) or take one away, and a list still showing the
+        // state before the attempt is a list that is wrong until someone presses Refresh.
+        onInstalled();
+        await load();
       }
     },
     [load, onInstalled, pending]
@@ -262,6 +278,7 @@ export function ExtensionBrowser({ onInstalled, initialExtensionId }: ExtensionB
   const prompt = pending && (
     <ExtensionPermissionPrompt
       extension={pending satisfies PermissionPromptExtension}
+      replaces={pending.replaces}
       installing={installing}
       error={installError}
       onConfirm={(permissions) => void confirmInstall(permissions)}
@@ -354,7 +371,7 @@ export function ExtensionBrowser({ onInstalled, initialExtensionId }: ExtensionB
 
       <div className="space-y-2">
         {visible.map((item) => {
-          const action = describeInstallAction(item.state, item.incompatibleReason);
+          const action = describeInstallAction(item.state, item.incompatibleReason, item.incomplete);
           return (
             <div
               key={item.id}

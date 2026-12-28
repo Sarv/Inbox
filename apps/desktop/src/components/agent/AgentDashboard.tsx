@@ -1,3 +1,4 @@
+import { AUTO_MAYBE_SENT_ACTION, AUTO_SENT_ACTION } from '@sarvinbox/core/ai-actions';
 import {
   Bot, RefreshCw, Inbox, PenLine, Activity, Brain, Users, Clock,
   Eye, Star, Archive, Trash2, Reply, Send, AlertTriangle, Tag, Mail,
@@ -5,9 +6,13 @@ import {
 } from 'lucide-react';
 import { useState, useEffect, useCallback, useRef } from 'react';
 
+import { loadAgentSettings } from '../../services/agent-settings';
+import { useEmailStore } from '../../store/email-store';
+import { clockTime } from '../../utils/clock';
 import { Tooltip } from '../Tooltip';
 
 import { AiActionCounts } from './AiActionCounts';
+import { AiMarkedReadList } from './AiMarkedReadList';
 
 // ========== IPC shapes (mirror agent-handlers.ts return statements) ==========
 
@@ -23,23 +28,18 @@ interface DecisionRow {
   draftBody?: string; draftSubject?: string; draftReasoning?: string;
 }
 
-/**
- * user_feedback marker meaning "the agent actually SENT this reply via SMTP"
- * (auto-send enabled + confidence above threshold). Kept in lockstep with
- * REPLY_SENT_FEEDBACK in electron/services/unified-pipeline-service.ts.
- * Sent replies must not be listed under "Drafts ready" — there's no draft.
- */
-const REPLY_SENT_FEEDBACK = 'reply-sent-by-agent';
-
 /** agent:getProposals enriches pending decisions with email metadata */
 interface ProposalRow extends DecisionRow { subject: string; fromName: string; fromAddress: string }
 
 /** agent:getAgentActions enriches user_action_log rows the same way */
 interface ActionEntry {
   id: string; emailId: string; actionType: string; source: string;
-  /** 'auto-sent' on agent reply rows that were SMTP-sent (vs drafted) */
+  /** On agent reply rows: AUTO_SENT_ACTION for one that was sent, AUTO_MAYBE_SENT_ACTION
+   *  for one that may have been; anything else was drafted. */
   actionValue: string | null;
   senderAddress: string | null; timestamp: number; subject: string; fromName: string;
+  /** The user took it back, now or in an earlier visit. */
+  undone?: boolean;
 }
 
 interface ActionStats {
@@ -58,7 +58,7 @@ interface ReadinessRow { slug: string; name: string; totalActions: number; domin
 interface AgentIpc {
   getProposals(): Promise<IpcResult<ProposalRow[]>>;
   resolveProposal(id: string, approved: boolean, actualAction?: string, feedback?: string): Promise<IpcResult<unknown>>;
-  getDecisionHistory(limit?: number, offset?: number): Promise<IpcResult<DecisionRow[]>>;
+  getWaitingDrafts(): Promise<IpcResult<WaitingDrafts>>;
   getAccuracyMetrics(days?: number): Promise<IpcResult<AccuracyMetrics>>;
   getAgentActions(limit?: number): Promise<IpcResult<ActionEntry[]>>;
   undoAction(actionId: string): Promise<IpcResult<{ undone: string; emailId: string }>>;
@@ -87,13 +87,19 @@ const ACTION_LABELS: Record<string, string> = {
   read: 'Read', unread: 'Marked unread', reply: 'Replied', reply_all: 'Replied all',
   forward: 'Forwarded', archive: 'Archived', delete: 'Deleted', spam: 'Marked spam',
   star: 'Starred', unstar: 'Unstarred', important: 'Marked important',
-  unimportant: 'Unmarked important', open: 'Opened', snooze: 'Snoozed',
+  unimportant: 'Unmarked important', open: 'Opened', snooze: 'Snoozed', undo: 'Took back an AI action',
 };
 // Agent phrasing differs where the agent's act isn't literally the user's act.
-// Reply rows with actionValue 'auto-sent' are labelled separately in
+// Reply rows that were sent, or may have been, are labelled separately in
 // ActivitySection ("Drafted & sent reply") — these cover the drafted-only case.
 const AGENT_LABEL_OVERRIDES: Record<string, string> = {
   read: 'Marked as read', reply: 'Saved draft reply', reply_all: 'Saved draft reply', spam: 'Moved to spam',
+};
+
+/** Replies the agent sent by itself, by the value they are logged with. */
+const SENT_REPLY_LABELS: Record<string, string | undefined> = {
+  [AUTO_SENT_ACTION]: 'Drafted & sent reply',
+  [AUTO_MAYBE_SENT_ACTION]: 'Drafted reply, may have been sent',
 };
 
 // Label strings kept in lockstep with Contacts.tsx CONTACT_TYPE_OPTIONS.
@@ -126,34 +132,34 @@ function dayLabel(unixSec: number): string {
   return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
+const counted = (value: number, noun: string): string => `${value.toLocaleString()} ${value === 1 ? noun : `${noun}s`}`;
+
 function snippet(text: string | null | undefined, max = 130): string {
   if (!text) return '';
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-/** Agent on/off chip reads the same localStorage config AgentTab persists. */
+/** The agent on/off chip: the same settings, read the same way, as everything that asks the AI Assist switch. */
 function readAgentMode(): 'off' | 'suggest' | 'auto' {
-  try {
-    const raw = localStorage.getItem('sarvinbox-agent-config');
-    if (!raw) return 'off';
-    const cfg = JSON.parse(raw);
-    if (cfg?.enabled !== true) return 'off';
-    return (cfg.autoRead || cfg.autoTriage || cfg.autoReply) ? 'auto' : 'suggest';
-  } catch { return 'off'; }
+  const settings = loadAgentSettings();
+  if (!settings.enabled) return 'off';
+  return (settings.autoRead || settings.autoTriage || settings.autoReply) ? 'auto' : 'suggest';
 }
 
 interface DraftReadyRow extends DecisionRow { subject: string; fromName: string }
+/** agent:getWaitingDrafts: how many of the AI's replies wait in Drafts, and the newest of them. */
+interface WaitingDrafts { total: number; drafts: DraftReadyRow[] }
 
 interface DashboardData {
-  proposals: ProposalRow[]; draftsReady: DraftReadyRow[]; actions: ActionEntry[];
+  proposals: ProposalRow[]; draftsReady: WaitingDrafts; actions: ActionEntry[];
   stats: ActionStats | null; tiers: SenderTiers | null; accuracy: AccuracyMetrics | null;
   peakHours: number[]; contactCounts: Record<string, number>;
   learning: LearningSummary | null; pipeline: PipelineStats | null; readiness: ReadinessRow[];
 }
 
 const EMPTY_DATA: DashboardData = {
-  proposals: [], draftsReady: [], actions: [], stats: null, tiers: null,
+  proposals: [], draftsReady: { total: 0, drafts: [] }, actions: [], stats: null, tiers: null,
   accuracy: null, peakHours: [], contactCounts: {}, learning: null, pipeline: null, readiness: [],
 };
 
@@ -171,16 +177,22 @@ export function AgentDashboard({ onNavigateToEmail, onNavigateToContacts, onRefr
   const [agentMode, setAgentMode] = useState<'off' | 'suggest' | 'auto'>(readAgentMode);
   const mountedRef = useRef(true);
   const [countsKey, setCountsKey] = useState(0);
+  const activeAccountId = useEmailStore(state => state.activeAccountId);
+
+  const latestLoad = useRef(0);
 
   const load = useCallback(async (initial: boolean) => {
+    // Two can overlap (an account switch, a refresh): the older answer is not shown.
+    const mine = ++latestLoad.current;
+    const isLatest = () => mountedRef.current && mine === latestLoad.current;
     if (initial) setLoading(true); else setRefreshing(true);
     setCountsKey(key => key + 1);
     setAgentMode(readAgentMode());
     const api = agentIpc();
     try {
-      const [proposals, history, accuracy, actions, stats, tiers, peak, contacts, learning, pipeline, readiness] =
+      const [proposals, drafts, accuracy, actions, stats, tiers, peak, contacts, learning, pipeline, readiness] =
         await Promise.allSettled([
-          api.getProposals(), api.getDecisionHistory(100, 0), api.getAccuracyMetrics(30),
+          api.getProposals(), api.getWaitingDrafts(), api.getAccuracyMetrics(30),
           api.getAgentActions(150), api.getActionStats(), api.getSenderTiers(), api.getPeakHours(),
           api.getContactTypeCounts(), api.getLearningSummary(), api.getPipelineStats(), api.getCategoryReadiness(),
         ]);
@@ -189,39 +201,22 @@ export function AgentDashboard({ onNavigateToEmail, onNavigateToContacts, onRefr
         r.status === 'fulfilled' && r.value?.success && r.value.data !== undefined ? r.value.data : null;
 
       const next: DashboardData = {
-        proposals: ok(proposals) ?? [], draftsReady: [], actions: ok(actions) ?? [],
+        proposals: ok(proposals) ?? [], draftsReady: ok(drafts) ?? { total: 0, drafts: [] }, actions: ok(actions) ?? [],
         stats: ok(stats), tiers: ok(tiers), accuracy: ok(accuracy),
         peakHours: ok(peak) ?? [], contactCounts: ok(contacts) ?? {},
         learning: ok(learning), pipeline: ok(pipeline), readiness: ok(readiness) ?? [],
       };
 
-      // Drafts the pipeline already wrote to the Drafts folder (status flips
-      // pending → auto once the IMAP save succeeds). Decision rows carry no
-      // subject, so enrich the few we show from the emails table. Replies the
-      // agent auto-SENT also carry status 'auto' + a draft body, but they're
-      // not waiting in Drafts — exclude them (they show in Activity instead).
-      const drafted = (ok(history) ?? [])
-        .filter(d => d.status === 'auto' && !!d.draftBody?.trim() && d.userFeedback !== REPLY_SENT_FEEDBACK)
-        .slice(0, 8);
-      next.draftsReady = await Promise.all(drafted.map(async d => {
-        let subject = '', fromName = '';
-        try {
-          const res = await window.electronAPI.emails.get(d.emailId);
-          if (res.success && res.data) { subject = res.data.subject || ''; fromName = res.data.fromName || ''; }
-        } catch { /* deleted email — sender address still renders */ }
-        return { ...d, subject, fromName };
-      }));
-
-      const allFailed = [proposals, history, actions, stats, learning, pipeline]
+      const allFailed = [proposals, drafts, actions, stats, learning, pipeline]
         .every(r => r.status === 'rejected' || (r.status === 'fulfilled' && !r.value?.success));
-      if (mountedRef.current) {
+      if (isLatest()) {
         setLoadError(allFailed);
         if (!allFailed) setData(next);
       }
     } catch {
-      if (mountedRef.current) setLoadError(true);
+      if (isLatest()) setLoadError(true);
     } finally {
-      if (mountedRef.current) { setLoading(false); setRefreshing(false); }
+      if (isLatest()) { setLoading(false); setRefreshing(false); }
     }
   }, []);
 
@@ -255,7 +250,8 @@ export function AgentDashboard({ onNavigateToEmail, onNavigateToContacts, onRefr
       if (typeof unsubscribe === 'function') unsubscribe();
       if (typeof statsUnsub === 'function') statsUnsub();
     };
-  }, [load]);
+    // Another account on screen: its own mail, not the one before's.
+  }, [load, activeAccountId]);
 
   const handleDismissProposal = async (id: string) => {
     // Same semantics as dismissing the inline AI draft (InlineReply):
@@ -280,6 +276,7 @@ export function AgentDashboard({ onNavigateToEmail, onNavigateToContacts, onRefr
       {/* Outside the agent's own states: the Inbox Agent changes mail too,
           whether or not the background agent is on. */}
       <AiActionCounts refreshKey={countsKey} />
+      <AiMarkedReadList refreshKey={countsKey} onOpen={onNavigateToEmail} />
       {loading ? <DashboardSkeleton />
         : loadError ? <ErrorState onRetry={() => load(true)} />
         : isFirstRun ? <FirstRunState agentMode={agentMode} />
@@ -290,7 +287,7 @@ export function AgentDashboard({ onNavigateToEmail, onNavigateToContacts, onRefr
               <div className="space-y-6 min-w-0">
                 <ReviewSection proposals={data.proposals} onOpen={onNavigateToEmail} onDismiss={handleDismissProposal} />
                 <DraftsSection drafts={data.draftsReady} onOpen={onNavigateToEmail} />
-                <ActivitySection actions={data.actions} onOpen={onNavigateToEmail} />
+                <ActivitySection actions={data.actions} onOpen={onNavigateToEmail} onUndone={() => load(false)} />
               </div>
               <InsightsColumn data={data} onNavigateToContacts={onNavigateToContacts} />
             </div>
@@ -327,7 +324,7 @@ function Header({ agentMode, learning, refreshing, onRefresh }: {
           </div>
           <p className="text-xs text-muted-foreground truncate">
             {learning && learning.totalActions > 0
-              ? `Learned from ${learning.totalActions.toLocaleString()} actions across ${learning.uniqueSenders.toLocaleString()} senders`
+              ? `Learned from ${counted(learning.totalActions, 'action')} across ${counted(learning.uniqueSenders, 'sender')}`
               : 'Watches how you handle email and learns to help'}
           </p>
         </div>
@@ -348,14 +345,14 @@ function Header({ agentMode, learning, refreshing, onRefresh }: {
 // ========== Stat row ==========
 
 function StatRow({ data }: { data: DashboardData }) {
-  const agentActions = data.actions.filter(a => a.source === 'agent_auto' || a.source === 'agent_approved');
+  const agentActions = data.actions.filter(a => !a.undone && (a.source === 'agent_auto' || a.source === 'agent_approved'));
   const reviewed = data.accuracy?.total ?? 0;
   const disagree = reviewed > 0 ? Math.round(((data.accuracy?.rejected ?? 0) / reviewed) * 100) : null;
   const pending = data.pipeline?.agentPending ?? 0;
   const cards = [
-    { icon: <Inbox className="h-4 w-4 text-blue-500" />, label: 'Downloaded emails finalized', value: (data.pipeline?.agentDone ?? 0).toLocaleString(), sub: `${pending.toLocaleString()} eligible pending across all dates`, hint: 'Agent completion and eligible backlog for downloaded mail across all dates.' },
+    { icon: <Inbox className="h-4 w-4 text-blue-500" />, label: 'Downloaded emails gone through', value: (data.pipeline?.agentDone ?? 0).toLocaleString(), sub: `${pending.toLocaleString()} eligible pending across all dates`, hint: 'Downloaded mail that is done, whether the AI sorted it or it was left out: already read, AI off, or no answer.' },
     { icon: <Zap className="h-4 w-4 text-violet-500" />, label: 'Actions taken', value: agentActions.length.toLocaleString(), sub: 'auto + approved, recent' },
-    { icon: <PenLine className="h-4 w-4 text-green-500" />, label: 'Drafts ready', value: data.draftsReady.length.toLocaleString(), sub: 'waiting in your Drafts' },
+    { icon: <PenLine className="h-4 w-4 text-green-500" />, label: 'Drafts ready', value: data.draftsReady.total.toLocaleString(), sub: 'waiting in your Drafts' },
     { icon: <ThumbsDown className="h-4 w-4 text-orange-500" />, label: 'Disagreement rate', value: disagree === null ? '—' : `${disagree}%`, sub: reviewed > 0 ? `of ${reviewed} reviewed (30d)` : 'no reviewed decisions yet' },
   ];
 
@@ -418,7 +415,7 @@ function ReviewSection({ proposals, onOpen, onDismiss }: {
                 <div className="text-xs text-muted-foreground/80 mt-1">
                   {p.draftBody?.trim()
                     ? <>Suggested reply: <span className="italic">“{snippet(p.draftBody, 110)}”</span></>
-                    : snippet(p.reasoning, 110) || 'Wants to reply — draft is being prepared'}
+                    : snippet(p.reasoning, 110) || 'Wants to reply — no draft yet'}
                   <span className="ml-1.5 text-violet-600 dark:text-violet-400">{Math.round(p.confidence * 100)}% confident</span>
                 </div>
               </div>
@@ -449,10 +446,10 @@ function ReviewSection({ proposals, onOpen, onDismiss }: {
   );
 }
 
-function DraftsSection({ drafts, onOpen }: { drafts: DraftReadyRow[]; onOpen?: (emailId: string) => void }) {
+function DraftsSection({ drafts: { total, drafts }, onOpen }: { drafts: WaitingDrafts; onOpen?: (emailId: string) => void }) {
   if (drafts.length === 0) return null;
   return (
-    <SectionCard icon={<PenLine className="h-4 w-4 text-green-500" />} title="Drafts ready" count={drafts.length}>
+    <SectionCard icon={<PenLine className="h-4 w-4 text-green-500" />} title="Drafts ready" count={total}>
       <div className="divide-y divide-border">
         {drafts.map(d => (
           <button
@@ -475,26 +472,31 @@ function DraftsSection({ drafts, onOpen }: { drafts: DraftReadyRow[]; onOpen?: (
         ))}
       </div>
       <div className="px-4 py-2 border-t border-border text-[11px] text-muted-foreground">
+        {total > drafts.length && <>The newest {drafts.length} are shown; all {total.toLocaleString()} are in your Drafts folder. </>}
         Open one to review and send — sending teaches the agent it got it right.
       </div>
     </SectionCard>
   );
 }
 
-function ActivitySection({ actions, onOpen }: { actions: ActionEntry[]; onOpen?: (emailId: string) => void }) {
+function ActivitySection({ actions, onOpen, onUndone }: { actions: ActionEntry[]; onOpen?: (emailId: string) => void; onUndone: () => Promise<void> }) {
   const [filter, setFilter] = useState<'agent' | 'all'>('agent');
   const [undoing, setUndoing] = useState<string | null>(null);
-  const [undoneIds, setUndoneIds] = useState<Set<string>>(new Set());
+  const [undoFailure, setUndoFailure] = useState<{ id: string; text: string } | null>(null);
 
   const isAgent = (a: ActionEntry) => a.source === 'agent_auto' || a.source === 'agent_approved';
   const visible = (filter === 'agent' ? actions.filter(isAgent) : actions).slice(0, 50);
 
   const handleUndo = async (id: string) => {
     setUndoing(id);
+    setUndoFailure(null);
+    const notUndone = (text = 'Could not undo that action.') => setUndoFailure({ id, text });
     try {
       const res = await agentIpc().undoAction(id);
-      if (res.success) setUndoneIds(prev => new Set(prev).add(id));
-    } catch { /* row simply stays actionable */ } finally {
+      // Everything above counts what the AI did, so all of it is read again.
+      if (res.success) await onUndone();
+      else notUndone(res.error);
+    } catch { notUndone(); } finally {
       setUndoing(null);
     }
   };
@@ -526,17 +528,15 @@ function ActivitySection({ actions, onOpen }: { actions: ActionEntry[]; onOpen?:
               <div className="text-[11px] font-medium text-muted-foreground px-2 pt-3 pb-1">{g.day}</div>
               {g.entries.map(a => {
                 const agent = isAgent(a);
-                // Agent replies come in two flavours: drafted (waits in your
-                // Drafts) vs auto-sent (actionValue 'auto-sent', SMTP-sent).
-                const isAutoSentReply = agent
-                  && (a.actionType === 'reply' || a.actionType === 'reply_all')
-                  && a.actionValue === 'auto-sent';
-                const Icon = isAutoSentReply ? Send : (ACTION_ICONS[a.actionType] || Mail);
-                const undone = undoneIds.has(a.id);
+                // Agent replies: drafted (waits in your Drafts), sent, or handed
+                // to the mail server, which never confirmed that it took it.
+                const sentLabel = agent && (a.actionType === 'reply' || a.actionType === 'reply_all')
+                  ? SENT_REPLY_LABELS[a.actionValue ?? ''] : undefined;
+                const Icon = sentLabel ? Send : (ACTION_ICONS[a.actionType] || Mail);
+                const undone = a.undone === true;
                 const canUndo = agent && !undone && UNDOABLE_ACTIONS.includes(a.actionType);
-                const label = isAutoSentReply
-                  ? 'Drafted & sent reply'
-                  : (agent && AGENT_LABEL_OVERRIDES[a.actionType]) || ACTION_LABELS[a.actionType] || a.actionType;
+                const label = sentLabel
+                  || (agent && AGENT_LABEL_OVERRIDES[a.actionType]) || ACTION_LABELS[a.actionType] || a.actionType;
                 return (
                   <div
                     key={a.id}
@@ -553,6 +553,7 @@ function ActivitySection({ actions, onOpen }: { actions: ActionEntry[]; onOpen?:
                         )}
                       </div>
                       <div className="text-[11px] text-muted-foreground truncate">{a.subject || a.senderAddress || ''}</div>
+                      {undoFailure?.id === a.id && <div role="alert" className="text-[11px] text-destructive">{undoFailure.text}</div>}
                     </div>
                     {undone && <span className="text-[10px] text-muted-foreground flex-shrink-0">Undone</span>}
                     {canUndo && (
@@ -565,7 +566,7 @@ function ActivitySection({ actions, onOpen }: { actions: ActionEntry[]; onOpen?:
                       </button>
                     )}
                     <span className="text-[11px] text-muted-foreground flex-shrink-0 tabular-nums">
-                      {new Date(a.timestamp * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      {clockTime(a.timestamp * 1000)}
                     </span>
                   </div>
                 );
@@ -618,7 +619,7 @@ function ReadinessCard({ rows }: { rows: ReadinessRow[] }) {
   return (
     <InsightCard icon={<Brain className="h-3.5 w-3.5 text-violet-500" />} title="Automation readiness">
       <p className="text-[11px] text-muted-foreground mb-2">
-        A category can auto-act once your own handling of it is consistent (5+ samples, 85%+ one action).
+        A category can auto-act once your own handling of it is consistent (5+ different emails, 85%+ one action). Reading an email never counts as a reason to mark others read.
       </p>
       <div className="space-y-1.5">
         {sorted.slice(0, 6).map(r => (
@@ -722,7 +723,8 @@ function PeakHoursCard({ peakHours }: { peakHours: number[] }) {
         {Array.from({ length: 24 }, (_, h) => {
           const rank = peakHours.indexOf(h); // -1 if not a peak hour
           return (
-            <div key={h} className="flex-1 flex flex-col justify-end">
+            // Its own height: the bar's is a percentage of it.
+            <div key={h} className="h-full flex-1 flex flex-col justify-end">
               <div
                 className={`w-full rounded-sm ${rank === -1 ? 'bg-muted' : 'bg-violet-500/70'}`}
                 style={{ height: `${rank === -1 ? 18 : 100 - rank * 14}%` }}

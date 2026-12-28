@@ -205,7 +205,9 @@ describe('unsupported and failed', () => {
     mounted = view(['invoice.pdf']);
     await settle();
 
-    expect(viewerText()).toContain(ATTACHMENT_CONTENT_MISMATCH_MESSAGE);
+    // Once (LT-089): it stood under the file's name and again in the middle.
+    expect(viewerText().split(ATTACHMENT_CONTENT_MISMATCH_MESSAGE)).toHaveLength(2);
+    expect(mounted.all('[role="alert"]').map((each) => each.textContent)).toEqual([ATTACHMENT_CONTENT_MISMATCH_MESSAGE]);
     expect(viewerText()).not.toContain('Retry preview');
     expect(mounted.byLabel('Open in system app')).toBeNull();
     expect(mounted.find('iframe')).toBeNull();
@@ -214,6 +216,27 @@ describe('unsupported and failed', () => {
     await settle();
     expect(downloadAttachment).toHaveBeenCalledWith('email-1', 'invoice.pdf', 'acct-2', expect.any(String));
     expect(previewAttachment).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a preview that failed says why twice, or a file that cannot be shown here loses the only
+  // word about why it could not be opened or saved.
+  it('says why a preview failed once, beside the button to try again, and keeps it for a file it cannot show', async () => {
+    const said = () => mounted!.all('[role="alert"]').map((each) => each.textContent!);
+    prepareAttachmentPreview.mockResolvedValue({ success: false });
+    mounted = view(['photo.png']);
+    await settle();
+    expect(said()).toHaveLength(1);
+    expect(viewerText().split(said()[0]!)).toHaveLength(2);
+    expect(viewerText()).toContain('Retry preview');
+    mounted.unmount();
+
+    downloadAttachment.mockResolvedValueOnce({ success: false });
+    mounted = view(['archive.zip']);
+    await settle();
+    fire([...document.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Save a copy')!, 'click');
+    await settle();
+    expect(said()).toHaveLength(1);
+    expect(viewerText().split(said()[0]!)).toHaveLength(2);
   });
 
   it('offers no system-app button for a type that must never be launched', async () => {
@@ -267,6 +290,14 @@ describe('text', () => {
     expect(fetch).toHaveBeenCalledWith(
       'sarv-attachment://attachment/email-1/notes.txt?account=acct-2',
     );
+  });
+
+  // Breaks: a text file that is not UTF-8 shows a replacement sign for every umlaut.
+  it('shows the umlauts of a text file written by an older program', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new Uint8Array([0x47, 0x72, 0xfc, 0xdf, 0x65]))));
+    mounted = view(['brief.txt']);
+    await settle();
+    expect(mounted.find('pre')!.textContent).toBe('Grüße');
   });
 
   // Breaks: a failed read leaves the spinner up forever.
@@ -461,6 +492,17 @@ describe('presentation details', () => {
     expect(mounted.find('pre')!.textContent!.length).toBe(MAX_INLINE_TEXT_BYTES);
   });
 
+  // Breaks: one umlaut on the size limit and the whole log is read in the wrong encoding.
+  it('reads a capped UTF-8 file as UTF-8 when the cap cuts a character', async () => {
+    const oversized = new Uint8Array(MAX_INLINE_TEXT_BYTES + 10).fill(0x61);
+    oversized.set([0xc3, 0xbc], 0);
+    oversized.set([0xc3, 0xbc], MAX_INLINE_TEXT_BYTES - 1);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(oversized)));
+    mounted = view(['huge.log']);
+    await settle();
+    expect(mounted.find('pre')!.textContent!.slice(0, 3)).toBe('üaa');
+  });
+
   // Breaks: a large image is only ever shown shrunk to fit, with no way to see
   // it at full resolution (a scanned invoice becomes unreadable).
   it('toggles an image between fit-to-window and actual size', async () => {
@@ -472,6 +514,10 @@ describe('presentation details', () => {
 
     expect(mounted.find('img')!.className).toContain('max-w-none');
     expect(mounted.byLabel('Fit to window')).not.toBeNull();
+    // Breaks: the top and left of a large picture are out of reach. A centring
+    // box puts what overflows where it cannot scroll; margins do not.
+    expect(mounted.find('img')!.className).toContain('m-auto');
+    expect(mounted.find('img')!.parentElement!.className).not.toMatch(/items-center|justify-center/);
   });
 
   // Breaks: the fallback card's buttons are decoration — the only two things a

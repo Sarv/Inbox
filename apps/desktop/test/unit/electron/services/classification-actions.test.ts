@@ -1,6 +1,7 @@
 import { addTag, parseTags, removeTag } from '@sarvinbox/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { setCategoryLabelConfig } from '../../../../electron/services/category-label-config';
 import { changeEmailCategory, runClassificationMutation } from '../../../../electron/services/classification-actions';
 
 const nativeRest = [
@@ -32,6 +33,7 @@ const engine = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  setCategoryLabelConfig({ enabled: true, folderMode: 'copy' });
   email = { id: 'message', uid: 1413, folderId: 'inbox', tags: '|INBOX|read|promotions|Personal|' };
   storage.getEmail.mockImplementation(async () => email);
   storage.getFolder.mockImplementation(async () => ({ path: 'INBOX' }));
@@ -42,6 +44,41 @@ beforeEach(() => {
   storage.setEmailManualCategories.mockImplementation((_id, categories: string[]) => {
     for (const definition of definitions) email.tags = removeTag(email.tags, definition.slug);
     for (const slug of categories) email.tags = addTag(email.tags, slug);
+  });
+});
+
+describe('a server that cannot keep categories', () => {
+  // The refusal is the real engine's; nothing may be queued for this server.
+  const ordinary = {
+    ...engine,
+    serverKeepsCategories: () => false,
+    assertManualCategorySync: vi.fn(() => { throw new Error('This server cannot sync category changes in place'); }),
+  };
+
+  // THE regression: the menu offered eight categories on an ordinary IMAP account
+  // and answered "Could not change the category" to every one of them. Mirroring on
+  // or off makes no difference: a copy in a folder is not a category of this mail.
+  it.each([true, false])('saves the choice on this computer (mirroring %s)', async (enabled) => {
+    setCategoryLabelConfig({ enabled, folderMode: 'copy' });
+    const result = await changeEmailCategory(storage, ordinary, 'message', 'finance', true);
+    expect(result).toEqual({ categories: ['promotions', 'finance'], syncStatus: 'local-only' });
+    expect(storage.setEmailManualCategories).toHaveBeenCalledWith('message', ['promotions', 'finance']);
+    expect(engine.setCategorySelection).not.toHaveBeenCalled();
+    // ...and taking one off again.
+    expect((await changeEmailCategory(storage, ordinary, 'message', 'promotions', false)).categories).toEqual(['finance']);
+  });
+
+  // Breaks: Important, which such a server does have, stays on this computer.
+  it('still sends Important to the server', async () => {
+    ordinary.assertManualCategorySync.mockImplementationOnce((() => undefined) as never);
+    expect((await changeEmailCategory(storage, ordinary, 'message', 'important', true)).syncStatus).toBe('queued');
+    expect(engine.markImportant).toHaveBeenCalledWith('INBOX', 1413, true);
+  });
+
+  // Breaks: a choice the database did not take is shown as made.
+  it('says so when the choice could not be saved here', async () => {
+    storage.setEmailManualCategories.mockImplementationOnce(() => { throw new Error('database is locked'); });
+    await expect(changeEmailCategory(storage, ordinary, 'message', 'finance', true)).rejects.toThrow('locked');
   });
 });
 
@@ -107,6 +144,14 @@ describe('manual classification sync', () => {
       apply: [definitions[2]], remove: [definitions[1], ...nativeRest], host: '', mode: 'copy',
     });
     expect(email.tags).toContain('|Personal|');
+  });
+
+  // Breaks: a category picked by hand makes a `Sarv Inbox` folder and a second copy of the message on a server the user keeps free of them.
+  it.each([[false, 'none'], [true, 'copy']])('with categories shown on the mail server: %s, files the message with mode %s', async (enabled, mode) => {
+    setCategoryLabelConfig({ enabled, folderMode: 'move' });
+    await changeEmailCategory(storage, engine, 'message', 'finance', true);
+    expect(engine.setCategorySelection).toHaveBeenCalledWith('INBOX', 1413, expect.objectContaining({ mode }));
+    expect(email.tags).toContain('|finance|');
   });
 
   // Regression: a provider update during enqueue must not make the local selection disagree with the queued snapshot.

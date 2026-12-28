@@ -21,7 +21,7 @@ vi.mock('../../../../../src/appearance', () => ({ useAppearance: () => ({ hoverA
 vi.mock('../../../../../src/components/SearchBar', () => ({ SearchBar: ({ below }: { below?: ReactNode }) => <div>{below}</div> }));
 vi.mock('../../../../../src/components/email-list/BulkActionBar', () => ({ BulkActionBar: () => null }));
 vi.mock('../../../../../src/components/email-list/CategoryFilterBar', () => ({ CategoryFilterBar: () => null }));
-vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({ getCachedCategorySlugs: () => [] }));
+vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({ getCachedCategorySlugs: () => [], useCategoryName: () => null }));
 vi.mock('../../../../../src/components/email-list/CompactThreadRow', () => ({
   CompactThreadRow: ({ thread }: { thread: { threadId: string } }) => <div data-result-thread={thread.threadId} />,
 }));

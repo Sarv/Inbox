@@ -1,6 +1,7 @@
 // AI Service - Handles AI provider configuration and API calls
 
-import { aiApiKeyHeaders, buildAIAuthHeaders, buildAIChatRequestOptions, checkAIEndpoint, effectiveAIBaseUrl } from '@sarvinbox/core/ai-provider-auth';
+import { AI_PROXY_NETWORK_MESSAGE, providerErrorBody } from '@sarvinbox/core/ai-error';
+import { AI_ON_THIS_COMPUTER_UNREACHABLE, aiApiKeyHeaders, buildAIAuthHeaders, buildAIChatRequestOptions, checkAIEndpoint, effectiveAIBaseUrl, isAIOnThisComputer, isLocalAIEndpoint } from '@sarvinbox/core/ai-provider-auth';
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { stripHtmlTags } from '@sarvinbox/core/html-text';
 import { fieldSizesForLog } from '@sarvinbox/core/log-text';
@@ -11,20 +12,22 @@ import type { AccountRevocation } from '../../electron/services/account-revocati
 // Canonical AI feature defaults live in settings/types (a types+consts
 // leaf module — safe to import here, no component code, no cycle).
 import { DEFAULT_AI_FEATURES } from '../components/settings/types';
+import { withOnlyOwnPictures } from '../utils/ai-written-html';
+import { editorHtmlToText } from '../utils/editor-text';
 import { parseLLMJson, truncate } from '../utils/llm-json';
 
 // A leaf module (it imports nothing back), so a plain value import is no cycle.
 import { compressHtmlToPlainTextForLLM } from './llm-text';
+import { moveWebSearchKeyOnce } from './web-search-key';
 
 // Everything these features send to and get back from a model is mail or the
-// user's own words: a draft, a signature's HTML, a thread, a search query. Their
+// user's own words: a draft, a signature's HTML, a thread. Their
 // log lines carry what happened (counts, lengths, booleans, which fields came
 // back, an error's class/code/status via errorDiagnostic) and never that text —
 // the renderer forwards info/warn/error to app.log, release builds included.
 const llmLog = createLogger('AI');
 const polishLog = createLogger('AIPolish');
 const signatureLog = createLogger('SignatureDetection');
-const searchLog = createLogger('AISearch');
 const summaryLog = createLogger('ThreadSummary');
 
 export type AIProviderType = 'openai' | 'gemini' | 'sarv' | 'custom';
@@ -45,6 +48,8 @@ export interface PolishContext {
   subject?: string;
   recipient?: string; // To address(es)
   fullBody?: string; // Full email body for context
+  /** The draft as the editor has it, for the user's own pictures. Never sent to the model. */
+  draftHtml?: string;
   selectedText?: string; // Only for selection mode - the text to polish
   /**
    * Whole-thread transcript built by buildPolishThreadContext — the
@@ -312,6 +317,11 @@ let aiKeyStorageEncrypted: boolean | undefined;
  */
 export async function hydrateAiSecrets(): Promise<void> {
   try {
+    await moveWebSearchKeyOnce();
+  } catch (error) {
+    llmLog.error('failed to move the web search key to the vault', errorDiagnostic(error));
+  }
+  try {
     const res = await window.electronAPI?.aiSecrets?.list?.();
     if (res?.success && res.data) {
       storedKeyIds.clear();
@@ -324,30 +334,54 @@ export async function hydrateAiSecrets(): Promise<void> {
 
   // One-time migration of any plaintext key still on disk → vault, then strip.
   try {
-    const stored = localStorage.getItem(AI_SETTINGS_KEY);
-    if (!stored) return;
-    const parsed = JSON.parse(stored) as AISettings;
-    let migrated = false;
-    for (const p of parsed.providers ?? []) {
-      if (p.apiKey) {
-        await window.electronAPI?.aiSecrets?.set?.(p.id, p.apiKey, effectiveAIBaseUrl(p));
-        storedKeyIds.add(p.id);
-        migrated = true;
-      }
-    }
-    if (migrated) persistStripped(parsed);
+    for (const p of storedSettings()?.providers ?? []) if (p.apiKey) await moveKeyToVault(p);
   } catch (error) {
     llmLog.error('failed to migrate AI keys to the vault', errorDiagnostic(error));
   }
 }
 
-// Persist provider metadata to localStorage WITHOUT any apiKey (keys live in the vault).
+/** The settings as they stand on disk; null when nothing was ever saved. */
+function storedSettings(): AISettings | null {
+  const stored = localStorage.getItem(AI_SETTINGS_KEY);
+  return stored ? JSON.parse(stored) as AISettings : null;
+}
+
+/**
+ * Move a key an old version left in the settings to main's vault. A key main could not
+ * take (no keyring, a locked keychain) stays where it is, still works, and is tried again
+ * at the next save and launch: taken out now, it would be gone for good.
+ */
+async function moveKeyToVault(provider: AIProvider): Promise<void> {
+  let taken = false;
+  try {
+    taken = (await window.electronAPI?.aiSecrets?.set?.(provider.id, provider.apiKey, effectiveAIBaseUrl(provider)))?.success === true;
+  } catch (error) {
+    llmLog.error('failed to migrate AI keys to the vault', errorDiagnostic(error));
+  }
+  if (!taken) { llmLog.warn('a saved AI key could not be moved to the vault; keeping it'); return; }
+  // Read again: the provider may have been changed or removed meanwhile.
+  const settings = storedSettings();
+  const held = settings?.providers?.find(p => p.id === provider.id);
+  if (!settings || held?.apiKey !== provider.apiKey) return;
+  held.apiKey = '';
+  localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(settings));
+  storedKeyIds.add(provider.id);
+  window.dispatchEvent(new Event('sarvinbox:ai-provider-changed'));
+}
+
+// Persist provider metadata to localStorage. Never writes a key there (keys live in the
+// vault); one that is there because main would not take it (moveKeyToVault) stays.
 function persistStripped(settings: AISettings): void {
   const stripped: AISettings = {
     ...settings,
-    providers: (settings.providers ?? []).map(({ hasStoredKey: _hasStoredKey, ...p }) => ({ ...p, apiKey: '' })),
+    providers: (settings.providers ?? []).map(({ hasStoredKey: _hasStoredKey, ...p }) => ({ ...p, apiKey: isKeyOnDisk(p) ? p.apiKey : '' })),
   };
   localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(stripped));
+}
+
+/** Whether this provider's key is one an old version left in the settings, not one just typed. */
+function isKeyOnDisk(provider: Pick<AIProvider, 'id' | 'apiKey'>): boolean {
+  return !!provider.apiKey && storedSettings()?.providers?.find(p => p.id === provider.id)?.apiKey === provider.apiKey;
 }
 
 // Load AI settings — metadata from localStorage, plus whether each has a saved key.
@@ -376,12 +410,12 @@ export function loadAISettings(): AISettings {
 export function saveAISettings(settings: AISettings): void {
   try {
     for (const p of settings.providers ?? []) {
-      if (p.apiKey) {
-        // A newly typed key: into the vault, bound to this provider's endpoint.
-        // IPC order means main sees it before any config push that follows.
-        storedKeyIds.add(p.id);
-        void window.electronAPI?.aiSecrets?.set?.(p.id, p.apiKey, effectiveAIBaseUrl(p));
-      }
+      if (!p.apiKey) continue;
+      if (isKeyOnDisk(p)) { void moveKeyToVault(p); continue; }
+      // A newly typed key: into the vault, bound to this provider's endpoint.
+      // IPC order means main sees it before any config push that follows.
+      storedKeyIds.add(p.id);
+      void window.electronAPI?.aiSecrets?.set?.(p.id, p.apiKey, effectiveAIBaseUrl(p));
     }
     persistStripped(settings);
     window.dispatchEvent(new Event('sarvinbox:ai-provider-changed'));
@@ -793,6 +827,7 @@ function emitAIHealth(): void {
 }
 /** Mark AI healthy again — called on any successful completion / passing test. */
 export function reportAIHealthy(): void {
+  _hiccups = 0;
   if (!_aiHealth.healthy) { _aiHealth = { healthy: true, reason: '' }; emitAIHealth(); }
 }
 /** Mark AI inactive — called when a completion fails terminally. */
@@ -802,9 +837,22 @@ export function reportAIUnhealthy(reason: string, status?: number): void {
     emitAIHealth();
   }
 }
+/** Requests of this window in a row that found the provider busy or down. */
+let _hiccups = 0;
+/**
+ * A request of this window failed. Its own place says so; the banner, which also pauses the
+ * background split, is for a provider that is out: one that refuses (key, credit, request),
+ * or is still busy or down for the next request.
+ */
+function reportRequestFailed(status: number): void {
+  const mayPass = status === 408 || status === 429 || status >= 500;
+  if (mayPass && ++_hiccups < 2) return;
+  reportAIUnhealthy(aiFailureReason(status), status);
+}
 /** Human-readable reason from an HTTP status. */
 export function aiFailureReason(status: number): string {
   if (status === 401 || status === 403) return 'Authentication failed — your API key may be invalid or expired.';
+  if (status === 402) return 'Your provider reports no credit left. Add credit in your account with it, then try again.';
   if (status === 429) return 'The AI provider is rate-limiting requests.';
   if (status === 408 || status === 504) return 'The AI provider timed out or is unreachable.';
   if (status >= 500) return 'The AI provider returned a server error.';
@@ -817,7 +865,9 @@ export function aiFailureReason(status: number): string {
  * which attaches it: a SAVED key, for the endpoint it was saved for (CASA H-1),
  * or a Sarv sign-in's bearer, for Sarv AI endpoints only (CASA I-2 — that token
  * is also the Sarv mailbox's credential). The renderer names the provider or
- * the account, never carries the credential. Everything else is a direct fetch
+ * the account, never carries the credential. So does every request to a model
+ * server on this computer over plain HTTP: the page's content security policy
+ * lets the window itself reach https only. Everything else is a direct fetch
  * with its own auth: a key the user has just typed (onboarding / Settings
  * test), or no auth for a keyless Custom service. Returns a standard Response
  * either way, so callers treat both alike.
@@ -833,11 +883,26 @@ export async function aiProviderFetch(
     throw new Error(`${provider.name}: authMethod=oauth but oauthProvider/oauthEmail missing`);
   }
   const usesSavedKey = !usesOAuth && !provider.apiKey && !!provider.hasStoredKey;
+  const isLocal = !usesOAuth && !usesSavedKey && isLocalAIEndpoint(url);
   if (!usesOAuth && !usesSavedKey) {
     const auth = provider.apiKey
       ? aiApiKeyHeaders(provider.type, provider.apiKey)
       : buildAIAuthHeaders(provider, ''); // keyless Custom, or a clear "key missing" error
-    return fetch(url, { method, headers: { ...init.headers, ...auth }, body: init.body, signal: init.signal, redirect: 'error' });
+    if (!isLocal) {
+      const res = await fetch(url, { method, headers: { ...init.headers, ...auth }, body: init.body, signal: init.signal, redirect: 'error' }).catch((err: unknown) => {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        throw new TypeError(AI_PROXY_NETWORK_MESSAGE);
+      });
+      // A 304 has no body to replace, and a Response for one may not carry any.
+      if (res.ok || res.status === 304) return res;
+      // The server's own words stop here, as main stops them for a saved key
+      // (CASA 6.2.1): they can quote the request, which is the user's mail.
+      const headers = new Headers(res.headers);
+      headers.set('content-type', 'application/json');
+      const body = providerErrorBody(res.status, await res.text().catch(() => ''), true, provider.type);
+      // A server may answer with any number; a Response takes none above 599.
+      return new Response(body, { status: res.status > 599 ? 500 : res.status, headers });
+    }
   }
 
   init.signal?.throwIfAborted();
@@ -848,6 +913,7 @@ export async function aiProviderFetch(
     const res = await window.electronAPI.aiProxy.fetch({
       requestId, providerId: provider.id, type: provider.type, url, method, headers: init.headers, body: init.body,
       ...(usesOAuth ? { oauth: { provider: provider.oauthProvider!, email: provider.oauthEmail! } } : {}),
+      ...(isLocal ? { local: { apiKey: provider.apiKey } } : {}),
     });
     if (res.ok) {
       // Null-body statuses can't carry a body in a Response.
@@ -885,6 +951,13 @@ export function providerBaseUrl(provider: Pick<AIProvider, 'type' | 'baseUrl'>):
   return baseUrl;
 }
 
+/** The provider answered. Main paused sorting when it did not: it takes the one in use anew, and sorting goes on now. */
+function testSucceeded(provider: AIProvider): { success: true; message: string } {
+  reportAIHealthy();
+  if (getDefaultProvider()?.id === provider.id) void syncAIProviderToMain();
+  return { success: true, message: 'Connection successful!' };
+}
+
 // Test provider connection
 export async function testProvider(provider: AIProvider, options?: { signal?: AbortSignal }): Promise<{ success: boolean; message: string }> {
   let baseUrl: string;
@@ -915,8 +988,7 @@ export async function testProvider(provider: AIProvider, options?: { signal?: Ab
         return { success: false, message: 'The selected model did not return a usable response. Choose another model or try again.' };
       }
 
-      reportAIHealthy();
-      return { success: true, message: 'Connection successful!' };
+      return testSucceeded(provider);
     } else {
       // OpenAI and Sarv use OpenAI-compatible API
       const endpoint = `${baseUrl}/chat/completions`;
@@ -942,14 +1014,11 @@ export async function testProvider(provider: AIProvider, options?: { signal?: Ab
         return { success: false, message: 'The selected model did not return a usable response. Choose another model or try again.' };
       }
 
-      reportAIHealthy();
-      return { success: true, message: 'Connection successful!' };
+      return testSucceeded(provider);
     }
   } catch (error) {
-    return {
-      success: false,
-      message: options?.signal?.aborted ? 'Model test was cancelled or timed out. Please try again.' : 'Could not reach the AI provider. Check your connection and try again.',
-    };
+    if (options?.signal?.aborted) return { success: false, message: 'Model test was cancelled or timed out. Please try again.' };
+    return { success: false, message: isAIOnThisComputer(provider.baseUrl) ? AI_ON_THIS_COMPUTER_UNREACHABLE : 'Could not reach the AI provider. Check your connection and try again.' };
   }
 }
 
@@ -1149,30 +1218,29 @@ export async function polishText(
       responseText = await callOpenAICompatibleAPI(provider, systemPrompt, userMessage);
     }
 
-    // Parse JSON response
+    // Without a body that can be told apart, the whole answer is the body.
+    const answer: PolishResponse = { body: responseText };
     try {
       // Clean up response - strip thinking blocks and markdown code fences.
       const parsed: any = parseLLMJson(responseText);
-
-      const result = {
-        subject: parsed.subject || undefined,
-        body: parsed.body || '',
-      };
-
-      if (!result.body) {
+      if (parsed.body) {
+        answer.body = String(parsed.body);
+        if (parsed.subject) answer.subject = parsed.subject;
+        // The draft, the thread it answers and the rewrite are the user's mail:
+        // what came back is described, never shown.
+        polishLog.info(`polished subject=${!!parsed.subject} bodyChars=${answer.body.length}`);
+      } else {
         polishLog.warn(`answer had no body, using it whole (responseChars=${responseText.length})`);
-        return { body: responseText };
       }
-
-      // The draft, the thread it answers and the rewrite are the user's mail:
-      // what came back is described, never shown.
-      polishLog.info(`polished subject=${!!result.subject} bodyChars=${String(result.body).length}`);
-      return result;
     } catch (parseError) {
-      // If JSON parsing fails, return as body only
       polishLog.warn('answer was not JSON, using it whole', { ...errorDiagnostic(parseError), responseChars: responseText.length });
-      return { body: responseText };
     }
+
+    // Before anybody shows it: the preview, the editor and the sent mail all get this.
+    const body = withOnlyOwnPictures(answer.body, context.draftHtml, { keepPictures: !isSelectionMode });
+    // Accepted, it would put nothing in the place of what the user wrote.
+    if (!editorHtmlToText(body).trim()) throw new Error('The AI returned no text. Please try again.');
+    return { ...answer, body };
   } catch (error) {
     polishLog.error('polish failed', errorDiagnostic(error));
     throw error;
@@ -1262,10 +1330,11 @@ async function callOpenAICompatibleAPI(
       onStatus?.('Retrying after error…');
       return callOpenAICompatibleAPI(provider, systemPrompt, userMessage, retryCount + 1, maxTokens, responseFormat, onStatus, budgetGrown);
     }
-    reportAIUnhealthy(aiFailureReason(504), 504);
+    reportRequestFailed(504);
     throw new SarvLLMError(
       504,
       JSON.stringify({ error: 'timeout', error_description: `LLM request timed out after ${LLM_REQUEST_TIMEOUT_MS / 1000}s` }),
+      provider.type,
     );
   }
 
@@ -1305,15 +1374,16 @@ async function callOpenAICompatibleAPI(
 
   if (!response.ok) {
     const error = await response.text().finally(() => clearTimeout(abortTimer));
-    reportAIUnhealthy(aiFailureReason(response.status), response.status);
-    throw new SarvLLMError(response.status, error);
+    reportRequestFailed(response.status);
+    throw new SarvLLMError(response.status, error, provider.type);
   }
 
-  const data = await response.json().finally(() => clearTimeout(abortTimer));
+  const data = await readAIAnswer(response).finally(() => clearTimeout(abortTimer));
   // A real response came back — the provider is working. Clears any
   // prior "AI inactive" banner (self-correcting after a transient blip).
   reportAIHealthy();
-  const content = data.choices[0]?.message?.content?.trim() || '';
+  if (!data.choices) throw new Error(AI_ANSWER_UNREADABLE);
+  const content = answerText(data.choices[0]?.message?.content);
   if (!content) {
     const choice = data.choices?.[0] || {};
     // A reasoning model can spend the whole budget thinking and return no text
@@ -1360,23 +1430,50 @@ async function callOpenAICompatibleAPI(
   return content;
 }
 
+/** Said when a provider answers "OK" with something that is not a completion (a web page, another API). */
+const AI_ANSWER_UNREADABLE = 'The AI provider sent an answer that could not be read. Check its address and model in AI → Providers.';
+
 /**
- * Sarv CAI error with an actionable message. Maps Sarv's documented error
- * codes to what the UI should do next (re-authorize, top-up wallet,
- * contact admin, etc.).
+ * A provider's answer as JSON. A parse error quotes the text it choked on, so a
+ * fixed sentence stands in for it; any other failure is a connection that broke
+ * off while the answer was coming in, which says nothing about the settings.
+ */
+async function readAIAnswer(response: Response): Promise<any> {
+  const data: unknown = await response.json().catch((err: unknown) => {
+    if ((err as Error)?.name === 'AbortError') throw err;
+    if ((err as Error)?.name !== 'SyntaxError') throw new TypeError(AI_PROXY_NETWORK_MESSAGE);
+    return null;
+  });
+  if (!data || typeof data !== 'object') throw new Error(AI_ANSWER_UNREADABLE);
+  return data;
+}
+
+/** The text of an answer, '' when it has none. Some models send a list of parts, which nothing here can read. */
+function answerText(content: unknown): string {
+  if (content && typeof content !== 'string') throw new Error(AI_ANSWER_UNREADABLE);
+  return (content as string | undefined)?.trim() || '';
+}
+
+/**
+ * A provider's refusal with an actionable message. Sarv's documented error
+ * codes say what the UI should do next (re-authorize, top-up wallet, contact
+ * admin, etc.); every other provider's refusal is worded without naming Sarv.
  */
 export class SarvLLMError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Who refused, which `classifyAIError` reads. */
+  readonly provider: AIProviderType;
   readonly action: 'retry_with_refresh' | 'reauthorize' | 'topup' | 'contact_admin' | 'finish_cai_setup' | 'adjust_model_allowlist' | 'backoff' | 'none';
 
-  constructor(status: number, rawBody: string) {
+  constructor(status: number, rawBody: string, provider: AIProviderType = 'sarv') {
     const parsed = parseErrorBody(rawBody);
-    const { message, action } = mapCaiError(status, parsed.code, parsed.description);
+    const { message, action } = mapRefusal(status, parsed.code, parsed.description, provider);
     super(message);
     this.name = 'SarvLLMError';
     this.status = status;
     this.code = parsed.code || String(status);
+    this.provider = provider;
     this.action = action;
   }
 }
@@ -1393,13 +1490,17 @@ function parseErrorBody(raw: string): { code: string; description?: string } {
   }
 }
 
-function mapCaiError(
+function mapRefusal(
   status: number,
   code: string,
-  description?: string,
+  description: string | undefined,
+  provider: AIProviderType,
 ): { message: string; action: SarvLLMError['action'] } {
-  // Prefer the CAI error code; fall back to HTTP status.
-  switch (code) {
+  // OpenAI's answer for an account without credit is a 429: retrying does not help.
+  if (code === 'insufficient_quota') return { message: aiFailureReason(402), action: 'topup' };
+  // Prefer the CAI error code; fall back to HTTP status. Only Sarv's own reply is
+  // read as one: `invalid_token` and `insufficient_scope` are any OAuth server's.
+  if (provider === 'sarv') switch (code) {
     case 'invalid_token':
       return {
         message: 'Your Sarv session expired. Re-authenticate in AI → Providers.',
@@ -1440,15 +1541,11 @@ function mapCaiError(
         message: 'Your Sarv wallet balance is too low to run this call. Top up in Sarv CAI.',
         action: 'topup',
       };
-    case 'rate_limit_exceeded':
-      return {
-        message: 'Sarv rate-limited this request. Retrying with back-off.',
-        action: 'backoff',
-      };
   }
-  // Fallbacks when no CAI code is present.
-  if (status === 401) return { message: 'Unauthorized — token likely expired.', action: 'retry_with_refresh' };
-  if (status === 402) return { message: 'Payment required — Sarv wallet balance too low.', action: 'topup' };
+  // No CAI code, or one that says no more than the status (`rate_limit_exceeded`).
+  // Any provider may answer them, so the words name none.
+  if (status === 401) return { message: aiFailureReason(status), action: 'retry_with_refresh' };
+  if (status === 402) return { message: aiFailureReason(status), action: 'topup' };
   if (status === 403) return { message: description || 'Forbidden', action: 'none' };
   if (status === 429) return { message: 'Rate limited — please retry shortly.', action: 'backoff' };
   if (status === 502 || status === 503 || status === 504) {
@@ -1457,7 +1554,7 @@ function mapCaiError(
     // for the whole retry window. Caller should back off further, not
     // re-authenticate or top up.
     return {
-      message: `Sarv LLM gateway unreachable (${status}) — upstream temporarily unavailable.`,
+      message: aiFailureReason(status),
       action: 'backoff',
     };
   }
@@ -1525,11 +1622,11 @@ async function callGeminiAPI(
     // it, and without it a 401/403 (bad key) or another 4xx classified as
     // `unknown` — retried as transient instead of reported as the provider's
     // (auth) or the request's (client) problem.
-    throw Object.assign(new Error(`API request failed: ${response.status} - ${error}`), { status: response.status });
+    throw Object.assign(new Error(parseErrorBody(error).description ?? `API request failed: ${response.status}`), { status: response.status });
   }
 
-  const data = await response.json();
-  return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+  const data = await readAIAnswer(response);
+  return answerText(data.candidates?.[0]?.content?.parts?.[0]?.text);
 }
 
 // ========== Generic AI Completion ==========
@@ -1642,11 +1739,21 @@ export function loadAIFeatures(): AIFeatureConfig[] {
   return DEFAULT_AI_FEATURES;
 }
 
-// Check if signature detection feature is enabled
+/**
+ * Whether the reader folds a sender's signature away ("Hide signatures in
+ * messages", Settings → Inbox). Hiding is local: it asks no AI. The stored name
+ * dates from the AI signature check, so a choice made there still counts.
+ */
 export function isSignatureDetectionEnabled(): boolean {
   const features = loadAIFeatures();
   const feature = features.find(f => f.id === 'signature-detection');
   return feature?.enabled === true;
+}
+
+/** Save {@link isSignatureDetectionEnabled}, leaving every other stored feature as it is. */
+export function saveHideSignatures(enabled: boolean): void {
+  const features = loadAIFeatures().map(f => f.id === 'signature-detection' ? { ...f, enabled } : f);
+  localStorage.setItem(AI_FEATURES_KEY, JSON.stringify(features));
 }
 
 // Hardcoded signature detection prompts (not from localStorage to ensure updates apply)
@@ -1809,24 +1916,16 @@ function confidenceLabel(confidence: unknown): string {
 /**
  * Detect signature in an email body
  * Order: 1) Check cache, 2) Try common selectors, 3) Call AI as fallback
+ *
+ * Only for a check the user starts (the reader's menu): step 3 sends the message.
+ * It answers whether or not signatures are hidden in List view, which is what
+ * `isSignatureDetectionEnabled` says.
  */
 export async function detectSignature(
   emailBody: string,
   senderEmail: string,
   emailId?: string
 ): Promise<SignatureDetectionResult> {
-  // Check if feature is enabled
-  if (!isSignatureDetectionEnabled()) {
-    return {
-      hasSignature: false,
-      htmlSelector: null,
-      sampleHtml: null,
-      signatureText: null,
-      confidence: 'low',
-      fromCache: false,
-    };
-  }
-
   // Check cache first - look for known HTML selector for this sender
   try {
     const cachedResult = await window.electronAPI.signatures.getByEmail(senderEmail);
@@ -2050,418 +2149,6 @@ export function resetCategorizationPrompts(): void {
 export function getDefaultCategorizationPrompt(): string {
   // Return a placeholder — the actual default prompt lives in the main process service
   return 'Default categorization prompt (see main process ai-categorization-service.ts)';
-}
-
-// ========== AI Search ==========
-
-export interface SearchQuery {
-  from?: string;
-  to?: string;
-  subject?: string;
-  hasAttachments?: boolean;
-  isUnread?: boolean;
-  isFlagged?: boolean;
-  dateFrom?: number;  // Unix timestamp
-  dateTo?: number;    // Unix timestamp
-  textQuery?: string; // Free text search
-  labels?: string[];  // Folder/label filters
-  /**
-   * `tag:` operator — arbitrary tag names that must ALL be present.
-   *
-   * Distinct from `labels`, which means a FOLDER. This is how a tag an
-   * extension applied (`vip`, `receipt`, `subscription`) becomes findable:
-   * those never reach IMAP and never become a folder or an AI category, so
-   * `tag:` is their only search surface.
-   */
-  tags?: string[];
-  folderId?: string;  // Restrict search to specific folder
-  aiCategory?: string; // Restrict search to AI category (reminders, needs_response, waiting_reply, meeting, invoice)
-  noCategory?: boolean; // Only mail with NO AI category (unlabelled)
-  doesntHave?: string; // Exclude emails containing these words
-  sizeMin?: number;    // Minimum size in bytes
-  sizeMax?: number;    // Maximum size in bytes
-  cc?: string;         // CC address filter
-}
-
-export interface AISearchResult {
-  query: SearchQuery;
-  interpretation: string;  // Human-readable explanation of the parsed query
-  confidence: number;
-}
-
-const AI_SEARCH_SYSTEM_PROMPT = `You are a search query parser for an email client. Convert natural language queries into structured search parameters.
-
-Output a JSON object with these fields:
-- from: Email address or name to match sender (partial match)
-- to: Email address or name to match recipient (partial match)
-- subject: Subject line keywords (partial match)
-- hasAttachments: true/false - filter emails with attachments
-- isUnread: true/false - filter unread emails
-- isFlagged: true/false - filter starred/flagged emails
-- dateFrom: Unix timestamp for start date (use current time for relative dates)
-- dateTo: Unix timestamp for end date
-- textQuery: Any remaining keywords to search in email body
-- labels: Array of folder names like ["INBOX", "Sent", "Drafts"]
-
-Date parsing examples:
-- "last week" = 7 days ago to now
-- "in January" = Jan 1 to Jan 31 of current year
-- "yesterday" = yesterday 00:00 to today 00:00
-- "this month" = first day of current month to now
-
-Also include:
-- interpretation: A human-readable explanation of what the search will find
-- confidence: 0.0 to 1.0 indicating how confident you are in the parsing
-
-Current timestamp for reference: {{TIMESTAMP}}
-Current date: {{DATE}}
-
-Return ONLY valid JSON, no other text.`;
-
-/**
- * Try to parse simple search queries without AI (fast path)
- * Returns null if query needs AI parsing
- */
-/**
- * `in:` doubles as a STATE operator (in:unread/in:read/in:starred) and a
- * LOCATION operator (in:inbox/in:sent/in:<label>). Route the state words to the
- * real filter fields the SQL layer reads (isUnread/isFlagged); everything else
- * stays a folder/label token. Shared by the single- and combined-operator parsers.
- */
-function mapLocationOrStateToken(value: string): { query: SearchQuery; interpretation: string } {
-  const v = value.toLowerCase();
-  if (v === 'unread') return { query: { isUnread: true }, interpretation: 'Showing unread emails' };
-  if (v === 'read') return { query: { isUnread: false }, interpretation: 'Showing read emails' };
-  if (v === 'starred' || v === 'flagged') return { query: { isFlagged: true }, interpretation: 'Showing starred emails' };
-  return { query: { labels: [value] }, interpretation: `In folder/label: ${value}` };
-}
-
-function parseSimpleQuery(query: string): AISearchResult | null {
-  const trimmed = query.trim().toLowerCase();
-
-  // Patterns for simple operator-based queries
-  const simplePatterns = {
-    isUnread: /^is:unread$/i,
-    isRead: /^is:read$/i,
-    isStarred: /^is:starred$/i,
-    isFlagged: /^is:flagged$/i,
-    hasAttachment: /^has:attachment$/i,
-    from: /^from:(\S+)$/i,
-    to: /^to:(\S+)$/i,
-    subject: /^subject:(?:"([^"]+)"|(\S+))$/i,
-    label: /^(?:label:|in:)(\S+)$/i,
-  };
-
-  // Check for single simple operators
-  if (simplePatterns.isUnread.test(trimmed)) {
-    return {
-      query: { isUnread: true },
-      interpretation: 'Showing unread emails',
-      confidence: 1.0,
-    };
-  }
-
-  if (simplePatterns.isRead.test(trimmed)) {
-    return {
-      query: { isUnread: false },
-      interpretation: 'Showing read emails',
-      confidence: 1.0,
-    };
-  }
-
-  if (simplePatterns.isStarred.test(trimmed) || simplePatterns.isFlagged.test(trimmed)) {
-    return {
-      query: { isFlagged: true },
-      interpretation: 'Showing starred emails',
-      confidence: 1.0,
-    };
-  }
-
-  if (simplePatterns.hasAttachment.test(trimmed)) {
-    return {
-      query: { hasAttachments: true },
-      interpretation: 'Showing emails with attachments',
-      confidence: 1.0,
-    };
-  }
-
-  // Check for from: operator
-  const fromMatch = trimmed.match(simplePatterns.from);
-  if (fromMatch) {
-    return {
-      query: { from: fromMatch[1] },
-      interpretation: `Emails from: ${fromMatch[1]}`,
-      confidence: 1.0,
-    };
-  }
-
-  // Check for to: operator
-  const toMatch = trimmed.match(simplePatterns.to);
-  if (toMatch) {
-    return {
-      query: { to: toMatch[1] },
-      interpretation: `Emails to: ${toMatch[1]}`,
-      confidence: 1.0,
-    };
-  }
-
-  // Check for subject: operator
-  const subjectMatch = trimmed.match(simplePatterns.subject);
-  if (subjectMatch) {
-    const subject = subjectMatch[1] || subjectMatch[2];
-    return {
-      query: { subject },
-      interpretation: `Subject contains: ${subject}`,
-      confidence: 1.0,
-    };
-  }
-
-  // Check for label:/in: operator. `in:` doubles as a STATE operator
-  // (in:unread / in:read / in:starred) and a LOCATION operator (in:inbox,
-  // in:sent, in:spam…). Route the state words to the real filter fields the SQL
-  // layer actually reads (isUnread / isFlagged) — a bare `labels` value is
-  // silently ignored downstream, which is why `in:unread` returned everything.
-  const labelMatch = trimmed.match(simplePatterns.label);
-  if (labelMatch) {
-    const q = mapLocationOrStateToken(labelMatch[1]);
-    return {
-      query: q.query,
-      interpretation: q.interpretation,
-      confidence: 1.0,
-    };
-  }
-
-  // Handle combined simple operators (e.g., "is:unread from:john")
-  const combinedResult = parseCombinedSimpleQuery(query);
-  if (combinedResult) {
-    return combinedResult;
-  }
-
-  // Query needs AI parsing
-  return null;
-}
-
-/**
- * Parse combined simple operators like "is:unread from:john has:attachment"
- */
-function parseCombinedSimpleQuery(query: string): AISearchResult | null {
-  const searchQuery: SearchQuery = {};
-  const interpretations: string[] = [];
-  let hasOnlySimpleOperators = true;
-
-  // Extract quoted operators (subject:"hello world") from the RAW string
-  // FIRST — the whitespace split below would otherwise leave dangling
-  // fragments ('world"') that pollute textQuery.
-  let remainder = query.trim();
-  remainder = remainder.replace(/(^|\s)subject:"([^"]+)"(?=\s|$)/gi, (_m, _lead, value: string) => {
-    searchQuery.subject = value;
-    interpretations.push(`subject: ${value}`);
-    return ' ';
-  });
-
-  const parts = remainder.trim().split(/\s+/).filter(Boolean);
-
-  for (const part of parts) {
-    const lower = part.toLowerCase();
-
-    if (lower === 'is:unread') {
-      searchQuery.isUnread = true;
-      interpretations.push('unread');
-    } else if (lower === 'is:read') {
-      searchQuery.isUnread = false;
-      interpretations.push('read');
-    } else if (lower === 'is:starred' || lower === 'is:flagged') {
-      searchQuery.isFlagged = true;
-      interpretations.push('starred');
-    } else if (lower === 'has:attachment') {
-      searchQuery.hasAttachments = true;
-      interpretations.push('with attachments');
-    } else if (lower === 'is:unlabelled' || lower === 'is:unlabeled' || lower === 'is:uncategorized' || lower === 'has:no-label') {
-      searchQuery.noCategory = true;
-      interpretations.push('unlabelled');
-    } else if (lower.startsWith('from:')) {
-      searchQuery.from = part.substring(5);
-      interpretations.push(`from ${searchQuery.from}`);
-    } else if (lower.startsWith('to:')) {
-      searchQuery.to = part.substring(3);
-      interpretations.push(`to ${searchQuery.to}`);
-    } else if (lower.startsWith('subject:')) {
-      // Handle quoted subject
-      const subjectPart = part.substring(8);
-      if (subjectPart.startsWith('"')) {
-        // Find the closing quote in the remaining query
-        const restOfQuery = query.substring(query.indexOf(part) + 8);
-        const match = restOfQuery.match(/^"([^"]+)"/);
-        if (match) {
-          searchQuery.subject = match[1];
-          interpretations.push(`subject: ${match[1]}`);
-        } else {
-          hasOnlySimpleOperators = false;
-          break;
-        }
-      } else {
-        searchQuery.subject = subjectPart;
-        interpretations.push(`subject: ${subjectPart}`);
-      }
-    } else if (lower.startsWith('tag:')) {
-      // Case is taken from the RAW part, never from `lower`: tag matching is a
-      // literal `instr` on the stored string, so lowercasing here would make
-      // `tag:Work/Clients` (a Gmail label, stored with its case) unfindable.
-      const tag = part.substring(4);
-      if (tag) {
-        searchQuery.tags = searchQuery.tags || [];
-        searchQuery.tags.push(tag);
-        interpretations.push(`tagged ${tag}`);
-      }
-    } else if (lower.startsWith('label:') || lower.startsWith('in:')) {
-      const label = (lower.startsWith('label:') ? part.substring(6) : part.substring(3)).toLowerCase();
-      // Route state words (in:unread/in:read/in:starred) to real filter fields;
-      // otherwise treat as a folder/label token.
-      if (label === 'unread') { searchQuery.isUnread = true; interpretations.push('unread'); }
-      else if (label === 'read') { searchQuery.isUnread = false; interpretations.push('read'); }
-      else if (label === 'starred' || label === 'flagged') { searchQuery.isFlagged = true; interpretations.push('starred'); }
-      else {
-        searchQuery.labels = searchQuery.labels || [];
-        searchQuery.labels.push(label);
-        interpretations.push(`in ${label}`);
-      }
-    } else if (lower.startsWith('larger:') || lower.startsWith('smaller:')) {
-      const isLarger = lower.startsWith('larger:');
-      const sizeStr = part.substring(isLarger ? 7 : 8);
-      const sizeMatch = sizeStr.match(/^(\d+)([mk]?)$/i);
-      if (sizeMatch) {
-        let bytes = parseInt(sizeMatch[1]);
-        const unit = sizeMatch[2]?.toLowerCase();
-        if (unit === 'm') bytes *= 1024 * 1024;
-        else if (unit === 'k') bytes *= 1024;
-        if (isLarger) {
-          (searchQuery as any).sizeMin = bytes;
-          interpretations.push(`larger than ${sizeStr}`);
-        } else {
-          (searchQuery as any).sizeMax = bytes;
-          interpretations.push(`smaller than ${sizeStr}`);
-        }
-      } else {
-        hasOnlySimpleOperators = false;
-        break;
-      }
-    } else if (lower.startsWith('-') && lower.length > 1) {
-      // Negated term: -word
-      const negWord = part.substring(1);
-      (searchQuery as any).doesntHave = (searchQuery as any).doesntHave
-        ? `${(searchQuery as any).doesntHave} ${negWord}`
-        : negWord;
-      interpretations.push(`excluding "${negWord}"`);
-    } else {
-      // Not a simple operator - might be plain text or complex query
-      // If it looks like a search term without operator, treat as text
-      if (!part.includes(':')) {
-        searchQuery.textQuery = searchQuery.textQuery
-          ? `${searchQuery.textQuery} ${part}`
-          : part;
-        interpretations.push(`"${part}"`);
-      } else {
-        // Unknown operator - need AI
-        hasOnlySimpleOperators = false;
-        break;
-      }
-    }
-  }
-
-  if (hasOnlySimpleOperators && Object.keys(searchQuery).length > 0) {
-    return {
-      query: searchQuery,
-      interpretation: `Showing emails: ${interpretations.join(', ')}`,
-      confidence: 1.0,
-    };
-  }
-
-  return null;
-}
-
-/**
- * Convert natural language search query to structured SearchQuery using AI
- */
-export async function parseSearchQuery(query: string): Promise<AISearchResult> {
-  // Try fast path first - parse simple queries without AI
-  const simpleResult = parseSimpleQuery(query);
-  if (simpleResult) {
-    searchLog.info('fast path: parsed a simple query without AI');
-    return simpleResult;
-  }
-
-  const provider = getDefaultProvider();
-  if (!provider) {
-    // Fall back to treating the whole query as text search
-    return {
-      query: { textQuery: query },
-      interpretation: 'Searching for: ' + query,
-      confidence: 0.5,
-    };
-  }
-
-  // The query is what the user typed: its size, never its words.
-  searchLog.info(`parsing a query with AI (queryChars=${query.length})`);
-  const now = Math.floor(Date.now() / 1000);
-  const currentDate = new Date().toISOString().split('T')[0];
-
-  const systemPrompt = AI_SEARCH_SYSTEM_PROMPT
-    .replace('{{TIMESTAMP}}', now.toString())
-    .replace('{{DATE}}', currentDate);
-
-  const userMessage = `Parse this search query: "${query}"`;
-
-  try {
-    let responseText: string;
-    if (provider.type === 'gemini') {
-      responseText = await callGeminiAPI(provider, systemPrompt, userMessage);
-    } else {
-      responseText = await callOpenAICompatibleAPI(provider, systemPrompt, userMessage);
-    }
-
-    // Clean and parse response
-    const parsed: any = parseLLMJson(responseText);
-
-    // Build SearchQuery from parsed response
-    const searchQuery: SearchQuery = {};
-
-    if (parsed.from) searchQuery.from = parsed.from;
-    if (parsed.to) searchQuery.to = parsed.to;
-    if (parsed.subject) searchQuery.subject = parsed.subject;
-    if (parsed.hasAttachments !== undefined) searchQuery.hasAttachments = parsed.hasAttachments;
-    if (parsed.isUnread !== undefined) searchQuery.isUnread = parsed.isUnread;
-    if (parsed.isFlagged !== undefined) searchQuery.isFlagged = parsed.isFlagged;
-    if (parsed.dateFrom) searchQuery.dateFrom = parsed.dateFrom;
-    if (parsed.dateTo) searchQuery.dateTo = parsed.dateTo;
-    if (parsed.textQuery) searchQuery.textQuery = parsed.textQuery;
-    if (parsed.labels) searchQuery.labels = parsed.labels;
-
-    // Which fields the model filled is logged once, by the search store
-    // (`parsed query fields=…`), for this path and the fast one alike.
-    return {
-      query: searchQuery,
-      interpretation: parsed.interpretation || 'Searching for: ' + query,
-      confidence: parsed.confidence || 0.7,
-    };
-  } catch (error) {
-    searchLog.warn('AI could not parse the query, searching the text as typed', errorDiagnostic(error));
-    // Fall back to text search
-    return {
-      query: { textQuery: query },
-      interpretation: 'Searching for: ' + query,
-      confidence: 0.3,
-    };
-  }
-}
-
-/**
- * Check if AI search feature is enabled
- */
-export function isAISearchEnabled(): boolean {
-  const features = loadAIFeatures();
-  const feature = features.find(f => f.id === 'ai-search');
-  // Default to enabled if no feature config exists
-  return feature?.enabled !== false;
 }
 
 // ========== Thread Summaries (FALLBACK - an extension is preferred) ==========

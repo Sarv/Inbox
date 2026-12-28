@@ -34,6 +34,9 @@ export interface PgpOpenKeys {
 /** openpgp.js does not export this type by name. */
 type VerificationResult = openpgp.VerifyMessageResult['signatures'][number];
 
+/** Stands where the ID of a hidden recipient's key would be. */
+const HIDDEN_KEY_ID = '0000000000000000';
+
 const NO_SIGNATURE: PgpSignatureResult = { status: 'none' };
 
 // ── Opening received mail ────────────────────────────────────────────────────
@@ -94,12 +97,17 @@ async function decryptMessage(
   message: openpgp.Message<Uint8Array | string>,
   keys: PgpOpenKeys,
 ): Promise<{ data: Uint8Array; signatures: VerificationResult[] }> {
-  const recipientIds = message.getEncryptionKeyIDs().map((keyId) => keyId.toHex());
+  const recipientIds = message.getEncryptionKeyIDs();
   const holds = (candidates: readonly openpgp.PrivateKey[]) =>
-    candidates.some((key) => recipientIds.some((id) => key.getKeys().some((sub) => sub.getKeyID().toHex() === id)));
-  if (!holds(keys.decryptionKeys)) {
+    candidates.some((key) => recipientIds.some((id) => key.getKeys().some((sub) => sub.getKeyID().equals(id))));
+  // A recipient whose key ID is left out (someone in Bcc): it may be any key we
+  // hold. Those unlocked are tried; with none of them right it may be a locked
+  // one, whatever the reason was that they did not open it.
+  const forAnyKey = recipientIds.some((id) => id.toHex() === HIDDEN_KEY_ID) && !holds(keys.decryptionKeys);
+  const locked = keys.lockedKeys ?? [];
+  if (!holds(keys.decryptionKeys) && !(forAnyKey && keys.decryptionKeys.length > 0)) {
     // Decided from the recipient key IDs alone, before the cipher runs.
-    throw new PgpOpenError(holds(keys.lockedKeys ?? []) ? 'locked' : 'no-key');
+    throw new PgpOpenError(holds(locked) || (forAnyKey && locked.length > 0) ? 'locked' : 'no-key');
   }
   try {
     const result = await openpgp.decrypt({
@@ -112,7 +120,7 @@ async function decryptMessage(
   } catch {
     // "Session key decryption failed", "Modification detected", an unsupported
     // cipher: one error, and none of the library's words in it.
-    throw new PgpOpenError('bad-data');
+    throw new PgpOpenError(forAnyKey && locked.length > 0 ? 'locked' : 'bad-data');
   }
 }
 
@@ -224,6 +232,8 @@ async function evaluateOne(
 export interface EncryptOptions {
   /** Every recipient's key AND the sender's own, so the Sent copy stays readable. */
   encryptionKeys: openpgp.Key[];
+  /** Keys of recipients nobody else may learn of (Bcc): the message can be opened with them, and does not name them. */
+  hiddenKeys?: openpgp.Key[];
   signingKeys?: openpgp.PrivateKey[];
 }
 
@@ -242,12 +252,7 @@ export function withHeader(raw: Buffer, name: string, value: string): Buffer {
 /** Turn a built message into an RFC 3156 multipart/encrypted one. */
 export async function encryptOutgoingMime(raw: Buffer, options: EncryptOptions): Promise<Buffer> {
   const { outer, inner } = splitForWrapping(raw);
-  const armored = await openpgp.encrypt({
-    message: await openpgp.createMessage({ binary: new Uint8Array(inner) }),
-    encryptionKeys: options.encryptionKeys,
-    signingKeys: options.signingKeys?.length ? options.signingKeys : undefined,
-    format: 'armored',
-  });
+  const armored = await encryptFor(inner, options);
   // Only strings this function made go in; the switches keep it that way.
   const wrapper = new MimeNode('multipart/encrypted; protocol="application/pgp-encrypted"', { ...NO_EXTERNAL_CONTENT });
   wrapper
@@ -260,8 +265,30 @@ export async function encryptOutgoingMime(raw: Buffer, options: EncryptOptions):
     .setHeader('Content-Description', 'OpenPGP encrypted message')
     .setHeader('Content-Disposition', 'inline; filename="encrypted.asc"')
     .setHeader('Content-Transfer-Encoding', '7bit')
-    .setContent(toCanonicalCrlf(Buffer.from(armored as string, 'utf8')).toString('utf8'));
+    .setContent(toCanonicalCrlf(Buffer.from(armored, 'utf8')).toString('utf8'));
   return joinWrapped(outer, await buildNode(wrapper));
+}
+
+/**
+ * Encrypt to every key, armored. A message lists the ID of each key that opens
+ * it, readable to everybody who gets it, so a Bcc recipient was found out by a
+ * look at a key server. Theirs are written without an ID (RFC 9580 5.1, what
+ * GnuPG calls a hidden recipient), after the named ones, so everyone else's
+ * program finds its own key first.
+ */
+async function encryptFor(plain: Buffer, { encryptionKeys, hiddenKeys = [], signingKeys }: EncryptOptions): Promise<string> {
+  const message = await openpgp.createMessage({ binary: new Uint8Array(plain) });
+  const signing = signingKeys?.length ? signingKeys : undefined;
+  if (hiddenKeys.length === 0) return (await openpgp.encrypt({ message, encryptionKeys, signingKeys: signing, format: 'armored' })) as string;
+  const sessionKey = await openpgp.generateSessionKey({ encryptionKeys: [...encryptionKeys, ...hiddenKeys] });
+  const [sealed, forHidden] = await Promise.all([
+    openpgp.encrypt({ message, encryptionKeys, signingKeys: signing, sessionKey, format: 'object' }),
+    openpgp.encryptSessionKey({ ...sessionKey, encryptionKeys: hiddenKeys, wildcard: true, format: 'object' }),
+  ]);
+  // The encrypted text is the last packet; every key that opens it goes before.
+  const { packets } = sealed as openpgp.Message<Uint8Array>;
+  packets.splice(packets.length - 1, 0, ...(forHidden as openpgp.Message<Uint8Array>).packets);
+  return (sealed as openpgp.Message<Uint8Array>).armor();
 }
 
 /** Turn a built message into an RFC 3156 multipart/signed one. */

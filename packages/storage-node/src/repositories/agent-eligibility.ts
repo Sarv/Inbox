@@ -15,7 +15,10 @@
  * query, use these instead.
  */
 
+import { GMAIL_NON_AUTHORITATIVE_CATEGORY_SLUGS, type ConversationFolders } from '@sarvinbox/core';
+
 import { areBodyLengthsReady, fastHasBodyExpression, legacyHasBodyExpression } from './body-metrics';
+import { conversationFoldersIn, ownFoldersExclusion } from './thread-sql';
 
 /** Qualify a column with an optional table alias (`e.tags` vs `tags`). */
 const col = (alias: string, name: string): string => (alias ? `${alias}.${name}` : name);
@@ -74,29 +77,44 @@ export const AGENT_EXCLUDED_TAGS = [
   ...EXCLUDED_FOLDER_TAGS,
 ] as const;
 
+const noneOf = (tags: readonly string[], alias: string, folders?: ConversationFolders): string =>
+  `${tags.map((tag) => `instr(${col(alias, 'tags')}, '${tag}') = 0`).join(' AND ')} ${ownFoldersExclusion(col(alias, 'tags'), folders)}`.trim();
+
 /**
  * True when the email is in none of the never-categorized folders. Read state
  * is deliberately NOT considered: callers that page over a category view need
  * read mail too, and add their own `|read|` test when they want unread only.
+ *
+ * `folders`, here and below, is this account's (`conversationFoldersIn(db)`): its
+ * own Trash, Spam, Drafts and Sent count as well, whatever they are called
+ * (`Papierkorb`, `INBOX.Trash`). Without it only the standard names do.
  */
-export function notInExcludedFolderClause(alias = ''): string {
-  return EXCLUDED_FOLDER_TAGS
-    .map((tag) => `instr(${col(alias, 'tags')}, '${tag}') = 0`)
-    .join(' AND ');
+export function notInExcludedFolderClause(alias = '', folders?: ConversationFolders): string {
+  return noneOf(EXCLUDED_FOLDER_TAGS, alias, folders);
 }
 
 /** True when the email carries none of the disqualifying tags. */
-export function notExcludedByTagsClause(alias = ''): string {
-  return AGENT_EXCLUDED_TAGS
-    .map((tag) => `instr(${col(alias, 'tags')}, '${tag}') = 0`)
-    .join(' AND ');
+export function notExcludedByTagsClause(alias = '', folders?: ConversationFolders): string {
+  return noneOf(AGENT_EXCLUDED_TAGS, alias, folders);
 }
 
 /** True when the email carries any of the disqualifying tags. */
-export function excludedByTagsClause(alias = ''): string {
-  return AGENT_EXCLUDED_TAGS
-    .map((tag) => `instr(${col(alias, 'tags')}, '${tag}') > 0`)
-    .join(' OR ');
+export function excludedByTagsClause(alias = '', folders?: ConversationFolders): string {
+  return `NOT (${notExcludedByTagsClause(alias, folders)})`;
+}
+
+/**
+ * No category the user set, and none the mail server decided: the AI never sorts
+ * such mail again, so it is not waiting for the AI either. The same policy as the
+ * write-time check in ai-repository, cached Gmail metadata from before it included.
+ */
+export function automaticCategoryClause(alias = ''): string {
+  const server = col(alias, 'server_categories');
+  return `${col(alias, 'manual_categories')} IS NULL AND ${col(alias, 'gmail_categories_pending')} = 0
+  AND (${server} IS NULL OR ${server} = '[]' OR (${col(alias, 'gmail_important')} IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM json_each(CASE WHEN json_valid(${server}) THEN ${server} ELSE '[]' END)
+    WHERE value NOT IN (${GMAIL_NON_AUTHORITATIVE_CATEGORY_SLUGS.map((slug) => `'${slug}'`).join(',')})
+  )))`;
 }
 
 /**
@@ -157,6 +175,8 @@ export interface EligibilityOptions {
    * `areBodyLengthsReady(db)`, never a literal `true`.
    */
   bodyLengthsReady?: boolean;
+  /** The account's own folders, see {@link notInExcludedFolderClause}. */
+  folders?: ConversationFolders;
 }
 
 /**
@@ -195,7 +215,23 @@ export function agentEligibleClause(alias = '', options: EligibilityOptions = {}
     `${col(alias, 'agent_status')} = 'pending'`,
     `${col(alias, 'extraction_status')} = 'done'`,
     options.recentWindow === true && recentWindowClause(alias),
-    notExcludedByTagsClause(alias),
+    notExcludedByTagsClause(alias, options.folders),
+    // Last, always — see eligibilityTerms.
+    hasBodyClause(alias, options.bodyLengthsReady),
+  ]);
+}
+
+/**
+ * What a "Process More" run takes: a body, no answer from the AI yet, and nothing
+ * that settles the category already. Counted and selected with this one clause;
+ * mail with a category of the user's own used to be counted, and never taken, so it
+ * stayed "pending" for ever.
+ */
+export function bulkEligibleClause(alias = '', options: Omit<EligibilityOptions, 'recentWindow'> = {}): string {
+  return eligibilityTerms([
+    `${col(alias, 'ai_processed_at')} IS NULL`,
+    automaticCategoryClause(alias),
+    notExcludedByTagsClause(alias, options.folders),
     // Last, always — see eligibilityTerms.
     hasBodyClause(alias, options.bodyLengthsReady),
   ]);
@@ -219,7 +255,7 @@ export function agentEligibleClause(alias = '', options: EligibilityOptions = {}
 export function agentStuckClause(alias = '', options: EligibilityOptions = {}): string {
   return [
     `${col(alias, 'agent_status')} = 'pending'`,
-    `(${excludedByTagsClause(alias)} OR ${missingBodyClause(alias, options.bodyLengthsReady)})`,
+    `(${excludedByTagsClause(alias, options.folders)} OR ${missingBodyClause(alias, options.bodyLengthsReady)})`,
   ].join('\n        AND ');
 }
 
@@ -258,13 +294,43 @@ export function extractionStuckClause(alias = '', options: EligibilityOptions = 
   ].join('\n        AND ');
 }
 
+/**
+ * Mail the AI gave a verdict on. `ai_processed_at` alone is not that: it is also stamped on
+ * mail that was closed because the AI is off, a filter skips it, or no answer ever came. The
+ * background pipeline records its verdict in `ai_categories`, a "Process More" run in `ai_reasoning`.
+ */
+export const AI_VERDICT_CLAUSE = '(ai_processed_at IS NOT NULL AND (ai_categories IS NOT NULL OR ai_reasoning IS NOT NULL))';
+
+type CountingDb = { prepare: (sql: string) => { get: (...params: unknown[]) => unknown } };
+const verdictCounts = new WeakMap<object, { state: string; count: number }>();
+
+/**
+ * How many emails the AI gave a verdict on ({@link AI_VERDICT_CLAUSE}). No index covers it,
+ * so it reads the whole table, and the AI dashboard asks for it in several places every 30
+ * seconds: counted again only once something in the database has changed, by this connection
+ * or another.
+ */
+export function aiVerdictCount(db: CountingDb): number {
+  const own = (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+  const others = (db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version;
+  const state = `${own}:${others}`;
+  const held = verdictCounts.get(db);
+  if (held?.state === state) return held.count;
+  const count = (db.prepare(`SELECT COUNT(*) AS n FROM emails WHERE ${AI_VERDICT_CLAUSE}`).get() as { n: number }).n;
+  verdictCounts.set(db, { state, count });
+  return count;
+}
+
 /** Every count the AI dashboard's "processing breakdown" panel shows. */
 export interface ProcessingBreakdown {
   total: number;
   withBody: number;
   noBody: number;
   readSkipped: number;
+  /** The AI gave a verdict ({@link AI_VERDICT_CLAUSE}). */
   aiProcessed: number;
+  /** Closed without one: the AI was off, the mail was skipped, or no answer came. */
+  closedWithoutAI: number;
   eligibleNow: number;
   unreadWithBody: number;
   unreadNoBody: number;
@@ -308,7 +374,7 @@ export interface ProcessingBreakdown {
  * @param db an open, migrated database
  */
 export function processingBreakdown(
-  db: { prepare: (sql: string) => { get: (...params: unknown[]) => unknown } },
+  db: CountingDb,
   options: { recentWindow?: number } = {},
 ): ProcessingBreakdown {
   const get = (sql: string): number => ((db.prepare(sql).get() as { n: number })?.n || 0);
@@ -324,31 +390,33 @@ export function processingBreakdown(
   // has NULL lengths, and reading a NULL as "no body" would make the breakdown
   // claim the entire mailbox is unprocessable.
   const ready = areBodyLengthsReady(db as never);
+  const aiProcessed = aiVerdictCount(db);
+  const folders = conversationFoldersIn(db as never);
 
   return {
     total: get(`SELECT COUNT(*) AS n FROM emails`),
     withBody: get(`SELECT COUNT(*) AS n FROM emails WHERE ${hasBodyClause('', ready)}`),
     noBody: get(`SELECT COUNT(*) AS n FROM emails WHERE ${missingBodyClause('', ready)}`),
     readSkipped: get(`SELECT COUNT(*) AS n FROM emails WHERE instr(tags,'|read|') > 0`),
-    aiProcessed: get(`SELECT COUNT(*) AS n FROM emails WHERE ai_processed_at IS NOT NULL`),
+    aiProcessed,
+    // Every closed email (an index answers that) that has no verdict.
+    closedWithoutAI: get('SELECT COUNT(*) AS n FROM emails WHERE ai_processed_at IS NOT NULL') - aiProcessed,
     // Bulk-run eligibility: what "Process More" could take on. Keyed on
     // ai_processed_at rather than agent_status — this asks "never AI-processed",
     // not "queued for the background poll".
     eligibleNow: get(`
       SELECT COUNT(*) AS n FROM emails
-      WHERE ai_processed_at IS NULL
-        AND ${hasBodyClause('', ready)}
-        AND ${notExcludedByTagsClause()}
+      WHERE ${bulkEligibleClause('', { bodyLengthsReady: ready, folders })}
     `),
     unreadWithBody: get(`
       SELECT COUNT(*) AS n FROM emails
       WHERE ${hasBodyClause('', ready)}
-        AND ${notExcludedByTagsClause()}
+        AND ${notExcludedByTagsClause('', folders)}
     `),
     unreadNoBody: get(`
       SELECT COUNT(*) AS n FROM emails
       WHERE ${missingBodyClause('', ready)}
-        AND ${notExcludedByTagsClause()}
+        AND ${notExcludedByTagsClause('', folders)}
     `),
     // The agent pipeline's own backlog, measured with the SAME clause its
     // worker selects on — including the recent-window cap, so the number
@@ -358,12 +426,12 @@ export function processingBreakdown(
     agentPending: recentWindow > 0
       ? getWith(
         `SELECT COUNT(*) AS n FROM emails e
-         WHERE ${agentEligibleClause('e', { recentWindow: true, bodyLengthsReady: ready })}`,
+         WHERE ${agentEligibleClause('e', { recentWindow: true, bodyLengthsReady: ready, folders })}`,
         [recentWindow],
       )
       : get(`
         SELECT COUNT(*) AS n FROM emails e
-        WHERE ${agentEligibleClause('e', { bodyLengthsReady: ready })}
+        WHERE ${agentEligibleClause('e', { bodyLengthsReady: ready, folders })}
       `),
     agentDone: get(`SELECT COUNT(*) AS n FROM emails WHERE agent_status = 'done'`),
     // Union, not sum: an email owed work by BOTH pipelines is one pending
@@ -373,16 +441,16 @@ export function processingBreakdown(
       ? getWith(
         `SELECT COUNT(*) AS n FROM emails e
          WHERE (
-             (e.ai_processed_at IS NULL AND ${hasBodyClause('e', ready)} AND ${notExcludedByTagsClause('e')})
-             OR ${agentEligibleClause('e', { recentWindow: true, bodyLengthsReady: ready })}
+             (${bulkEligibleClause('e', { bodyLengthsReady: ready, folders })})
+             OR ${agentEligibleClause('e', { recentWindow: true, bodyLengthsReady: ready, folders })}
          )`,
         [recentWindow],
       )
       : get(`
         SELECT COUNT(*) AS n FROM emails e
         WHERE (
-            (e.ai_processed_at IS NULL AND ${hasBodyClause('e', ready)} AND ${notExcludedByTagsClause('e')})
-            OR ${agentEligibleClause('e', { bodyLengthsReady: ready })}
+            (${bulkEligibleClause('e', { bodyLengthsReady: ready, folders })})
+            OR ${agentEligibleClause('e', { bodyLengthsReady: ready, folders })}
         )
       `),
   };

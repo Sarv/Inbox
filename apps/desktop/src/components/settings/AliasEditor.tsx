@@ -1,6 +1,7 @@
 import { Plus, X } from 'lucide-react';
 import { useState } from 'react';
 
+import { useUnsavedText } from '../../hooks/useUnsavedText';
 import { addAlias, aliasesOf } from '../../store/identities';
 import { Tooltip } from '../Tooltip';
 
@@ -13,6 +14,9 @@ interface AliasEditorProps {
   onChange: (aliases: string[]) => void;
 }
 
+/** The last line of a dialog that scrolls: an error under it was cut off at the edge. */
+const intoView = (line: HTMLElement | null): void => { line?.scrollIntoView?.({ block: 'nearest' }); };
+
 /**
  * Manage an account's send-as aliases: the primary address is pinned and shown
  * first, extra aliases are listed with a remove control, and a validated input
@@ -23,6 +27,7 @@ export function AliasEditor({ accountEmail, identities, onChange }: AliasEditorP
   const aliases = aliasesOf(accountEmail, identities);
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
+  useUnsavedText(!!draft.trim());
 
   const commitAdd = () => {
     const result = addAlias(accountEmail, aliases, draft);
@@ -57,10 +62,10 @@ export function AliasEditor({ accountEmail, identities, onChange }: AliasEditorP
         {aliases.map((alias) => (
           <li key={alias} className="flex items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-sm">
             <span className="truncate">{alias}</span>
-            <Tooltip content="Remove alias" delayMs={40}>
+            <Tooltip content="Remove send-as address" delayMs={40}>
               <button
                 type="button"
-                aria-label={`Remove alias ${alias}`}
+                aria-label={`Remove send-as address ${alias}`}
                 onClick={() => removeAlias(alias)}
                 className="p-1 rounded text-muted-foreground hover:text-destructive hover:bg-destructive/10 shrink-0"
               >
@@ -78,17 +83,17 @@ export function AliasEditor({ accountEmail, identities, onChange }: AliasEditorP
             value={draft}
             onChange={(e) => { setDraft(e.target.value); if (error) setError(null); }}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitAdd(); } }}
-            placeholder="alias@example.com"
+            placeholder="name@example.com"
             aria-label="New send-as address"
             aria-invalid={!!error}
             className="w-full px-3 py-2 bg-background border border-input rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-ring"
           />
-          {error && <p className="text-xs text-destructive mt-1">{error}</p>}
+          {error && <p key={error} ref={intoView} role="alert" className="text-xs text-destructive mt-1">{error}</p>}
         </div>
-        <Tooltip content="Add alias" delayMs={40}>
+        <Tooltip content="Add send-as address" delayMs={40}>
           <button
             type="button"
-            aria-label="Add alias"
+            aria-label="Add send-as address"
             onClick={commitAdd}
             className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors shrink-0"
           >

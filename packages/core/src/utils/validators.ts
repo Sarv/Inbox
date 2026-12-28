@@ -31,10 +31,17 @@ export function isValidEmail(email: string): boolean {
  * just for carrying a display name. Falls back to the trimmed input if the parser
  * can't extract an address (so a genuinely malformed token still reaches
  * `isValidEmail`, which then rejects it).
+ *
+ * An address in brackets at the end is the answer whatever stands before it: the
+ * parser gives up on an unquoted dot or bracket in a name (`J. Doe <j@x.com>`),
+ * and reads `Jane @ Acme <j@x.com>` as the address "Jane@Acme".
  */
 export function extractEmailAddress(recipient: string): string {
-  const [first] = parseAddresses(recipient);
-  return (first ?? recipient ?? '').trim();
+  const text = (recipient ?? '').trim();
+  const bracketed = text.endsWith('>') ? text.slice(text.lastIndexOf('<') + 1, -1).trim() : '';
+  if (isValidEmail(bracketed)) return bracketed;
+  const [first] = parseAddresses(text);
+  return (first ?? text).trim();
 }
 
 /**
@@ -95,6 +102,18 @@ export function normalizeSubject(subject: string): string {
     s = s.replace(prefixRe, '');
   }
   return s.trim().toLowerCase();
+}
+
+/** The prefixes of {@link normalizeSubject} that mail programs write on mail that is passed on. */
+const FORWARD_PREFIX = /^(?:fwd?|wg|rv|tr|enc|doorst)\s*:/i;
+
+/**
+ * Whether the subject says that this mail passes another one on: "Fwd: Offer", not
+ * "Re: Fwd: Offer", which answers it. Somebody the user only passed mail on to is not
+ * somebody they write with.
+ */
+export function isForwardSubject(subject: string | null | undefined): boolean {
+  return FORWARD_PREFIX.test((subject ?? '').trimStart());
 }
 
 /**

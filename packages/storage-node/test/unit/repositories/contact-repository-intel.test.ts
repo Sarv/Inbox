@@ -290,7 +290,8 @@ describe('ContactRepository — applyEnrichment', () => {
   });
 
   it('fills legacy missing fields from older source without replacing a known newer job, identity or company link', async () => {
-    const c = await repo.upsert({ email: 'alice@corp.io' });
+    // A free mailbox: a company address could not name another company's domain.
+    const c = await repo.upsert({ email: 'alice.doe@gmail.com' });
     const current = await repo.applyEnrichment({ contactId: c.id, source: 'llm', enrichedThroughEmailAt: NOW, mobileE164: '+919812345678',
       enrichment: { fullName: 'Alice Doe', designation: 'Director', companyName: 'Company B', companyDomain: 'company-b.test', companyPhone: '+911140001111' } });
     // This pre-version profile is incomplete (no social URL), but the job and
@@ -512,7 +513,8 @@ describe('ContactRepository — applyEnrichment', () => {
   });
 
   it('closes the open history row and opens a new one on a job switch, keeping the old employer readable', async () => {
-    const c = await repo.upsert({ email: 'mover@old.io', name: 'Mover', receivedCount: 1 });
+    // A free mailbox outlives the job; a company address changes with it.
+    const c = await repo.upsert({ email: 'mover@gmail.com', name: 'Mover', receivedCount: 1 });
     await repo.applyEnrichment({
       contactId: c.id,
       enrichment: baseEnrichment({ companyName: 'Old Ltd', companyDomain: 'old.io', designation: 'Analyst' }),
@@ -763,6 +765,35 @@ describe('ContactRepository — phone mining state', () => {
     expect(state.get('mined@corp.io')).toEqual({ through: NOW, phones: {} });
   });
 
+  // Breaks (LT-022): a contact whose mail was only half downloaded is skipped for good; or the numbers
+  // that were found in it are lost to the test that tells a switchboard from a direct line.
+  it('keeps what was found in mail that has to be read again, without a mark', async () => {
+    await repo.upsert({ email: 'half@corp.io' });
+    await repo.upsert({ email: 'nothing@corp.io' });
+    repo.setPhoneMiningState('half@corp.io', null, { '+911140001111': 2 });
+    repo.setPhoneMiningState('nothing@corp.io', null, {});
+    expect([...repo.getPhoneMiningState()]).toEqual([['half@corp.io', { through: 0, phones: { '+911140001111': 2 } }]]);
+  });
+
+  // Breaks (LT-022): a photo without a word counts as "not downloaded yet", and its sender is read again on every Scan.
+  it('hands out whether a message is known to have no text', async () => {
+    insertEmail('photo', 'sender@corp.io', NOW);
+    db.prepare("UPDATE emails SET body_empty = 1, pgp_status = 'encrypted' WHERE id = 'photo'").run();
+    expect(await repo.getRecentInboundEmails('sender@corp.io')).toEqual([expect.objectContaining({ body_empty: 1, pgp_status: 'encrypted' })]);
+  });
+
+  // Breaks: a Scan reads all mail of a contact again although nothing came, or never looks at a text that did.
+  it('counts how much mail there is from an address, and how much of it has its text', () => {
+    expect(repo.countInboundTexts('sender@corp.io')).toEqual({ mails: 0, texts: 0 });
+    insertEmail('a', 'Sender@Corp.IO', NOW);
+    insertEmail('b', 'sender@corp.io', NOW - DAY);
+    insertEmail('c', 'other@corp.io', NOW);
+    db.prepare("UPDATE emails SET raw_body = '', clean_body = '', raw_body_len = 0, clean_body_len = 0").run();
+    expect(repo.countInboundTexts('sender@corp.io')).toEqual({ mails: 2, texts: 0 });
+    db.prepare("UPDATE emails SET raw_body = '<p>Hi</p>', raw_body_len = 9 WHERE id = 'a'").run();
+    expect(repo.countInboundTexts('SENDER@corp.io')).toEqual({ mails: 2, texts: 1 });
+  });
+
   it('falls back to an empty phone map when the stored JSON is corrupt instead of aborting the scan', async () => {
     await repo.upsert({ email: 'bad@corp.io' });
     repo.setPhoneMiningState('bad@corp.io', NOW, { '+1': 1 });
@@ -823,6 +854,27 @@ describe('ContactRepository — deterministic phone and URL classification', () 
     read = await repo.get(c.id);
     expect(read!.enrichment).toMatchObject({ companyPhone: null, personalPhone: null });
     expect(read!.phone).toBeNull();
+  });
+
+  // Breaks (LT-125): Scan says it found numbers that were there all along, or none when it found some;
+  // or every review writes every colleague anew.
+  it('answers whether the contact got a number, and writes only a change', async () => {
+    const c = await repo.upsert({ email: 'new@corp.io' });
+    expect(repo.applyPhoneClassification('new@corp.io', null, null)).toBe(false);
+    expect(repo.applyPhoneClassification('new@corp.io', '+911140001111', null)).toBe(true);
+    db.prepare('UPDATE contacts SET updated_at = 5 WHERE id = ?').run(c.id);
+    db.exec('DROP TRIGGER IF EXISTS contacts_update_timestamp');
+    db.prepare('UPDATE contacts SET updated_at = 5 WHERE id = ?').run(c.id);
+    expect(repo.applyPhoneClassification('new@corp.io', '+911140001111', null)).toBe(false);
+    expect((await repo.get(c.id))!.updatedAt).toBe(5);
+    // The same number, now known to be their own: nothing new to tell.
+    expect(repo.applyPhoneClassification('new@corp.io', null, '+911140001111')).toBe(false);
+    expect((await repo.get(c.id))!.enrichment).toMatchObject({ companyPhone: null, personalPhone: '+911140001111' });
+    expect(repo.applyPhoneClassification('new@corp.io', '+911140009999', '+911140001111')).toBe(true);
+    expect(repo.applyPhoneClassification('new@corp.io', null, null)).toBe(false);
+    // A shared mailbox gets no direct number, so it did not get one.
+    await repo.upsert({ email: 'support@corp.io' });
+    expect(repo.applyPhoneClassification('support@corp.io', null, '+919812345678')).toBe(false);
   });
 
   it('prefers the direct number for contact.phone and adds LinkedIn without ever nulling it', async () => {

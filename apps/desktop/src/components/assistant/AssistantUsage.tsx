@@ -68,7 +68,8 @@ export function AssistantUsage({ usage, variant = 'answer', compact = false }: A
         <span aria-label={`Estimated cost in USD: ${costText}`} className="tabular-nums">Est. <span className="text-foreground">{costText}</span></span>
         <ChevronDown aria-hidden="true" className="ml-auto h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-180" />
       </summary>
-      <div className="mt-3 min-w-0 space-y-3 border-t border-border pt-3">
+      {/* Above the chat it must leave room for the question box: at most 40% of the agent's own height. */}
+      <div className={`mt-3 min-w-0 space-y-3 border-t border-border pt-3 ${variant === 'conversation' ? 'max-h-[40cqh] overflow-y-auto overscroll-contain' : ''}`}>
         {calls.length === 0 ? <p>{usage ? 'No usage recorded.' : `Usage was not recorded for this ${variant === 'conversation' ? 'conversation' : 'answer'}.`}</p> : <>
           <p>{plural(calls.length, 'recorded AI call')} · All recorded calls are included.</p>
           {validAmount(usage?.cachedInputTokens) && <p>{tokenCount(usage?.cachedInputTokens)} cached input tokens, included in input.</p>}

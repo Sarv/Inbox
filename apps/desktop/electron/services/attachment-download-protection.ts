@@ -76,16 +76,29 @@ export function isScannerExtensionAvailable(
   return Boolean(registry?.get(extensionId)?.enabled && registry?.getLoaded(extensionId));
 }
 
-/** Include enabled scanners whose permission grant has failed. */
-export function downloadScanners(manager?: ExtensionManager | null): DownloadScanner[] {
+/**
+ * Include enabled scanners whose permission grant has failed.
+ *
+ * `isSetUp` says whether the user has set a scanner up (signed in to it). The
+ * Sarv scanner is installed and on for everyone, so "turned on" alone no longer
+ * means the user wants attachments scanned: one nobody has signed in to is
+ * reported as not enabled, and protects, warns and blocks nothing. Production
+ * passes `isScannerSetUp`, which answers true when it cannot tell, so an
+ * unreadable store keeps protection on rather than silently dropping it.
+ */
+export function downloadScanners(
+  manager?: ExtensionManager | null,
+  isSetUp: (extensionId: string) => boolean = () => true
+): DownloadScanner[] {
   if (!manager) return [];
   const registry = manager.getRegistry();
   return registry.getAll().map((extension) => {
     const manifest = registry.getLoaded(extension.id)?.manifest;
+    const enabled = extension.enabled && isSetUp(extension.id);
     return {
       id: extension.id,
-      enabled: extension.enabled,
-      active: extension.enabled && manifest !== undefined,
+      enabled,
+      active: enabled && manifest !== undefined,
       scanner:
         extension.id === 'clamav-scan' ||
         extension.grantedPermissions.includes('security:scan-attachments') ||
@@ -100,8 +113,11 @@ export function downloadScanners(manager?: ExtensionManager | null): DownloadSca
   });
 }
 
-export function attachmentScanRequired(manager?: ExtensionManager | null): boolean {
-  return downloadScanners(manager).some((extension) => extension.enabled && extension.scanner);
+export function attachmentScanRequired(
+  manager?: ExtensionManager | null,
+  isSetUp?: (extensionId: string) => boolean
+): boolean {
+  return downloadScanners(manager, isSetUp).some((extension) => extension.enabled && extension.scanner);
 }
 
 /**
@@ -242,7 +258,12 @@ export class AttachmentOperationProtection {
     requestId: string = randomUUID(),
     unscannableReason?: string,
     action: AttachmentWarningAction = 'view',
-    options: { allowSecurityPrompt?: boolean; onApprovalWait?: (waiting: boolean) => void } = {}
+    options: {
+      allowSecurityPrompt?: boolean;
+      onApprovalWait?: (waiting: boolean) => void;
+      /** The scan of content that holds several attachments (a whole message): it must run `deps.scan` for each. */
+      scan?: AttachmentOperationDependencies['scan'];
+    } = {}
   ): Promise<T> {
     if (this.closed) throw downloadCancelled();
     this.requireRequestId(requestId);
@@ -363,10 +384,10 @@ export class AttachmentOperationProtection {
           // to authorize an operation that the configured scanner cannot cover.
           // Every caller passes fixed words (the calendar import's, OpenPGP's).
           if (unscannableReason) throw new UserFacingError(unscannableReason);
-          scanned = await this.deps.scan(scanner.id, messageId, accountId, filename, {
-            signal,
-            onProgress: progress,
-          });
+          const scanOptions = { signal, onProgress: progress };
+          scanned = await (options.scan
+            ? options.scan(scanner.id, messageId, accountId, filename, scanOptions)
+            : this.deps.scan(scanner.id, messageId, accountId, filename, scanOptions));
         }
         await assertCurrent();
       }

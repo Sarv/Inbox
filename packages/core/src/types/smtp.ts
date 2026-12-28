@@ -47,6 +47,15 @@ export interface SendEmailOptions {
   htmlBody?: string; // Optional HTML body
   inReplyTo?: string; // Message-ID of email being replied to
   references?: string[]; // References header for threading
+  /** What the user is sending. A forward names the message it passes on in
+   *  `inReplyTo` too, but answers nobody: the conversation's reply draft and its
+   *  reply bookkeeping stay as they are. Local metadata only, never in the MIME.
+   *  Undefined (a new message, a row queued by an older build) = a reply, as before. */
+  kind?: 'reply' | 'forward';
+  /** The composer this was written in and the draft it saved last: what main
+   *  removes once the message is sent, also when no window is open to do it.
+   *  Local metadata only, never in the MIME. */
+  composer?: { id?: string; draftMessageId?: string };
   attachments?: SendAttachment[];
   /** Send AS this account (multi-account). When set and not the active account,
    *  the send routes to this account's SMTP client + outbox + Sent folder.
@@ -58,6 +67,10 @@ export interface SendEmailOptions {
   from?: string;
   /** Request a read receipt (MDN): adds a Disposition-Notification-To header. */
   requestReadReceipt?: boolean;
+  /** Nobody pressed Send: the app answered by itself (Auto-send). Marks the mail
+   *  `Auto-Submitted: auto-replied` (RFC 3834), so the other side's automatic
+   *  answers leave it alone and the two never write to each other for ever. */
+  automatic?: true;
   /** Remind the sender if nobody replies. Recorded only once the send succeeds. */
   followUp?: SendFollowUpRequest;
   /** Main-owned outbox guard for an explicit RSVP. Local metadata only; never
@@ -66,6 +79,24 @@ export interface SendEmailOptions {
   /** OpenPGP choice made in compose. Applied by the main process's outgoing
    *  MIME transform; undefined = the account's defaults. */
   pgp?: SendPgpRequest;
+  /** What the Outbox stored with the message. Never taken from a composer. */
+  queued?: QueuedSendDetails;
+}
+
+/**
+ * What the send queue adds to a message as it puts it in the Outbox, so that
+ * every attempt sends the SAME message: one that went out just before a crash
+ * and goes out again is one message to the recipient, not two.
+ */
+export interface QueuedSendDetails {
+  /** Its Message-ID, the same for every attempt. */
+  messageId: string;
+  /** When the user sent it (unix seconds): its place and time in the Outbox, a Retry included. */
+  at: number;
+  /** The Date header, when it has to be an earlier one (ms): the rest of the recipients have the message with it. */
+  dateMs?: number;
+  /** Only these of its recipients still have to get it: the server refused them and took the others. */
+  onlyTo?: string[];
 }
 
 /**
@@ -83,6 +114,8 @@ export interface OutgoingMimeContext {
   fromHeader: string;
   /** Every envelope recipient — to, cc AND bcc — each exactly as given. */
   recipients: string[];
+  /** Those of them only in Bcc: nothing in the message may tell the others about them. */
+  hiddenRecipients?: string[];
 }
 
 /**
@@ -112,6 +145,16 @@ export interface SendAttachment {
   encoding?: 'base64' | 'utf-8';
 }
 
+/** Told by the client when the whole message is with the server and only its answer is missing. */
+export interface SendHooks {
+  /**
+   * The last byte of the message went out: from here it may be delivered,
+   * whatever happens to this app or the connection. Called at most once, in the
+   * moment itself, so a crash right after it still finds what the caller wrote down.
+   */
+  onHandedOver?: () => void;
+}
+
 /**
  * Result of sending email
  */
@@ -125,8 +168,14 @@ export interface SendResult {
    */
   transient?: boolean;
   /**
+   * On failure: the whole message was handed over and the server never said
+   * whether it took it (the connection broke, or it fell silent). It may have
+   * been delivered, so nothing may send it again by itself.
+   */
+  maybeSent?: true;
+  /**
    * On failure: what KIND of failure, as one token a log line may carry — a
-   * fixed kind (`invalid-recipient`, `not-connected`) or `failureCause` of the
+   * fixed kind (`invalid-recipient`, `not-connected`, `no-connection`) or `failureCause` of the
    * thrown error (`EENVELOPE`, `OutgoingMimeError`). `error` is for the user and
    * can quote recipients' addresses (a server's 5xx reply), so it is never
    * logged; this is. Undefined on success.
@@ -154,6 +203,12 @@ export interface SendResult {
    * that knows the provider (sendEmailFromMain), not the raw SMTP client.
    */
   needsSentAppend?: boolean;
+  /**
+   * On success: the recipients the server refused while it took the message for
+   * the others. They did not get it, and nobody else says so. On failure: all of
+   * them, when that is why nobody got it.
+   */
+  refused?: string[];
 }
 
 /**

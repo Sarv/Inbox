@@ -10,6 +10,7 @@
   --cal-accent: #2563eb;
   --cal-accent-text: #fff;
   --cal-link: #1d4ed8;
+  --cal-warning: #b45309;
   --cal-today-bg: #eff6ff;
   --background: 0 0% 100%;
   --foreground: 225 6% 13%;
@@ -26,23 +27,25 @@
   container-type: inline-size;
 }
 .dark .calendar-workspace {
-  --cal-surface: #18181b;
-  --cal-sidebar: #1c1c1f;
-  --cal-canvas: #18181b;
-  --cal-text: #f1f1f3;
-  --cal-muted: #a1a1aa;
-  --cal-subtle: #232326;
-  --cal-line: #343438;
-  --cal-hover: #303034;
+  /* The app's own dark colours (index.css), so the page belongs to the window around it. */
+  --background: 222.2 84% 4.9%;
+  --foreground: 210 40% 98%;
+  --card: 222.2 84% 4.9%;
+  --muted: 217.2 32.6% 17.5%;
+  --muted-foreground: 215 20.2% 65.1%;
+  --border: 217.2 32.6% 17.5%;
+  --accent: 217.2 32.6% 17.5%;
+  --cal-surface: hsl(var(--background));
+  --cal-sidebar: hsl(222.2 60% 6.5%);
+  --cal-canvas: hsl(var(--background));
+  --cal-text: hsl(var(--foreground));
+  --cal-muted: hsl(var(--muted-foreground));
+  --cal-subtle: hsl(217.2 40% 10%);
+  --cal-line: hsl(var(--border));
+  --cal-hover: hsl(var(--accent));
   --cal-link: #93b4ff;
-  --cal-today-bg: #202a40;
-  --background: 240 6% 10%;
-  --foreground: 240 8% 95%;
-  --card: 240 5% 12%;
-  --muted: 240 4% 16%;
-  --muted-foreground: 240 5% 68%;
-  --border: 240 4% 21%;
-  --accent: 240 4% 19%;
+  --cal-warning: #fbbf24;
+  --cal-today-bg: hsl(217.2 45% 14%);
   color-scheme: dark;
 }
 .calendar-workspace button:focus-visible,

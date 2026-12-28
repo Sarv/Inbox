@@ -1,17 +1,23 @@
 // Folder Syncer - Handles sync logic for individual folders
 
 import { BACKFILL_UID_SPAN } from '../config/sync';
-import type { IIMAPClient, IMAPFolder, FolderStatus } from '../types/imap';
+import type { IIMAPClient, IMAPFolder, FolderStatus, IMAPMessage } from '../types/imap';
 import type { FolderRecord } from '../types/models';
 import type { IEmailStorage } from '../types/storage';
 import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
-import { generateFolderId } from '../utils/id';
 import { folderLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
+import { messageIdKey } from '../utils/message-id';
 import { isWatermarkImpossible } from '../utils/sync-watermark';
+import { usableUidValidity } from '../utils/uid-validity';
 
+import { flattenFolders } from './flatten-folders';
+import { FolderListFollower, folderIdsFor, mailsToCompare } from './folder-list';
 import type { AutocryptSink } from './header-stage';
+import { isServerRefusal } from './imap-errors';
 import { fetchNewestMessagesWindowed, fetchPaceFor, NEW_MAIL_FETCH_BUDGET_MS, type FetchPace } from './incremental-fetch';
+import { createMailMatcher } from './mail-identity';
+import { messagesUnder } from './message-lookup';
 import { MessageProcessor, type IngestServerActions } from './message-processor';
 import type { ReputationLookup } from './reputation-stage';
 import { withFolderSelected } from './with-folder';
@@ -43,6 +49,9 @@ const FULL_SYNC_BATCH = 200;
  *  always completes inside the sync timeout even when the watermark has fallen
  *  tens of thousands of UIDs behind; the rest is closed by the background drain. */
 const INCREMENTAL_MAX_NEW_MESSAGES = 500;
+/** How far before the last sync a message must have arrived to count as old mail
+ *  when a folder is numbered anew: room for a server clock that is a little off. */
+const REKEY_HISTORY_MARGIN_S = 60 * 60;
 
 /**
  * Folder sync result
@@ -57,13 +66,16 @@ export interface FolderSyncResult {
   lastSyncUid: number | null;
   error?: Error;
   uidValidityChanged: boolean;
+  /** Some of the mail this pass was to fetch could not be fetched, and is still only on the server. */
+  incomplete?: boolean;
 }
 
 /**
  * What one strategy pass (full or incremental) reports to `syncFolder`.
  * `complete: false` means it ran but did not fetch everything the server
  * offered up to the UIDNEXT seen at the start (a full sync whose batches
- * failed), so the folder must not be recorded as caught up.
+ * failed, a gap that could not be filled), so the folder must not be recorded as
+ * caught up, and the sync has left mail out (`incomplete`).
  */
 type PassResult = Partial<FolderSyncResult> & { complete?: boolean };
 
@@ -126,6 +138,9 @@ export class FolderSyncer {
    *  incremental-fetch.ts). One syncer belongs to one account's engine, so a
    *  slow account never shrinks another account's fetches. */
   private readonly newMailPaces = new Map<string, FetchPace>();
+  /** Told when a folder took the name the server has for it now. */
+  private onFolderRenamed: ((from: string, to: string) => void) | null = null;
+  private readonly folderList = new FolderListFollower((from, to) => this.onFolderRenamed?.(from, to));
 
   constructor() {
     this.messageProcessor = new MessageProcessor({
@@ -138,6 +153,21 @@ export class FolderSyncer {
    * its syncFlags pass doesn't revert un-synced local flag changes. */
   setPendingUidsProvider(fn: (folderPath: string) => Promise<Set<number>>): void {
     this.messageProcessor.setPendingUidsProvider(fn);
+  }
+
+  /** Forward who hears that a folder's list has to be read again. */
+  setOnFolderChanged(fn: (folderPath: string) => void): void {
+    this.messageProcessor.setOnFolderChanged(fn);
+  }
+
+  /** Who else knows folders by name: called when one was renamed on the server. */
+  setOnFolderRenamed(fn: (from: string, to: string) => void): void {
+    this.onFolderRenamed = fn;
+  }
+
+  /** Forward the same source by Message-ID (see MessageProcessor). */
+  setPendingMessageIdsProvider(fn: (folderPath?: string) => Promise<Set<string>>): void {
+    this.messageProcessor.setPendingMessageIdsProvider(fn);
   }
 
   /** Forward the server-side actions so what this syncer's ingest decides —
@@ -194,7 +224,7 @@ export class FolderSyncer {
       try {
         this.onNewEmail(id, folderPath);
       } catch (err) {
-        logger.warn('FolderSyncer onNewEmail callback threw:', err);
+        logger.warn('FolderSyncer onNewEmail callback threw:', errorDiagnostic(err));
       }
     }
   }
@@ -217,17 +247,30 @@ export class FolderSyncer {
   }
 
   /**
-   * Sync folder metadata to storage
+   * Sync folder metadata to storage. With the `client` the list came from, a
+   * folder that another program renamed or deleted is followed too (see
+   * {@link FolderListFollower}); without it only a change of capitals is.
    */
   async syncFolderList(
     folders: IMAPFolder[],
-    storage: IEmailStorage
+    storage: IEmailStorage,
+    client?: IIMAPClient,
   ): Promise<void> {
-    const flatFolders = this.flattenFolders(folders);
+    const flatFolders = flattenFolders(folders);
+    let known: FolderRecord[];
+    try {
+      known = await storage.getFolders();
+    } catch (error) {
+      // Not read is not "none": every folder would be taken for a new one.
+      logger.warn(`The stored folders could not be read, so the server's list is not stored this time: ${failureCause(error)}`);
+      return;
+    }
+    const named = await this.folderList.follow(flatFolders, known, storage, client);
+    const folderIds = folderIdsFor(flatFolders.map((folder) => folder.path), named);
     const folderRecords: FolderRecord[] = [];
 
     for (const folder of flatFolders) {
-      const folderId = generateFolderId(folder.path);
+      const folderId = folderIds.get(folder.path)!;
       const now = Math.floor(Date.now() / 1000);
 
       folderRecords.push({
@@ -286,7 +329,7 @@ export class FolderSyncer {
 
       if (!storedFolder) {
         logger.warn(`Folder ${folderLogLabel(folder.path)} not found in storage`);
-        result.error = new Error(`Folder not found: ${folder.path}`);
+        result.error = new Error(`Folder not found: ${folderLogLabel(folder.path)}`);
         return result;
       }
 
@@ -294,6 +337,7 @@ export class FolderSyncer {
 
       // Check UIDVALIDITY
       result.uidValidityChanged = await this.handleUidValidity(
+        client,
         storedFolder,
         boxStatus,
         storage
@@ -385,6 +429,7 @@ export class FolderSyncer {
           ));
         result.flagsUpdated = flagsResult.updated;
         result.deletedCount = flagsResult.deleted;
+        result.incomplete = flagsResult.incomplete;
         result.success = true;
         // Flags only: no new mail was fetched, so the folder is not caught up
         // to this UIDNEXT (and keeps whatever key the last fetching pass left).
@@ -399,8 +444,14 @@ export class FolderSyncer {
           opts,
           onProgress,
           touch,
+          result.uidValidityChanged ? storedFolder.lastSyncTime : null,
         );
-        caughtUp = this.mergePass(result, fullResult);
+        this.mergePass(result, fullResult);
+        // Rows filed here that this sync gave no number have left the server: mail
+        // deleted elsewhere that had this label, for one.
+        const waiting = await storage.rowsAwaitingUid?.(storedFolder.id) ?? [];
+        if (result.uidValidityChanged || waiting.length > 0) await this.settleRekeyedFolder(client, storedFolder, storage, result, touch);
+        caughtUp = !result.incomplete;
       } else {
         // Incremental sync
         const incrementalResult = await this.incrementalSync(
@@ -412,7 +463,8 @@ export class FolderSyncer {
           onProgress,
           touch,
         );
-        caughtUp = this.mergePass(result, incrementalResult);
+        this.mergePass(result, incrementalResult);
+        caughtUp = !result.incomplete;
       }
 
       // Update sync time, and record the UIDNEXT as the skip-unchanged key
@@ -453,19 +505,43 @@ export class FolderSyncer {
     }
   }
 
-  /** Merge a strategy pass into the result; answers whether it caught up. */
-  private mergePass(target: FolderSyncResult, pass: PassResult): boolean {
+  /** Merge a strategy pass into the result. */
+  private mergePass(target: FolderSyncResult, pass: PassResult): void {
     const { complete, ...rest } = pass;
     this.mergeResults(target, rest);
-    return complete !== false;
+    if (complete === false) target.incomplete = true;
+  }
+
+  /**
+   * {@link handleUidValidity} for a download that reads a folder besides its
+   * sync, with the folder selected: called before a UID of it is used. A folder
+   * nobody opened had no UIDVALIDITY stored, so when another mail program renamed
+   * it and made a new one under its name, the numbers of its mail were taken for
+   * mail of the new folder, and an action went there.
+   */
+  async noteUidSpace(client: IIMAPClient, folderPath: string, storage: IEmailStorage): Promise<boolean> {
+    const uidValidity = usableUidValidity(client.getCurrentMailboxState?.()?.uidValidity);
+    if (uidValidity === null) return false;
+    // Read now: a sync may have dealt with it since the caller read the folder.
+    const folder = await storage.getFolderByPath(folderPath);
+    return !!folder && this.handleUidValidity(client, folder, { uidValidity }, storage);
+  }
+
+  /** Whether another mail stands under the number of one stored here: this is not the folder they came from. */
+  private async holdsOtherMail(client: IIMAPClient, folder: FolderRecord, storage: IEmailStorage): Promise<boolean> {
+    const mails = await mailsToCompare(storage, folder.id);
+    if (mails.size === 0) return false;
+    const there = await messagesUnder(client, folder)([...mails.keys()]);
+    return there.some((message) => mails.has(message.uid) && (messageIdKey(message.envelope?.messageId) || mails.get(message.uid)) !== mails.get(message.uid));
   }
 
   /**
    * Handle UIDVALIDITY changes
    */
   private async handleUidValidity(
+    client: IIMAPClient,
     folder: FolderRecord,
-    boxStatus: FolderStatus,
+    boxStatus: Pick<FolderStatus, 'uidValidity'>,
     storage: IEmailStorage
   ): Promise<boolean> {
     const serverV = boxStatus.uidValidity;
@@ -474,23 +550,25 @@ export class FolderSyncer {
     // spuriously "detect a change" and wipe the folder on a garbage reading. Never
     // wipe unless the server reported a finite, positive value that actually differs.
     const serverValidityUsable = typeof serverV === 'number' && Number.isFinite(serverV) && serverV > 0;
-    const uidValidityChanged = serverValidityUsable &&
-      folder.uidValidity !== null && folder.uidValidity !== serverV;
+    const uidValidityChanged = serverValidityUsable && (folder.uidValidity !== null
+      ? folder.uidValidity !== serverV
+      // Its mail came in through the background download of an older version, which stored none.
+      : await this.holdsOtherMail(client, folder, storage));
 
     if (uidValidityChanged) {
       logger.warn(`UIDVALIDITY changed for ${folderLogLabel(folder.path)}: ${folder.uidValidity} -> ${serverV}`);
 
-      // Re-key the folder NON-DESTRUCTIVELY. Every local uid here is now stale, but
-      // a blind `deleteEmailsByFolder` (DELETE by tag) also destroyed multi-folder
-      // (Gmail-label) rows that still live in OTHER folders. Use unlink-or-delete
-      // semantics instead: drop only THIS folder's tag (repoint the primary + clear
-      // uid) on rows that survive elsewhere, and hard-delete only rows in no other
-      // folder. The folder then re-syncs from scratch and re-links with fresh uids.
-      // Rows with no server UID (local drafts, sent copies not yet on the server,
-      // moves in flight) are left alone: they exist only on this disk.
-      if (typeof storage.invalidateFolderMembership === 'function') {
-        const r = await storage.invalidateFolderMembership(folder.id);
-        logger.info(`UIDVALIDITY re-key for ${folderLogLabel(folder.path)}: ${r.unlinked} unlinked (kept in other folders), ${r.deleted} deleted, ${r.kept ?? 0} local-only kept`);
+      // Every local uid here is now stale, but the MAIL is not: only the numbers
+      // are forgotten. The rows stay, with the labels, snooze times and verdicts
+      // that exist nowhere else, and the re-sync gives each its new uid by
+      // Message-ID. Deleting them instead (as this did until 1.5.4) showed an
+      // empty folder until the re-fetch was through, lost everything local, ran
+      // the user's filters over old mail again and undid a waiting archive.
+      // What the server no longer holds is removed afterwards, on proof (see
+      // MessageProcessor.dropRowsWithoutNewUid).
+      if (typeof storage.releaseFolderUids === 'function') {
+        const { released } = await storage.releaseFolderUids(folder.id);
+        logger.info(`UIDVALIDITY re-key for ${folderLogLabel(folder.path)}: ${released} row(s) kept and waiting for their new UID`);
       } else {
         await storage.deleteEmailsByFolder(folder.id);
       }
@@ -501,8 +579,8 @@ export class FolderSyncer {
       // The history backfill starts over as well: its floor is a UID from the
       // old space, and `backfillComplete` says the OLD numbering was paged to
       // the bottom. Left as they were, the folder's older mail — deleted by the
-      // re-key above — would never be downloaded again (a complete folder is
-      // never paged) or would be paged from a floor that means nothing now.
+      // re-key above — would never get its new UID (a complete folder is never
+      // paged) or would be paged from a floor that means nothing now.
       // `rekeyedAt` records when: an action queued before it that recorded no
       // UID space (one queued by 1.5.2) must not be trusted by UID afterwards,
       // even though the stored UIDVALIDITY now matches the server's again.
@@ -543,6 +621,9 @@ export class FolderSyncer {
     options: FolderSyncOptions,
     onProgress?: (processed: number, total: number) => void,
     touch?: () => void,
+    // Set when the folder was numbered anew: the time (unix seconds) of its last
+    // sync before that. Mail from before it is old mail, not an arrival.
+    lastSyncedAt: number | null = null,
   ): Promise<PassResult> {
     if (boxStatus.messages === 0) {
       return {
@@ -602,11 +683,28 @@ export class FolderSyncer {
       // Newest-first within the batch, matching the overall ordering.
       messages.reverse();
 
+      if (lastSyncedAt !== null) {
+        const isHistory = (m: IMAPMessage): boolean => m.date.getTime() / 1000 < lastSyncedAt - REKEY_HISTORY_MARGIN_S;
+        const history = messages.filter(isHistory);
+        if (history.length > 0) {
+          // Known rows take their new number; a stray message we never had is
+          // stored without filters, notifications or AI, like the backfill's.
+          const old = await this.messageProcessor.processBatch([...history], folder, storage, undefined, { quiet: true, client });
+          inserted += old.inserted;
+          updated += old.updated;
+          skipped += old.skipped;
+          processed += history.length;
+          if (old.maxUid > maxUid) maxUid = old.maxUid;
+          messages = messages.filter((m) => !isHistory(m));
+        }
+      }
+
       const r = await this.messageProcessor.processBatch(
         messages,
         folder,
         storage,
         onProgress ? (p) => onProgress(processed + p, fetchCount) : undefined,
+        { client },
       );
       inserted += r.inserted;
       updated += r.updated;
@@ -638,6 +736,45 @@ export class FolderSyncer {
       // must look again rather than skip the folder as unchanged.
       complete: failedBatches === 0,
     };
+  }
+
+  /**
+   * What a full sync leaves to do where rows wait for their UID. The second half
+   * of a UIDVALIDITY re-key, right after the newest mail has its new UIDs: apply
+   * the server's flags, number the older rows and drop the ones whose message is
+   * gone, instead of leaving all that to the next sync. A failure costs nothing:
+   * the folder counts as not finished, so the next sync does not skip it and does
+   * the same work.
+   */
+  private async settleRekeyedFolder(
+    client: IIMAPClient,
+    folder: FolderRecord,
+    storage: IEmailStorage,
+    result: FolderSyncResult,
+    touch?: () => void,
+  ): Promise<void> {
+    try {
+      // The record as the re-key left it: new UIDVALIDITY, new watermark.
+      const rekeyed = await storage.getFolderByPath(folder.path);
+      if (!rekeyed) return;
+      const flags = await withFolderSelected(client, folder.path, () =>
+        this.messageProcessor.syncFlags(
+          client,
+          rekeyed,
+          storage,
+          undefined,
+          (emailId, uid) => this.onEmailDeleted?.(emailId, uid, folder.path),
+          { forceDeletion: true },
+          undefined,
+          touch,
+        ));
+      result.flagsUpdated += flags.updated;
+      result.deletedCount += flags.deleted;
+      if (flags.incomplete) result.incomplete = true;
+    } catch (error) {
+      logger.warn(`Full sync ${folderLogLabel(folder.path)}: the follow-up reconcile failed, the next sync repeats it: ${failureCause(error)}`);
+      if (!isServerRefusal(error)) result.incomplete = true;
+    }
   }
 
   /**
@@ -694,6 +831,7 @@ export class FolderSyncer {
         flagsUpdated: flagsResult.updated,
         deletedCount: flagsResult.deleted,
         lastSyncUid: lastUID,
+        complete: !flagsResult.incomplete,
       };
     }
 
@@ -722,13 +860,14 @@ export class FolderSyncer {
     // miss, so the folder is not caught up and the next sync must not skip it.
     // A capped pass still counts as caught up — closing that hole is the
     // drain's job (SyncEngine.drainFolderChunk), and re-running this pass every
-    // cycle would only re-download the same newest messages.
-    const complete = interrupted !== true;
+    // cycle would only re-download the same newest messages. Neither is a pass
+    // whose reconcile above found older mail missing and could not fetch it.
+    const complete = interrupted !== true && !flagsResult.incomplete;
 
     if (messages.length === 0) {
       // Handle sent folder edge case
       if (this.isSentFolder(folder.path) && lastUID > 0) {
-        return this.handleSentFolderSync(client, folder, boxStatus, storage, options, onProgress);
+        return { ...await this.handleSentFolderSync(client, folder, boxStatus, storage, options, onProgress), complete };
       }
 
       return {
@@ -748,7 +887,8 @@ export class FolderSyncer {
       messages,
       folder,
       storage,
-      onProgress
+      onProgress,
+      { client },
     );
     if (processResult.relinkedFromFolders?.length) this.onReconcileFolders?.(processResult.relinkedFromFolders);
 
@@ -810,21 +950,23 @@ export class FolderSyncer {
   ): Promise<{ fetched: number; inserted: number; done: boolean; loUid: number; hiUid: number }> {
     const noop = { fetched: 0, inserted: 0, loUid: 0, hiUid: 0 };
 
-    // The server can't page older mail we can't address, and if we've never
-    // synced any UID for this folder there's no floor to page below yet — let the
-    // normal sync seed the newest window first; retry next tick.
-    const anchor = folder.backfillOldestUid ?? (await storage.getOldestUidInFolder?.(folder.id) ?? null);
+    let anchor = folder.backfillOldestUid ?? (await storage.getOldestUidInFolder?.(folder.id) ?? null);
     if (anchor == null) {
-      // No local UID floor yet. Only conclude "complete" for a folder that HAS
-      // been synced and is genuinely empty on the server — otherwise we'd mark a
-      // not-yet-synced folder done and never download its history. Never-synced
-      // folders (serverMessageCount still 0 by default) just wait for initial sync.
+      // No mail of this folder is here, so there is no floor to page below. A
+      // folder that was never read (its serverMessageCount is 0 by default) and
+      // one that is empty look alike, so ask the server. Waiting for a sync to
+      // read it first never ended for a folder nobody opens: the scheduler asked
+      // again every few seconds, and on a background account that kept the only
+      // connection too busy to watch the Inbox.
       const synced = folder.lastSyncTime != null || folder.lastSyncUid != null;
-      if (synced && (folder.serverMessageCount ?? 0) === 0) {
+      const empty = synced && (folder.serverMessageCount ?? 0) === 0;
+      const status = empty ? null : await client.getFolderStatus(folder.path);
+      if (!status || status.messages === 0) {
         await storage.updateFolder(folder.id, { backfillComplete: true });
         return { ...noop, done: true };
       }
-      return { ...noop, done: false };
+      if (!(status.uidNext > 1)) return { ...noop, done: false }; // the drain seeds it instead
+      anchor = status.uidNext; // page down from the newest message
     }
 
     const hiUid = anchor - 1;
@@ -843,17 +985,21 @@ export class FolderSyncer {
       return { ...noop, loUid, hiUid, done: true };
     }
 
-    const messages = await withFolderSelected(client, folder.path, () =>
-      client.fetchMessagesByUidRange!(loUid, hiUid, {
+    const messages = await withFolderSelected(client, folder.path, async () => {
+      if (await this.noteUidSpace(client, folder.path, storage)) return null;
+      return client.fetchMessagesByUidRange!(loUid, hiUid, {
         fetchHeaders: true,
         fetchBody: false,
         fetchBodyStructure: true,
-      }));
+      });
+    });
+    // Numbered anew: the floor this chunk was counted from means nothing any more. The next one starts over.
+    if (!messages) return { ...noop, done: false };
 
     let inserted = 0;
     if (messages.length > 0) {
       messages.reverse(); // newest-first, same ordering as fullSync
-      const res = await this.messageProcessor.processBatch(messages, folder, storage, undefined, { quiet: true });
+      const res = await this.messageProcessor.processBatch(messages, folder, storage, undefined, { quiet: true, client });
       inserted = res.inserted;
       // NOTE: intentionally NO emitInsertedFor — backfilled history must not push
       // into the live list or wake the pipeline. It surfaces on the next DB read.
@@ -942,11 +1088,9 @@ export class FolderSyncer {
 
     // Filter to only new messages. One batched existence lookup instead of a
     // getEmailByMessageId per message (matches the main processBatch path).
-    const existingIds = new Set(
-      (await storage.getEmailsByMessageIds(messages.map((m) => m.envelope.messageId)))
-        .map((e) => e.messageId),
-    );
-    const newMessages = messages.filter((msg) => !existingIds.has(msg.envelope.messageId));
+    const matcher = createMailMatcher({ folderId: folder.id, path: folder.path, sentPath: folder.path });
+    await matcher.read(messages, storage);
+    const newMessages = messages.filter((message) => !matcher.match(message).row);
 
     if (newMessages.length === 0) {
       return { success: true, messagesProcessed: 0 };
@@ -958,7 +1102,8 @@ export class FolderSyncer {
       newMessages,
       folder,
       storage,
-      onProgress
+      onProgress,
+      { client },
     );
 
     // Never regress lastSyncUid — these are re-fetched recent messages
@@ -1016,21 +1161,6 @@ export class FolderSyncer {
   private isSentFolder(path: string): boolean {
     const lowerPath = path.toLowerCase();
     return lowerPath.includes('sent') || lowerPath === '[gmail]/sent mail';
-  }
-
-  /**
-   * Flatten nested folder structure
-   */
-  private flattenFolders(folders: IMAPFolder[]): IMAPFolder[] {
-    const result: IMAPFolder[] = [];
-
-    const flatten = (folder: IMAPFolder) => {
-      result.push(folder);
-      folder.children?.forEach(flatten);
-    };
-
-    folders.forEach(flatten);
-    return result;
   }
 
   /**

@@ -96,6 +96,18 @@ describe('SyncEngine.serverSearch', () => {
     expect(db.rowsPrimaryIn(INBOX).map((e) => e.uid!).sort((a, b) => a - b)).toEqual([8, 9, 10]);
   });
 
+  it('returns which messages matched, newest first and capped, only when asked', async () => {
+    // Regression: the Inbox Agent downloads matches but cannot tell which they
+    // were; or the search box starts receiving a UID list it never asked for.
+    const { server, db, engine } = setup();
+    for (let i = 1; i <= 5; i++) server.addMessage(INBOX, { uid: i, subject: `deal ${i}`, messageId: `<d${i}@t>` });
+    db.seedEmail({ folderId: db.folderId(INBOX), uid: 5, tags: `|${INBOX}|`, messageId: '<d5@t>' });
+
+    expect((await engine.serverSearch(INBOX, { subject: 'deal' }, { maxFetch: 3, withUids: true }))!.uids).toEqual([5, 4, 3]);
+    expect((await engine.serverSearch(INBOX, { subject: 'none' }, { withUids: true }))!.uids).toEqual([]);
+    expect(await engine.serverSearch(INBOX, { subject: 'deal' })).not.toHaveProperty('uids');
+  });
+
   it('returns null when disconnected without touching the server', async () => {
     // Regression: offline search must fail closed (null), not attempt a SEARCH on
     // a dead socket. null lets the UI say "couldn't reach the server".

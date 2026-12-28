@@ -55,6 +55,7 @@ const h = vi.hoisted(() => {
       }),
       isConnecting: vi.fn(() => false),
       isForceReconnecting: vi.fn(() => false),
+      isInQuotaCooldown: vi.fn(() => false),
       forceReconnect: vi.fn(async () => {}),
       disconnect: vi.fn(async () => { state.connected = false; }),
       processPendingOps: vi.fn(async () => {}),
@@ -82,7 +83,7 @@ vi.mock('electron', () => ({
 vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
 vi.mock('../../../../electron/services/accounts-registry', () => ({ readRegistryAccounts: () => h.registry, registryAccountEmail: () => null }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
-  createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
+  createQuotaBackoff: () => ({ remainingMs: () => 0, forgetTimeout: vi.fn(), networkChanged: vi.fn(), park: vi.fn(), clear: vi.fn(), parkOnError: () => ({ reason: null }) }),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
@@ -110,7 +111,7 @@ vi.mock('../../../../electron/services/accounts-runtime', () => ({
 }));
 vi.mock('../../../../electron/services/oauth-service', () => ({ getAccessTokenForMailHost: vi.fn(), attachImapBearer: (c: unknown) => c }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(async () => {}), loadImapAccount: vi.fn(), clearImapAccount: vi.fn(), forgetImapAccountFor: vi.fn(),
@@ -121,6 +122,7 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
   retryPipelineInitOnConnect: vi.fn(), getPipelineUserName: vi.fn(() => 'Me'),
 }));
 vi.mock('../../../../electron/services/outbox-service', () => ({
+  wakeOutboxOf: vi.fn(async () => {}),
   getOutboxQueue: vi.fn(), drainOutbox: vi.fn(async () => {}), getOutboxQueueForAccount: vi.fn(),
   drainOutboxForAccount: vi.fn(async () => {}), notifyOutboxChanged: vi.fn(),
 }));
@@ -284,7 +286,10 @@ describe('adding an account on a self-signed IMAP server (the probe)', () => {
 describe('a saved IMAP account (imap:connect, the pool, background sync)', () => {
   beforeEach(async () => {
     h.state.current = 'acct-a';
-    h.registry = [rowOf('acct-a', USER), rowOf('acct-b', 'other@office.lan')];
+    // Its own server on record, port included: a connect with other settings is a
+    // change, which is tried out on a connection of its own first (below).
+    const own = rowOf('acct-a', USER);
+    h.registry = [{ ...own, imapConfig: { ...own.imapConfig, port: imapServer.port, security: imapConfig(imapServer).security } }, rowOf('acct-b', 'other@office.lan')];
     await setAccountSecrets('acct-a', { imap: { password: PASSWORD, host: HOST } });
   });
   const saved = (server: TestMailServer, extra: Record<string, unknown> = {}) => {
@@ -342,6 +347,100 @@ describe('a saved IMAP account (imap:connect, the pool, background sync)', () =>
     expect(res).toEqual({ success: false, error: ACCOUNT_CHANGED_DURING_REVIEW, retryable: true, code: 'CERTIFICATE_UNTRUSTED' });
     expect(h.engine.connect).toHaveBeenCalledOnce();
     expect(logins().imap).toBe(0);
+  });
+
+  // The user moves the account to another port, whose certificate is not trusted
+  // yet. Breaks: the question is not asked for changed settings, or they reach
+  // the account's own connection before the answer; or "Cancel" loses it.
+  it('asks about changed settings before they touch the account\'s connection', async () => {
+    await arm('acct-a', 'imap');
+    answers(1);
+    expect(await h.handlers.get('imap:connect')!({}, saved(imapChanged), 'acct-a')).toMatchObject({
+      success: false, code: 'CERTIFICATE_UNTRUSTED', retryable: false, settingsKept: true,
+    });
+    expect(h.engine.connect).not.toHaveBeenCalled();
+    expect(logins().changed).toBe(0);
+
+    resetCertificateTrustForTest();
+    await arm('acct-a', 'imap');
+    answers(0);
+    const res = await h.handlers.get('imap:connect')!({}, saved(imapChanged), 'acct-a');
+    expect(res).toMatchObject({ success: true });
+    expect(res).not.toHaveProperty('settingsKept');
+    expect(h.engine.connect).toHaveBeenCalledOnce();
+  });
+
+  /** The account works on its self-signed server, whose certificate the user has approved. */
+  const works = async () => {
+    await arm('acct-a', 'imap');
+    answers(0);
+    expect(await h.handlers.get('imap:connect')!({}, saved(imapServer), 'acct-a')).toMatchObject({ success: true });
+  };
+  const approvedImap = async () => (await getAccountSecrets('acct-a'))?.certificates?.imap;
+  /** After a restart, or a drop: the app connects by itself with the settings it has. */
+  const connectsByItself = async () => {
+    h.state.connected = false;
+    const asked = showMessageBox.mock.calls.length;
+    expect(await h.handlers.get('imap:connect')!({}, saved(imapServer), 'acct-a', { automatic: true })).toMatchObject({ success: true });
+    h.state.connected = false;
+    expect(await h.handlers.get('accounts:backgroundSync')!({}, { accountId: 'acct-a', config: saved(imapServer) })).not.toMatchObject({ code: 'CERTIFICATE_UNTRUSTED' });
+    expect(showMessageBox).toHaveBeenCalledTimes(asked);
+  };
+
+  // The user tries another port, trusts its certificate, and the settings then
+  // do not work. Breaks: that approval has taken the place of the one for the
+  // settings that do, which are refused from the next start on, so no mail
+  // arrives until the certificate is approved again.
+  it('keeps the approved certificate of the settings that work when changed ones fail', async () => {
+    await works();
+    const other = await startMailServer({ protocol: 'imap', mode: 'ssl', chain: otherCert.pem, key: otherCert.key });
+    extraServers.push(other);
+    await arm('acct-a', 'imap');
+    showMessageBox.mockImplementationOnce(async () => { await other.close(); return { response: 0 }; });
+    expect(await h.handlers.get('imap:connect')!({}, saved(other), 'acct-a')).toMatchObject({ success: false, code: 'CONNECTION_REFUSED', settingsKept: true });
+    expect(await approvedImap()).toMatchObject({ port: imapServer.port, sha256: approvedCert.sha256 });
+    expect(await approvedImap()).not.toHaveProperty('previous');
+    await connectsByItself();
+  });
+
+  // Breaks: once the new settings work, the certificate of the server the
+  // account has left stays trusted, although the question said "REPLACES it".
+  it('replaces it once the changed settings have worked', async () => {
+    await works();
+    await arm('acct-a', 'imap');
+    answers(0);
+    expect(await h.handlers.get('imap:connect')!({}, saved(imapChanged), 'acct-a')).toMatchObject({ success: true });
+    expect(dialogDetail(1)).toContain('REPLACES');
+    expect(await approvedImap()).toMatchObject({ port: imapChanged.port, sha256: otherCert.sha256 });
+    expect(await approvedImap()).not.toHaveProperty('previous');
+  });
+
+  // Breaks: the user opens another account while the question about the new
+  // port is open. Nothing was tried, but the working approval is gone.
+  it('keeps it when the account changed during the question', async () => {
+    await works();
+    await arm('acct-a', 'imap');
+    showMessageBox.mockImplementationOnce(async () => { h.state.current = 'acct-b'; return { response: 0 }; });
+    expect(await h.handlers.get('imap:connect')!({}, saved(imapChanged), 'acct-a')).toMatchObject({ error: ACCOUNT_CHANGED_DURING_REVIEW });
+    expect(await approvedImap()).toMatchObject({ port: imapServer.port });
+    h.state.current = 'acct-a';
+    await connectsByItself();
+  });
+
+  // "Add account" for a mailbox that is there already, with another port: the
+  // test works, and the user then keeps the connection they have. Breaks: the
+  // test alone took away the approval that connection needs.
+  it('keeps it when another port was only tested', async () => {
+    await works();
+    await arm('acct-a', 'imap');
+    answers(0);
+    expect(await h.handlers.get('imap:probeCredentials')!({}, imapConfig(imapChanged), 'acct-a')).toEqual({ success: true });
+    // The account window goes on showing the certificate the account uses.
+    expect(await h.handlers.get('certificates:list')!({}, 'acct-a')).toMatchObject({ data: { imap: { port: imapServer.port, sha256: approvedCert.sha256 } } });
+    await connectsByItself();
+    // Its own connection having worked decides it: the tested one is dropped.
+    expect(await approvedImap()).toMatchObject({ port: imapServer.port, sha256: approvedCert.sha256 });
+    expect(await approvedImap()).not.toHaveProperty('previous');
   });
 
   // THE finding, end to end. Breaks: after approval, a server presenting a
@@ -444,6 +543,57 @@ describe('SMTP on a self-signed sending server (STARTTLS)', () => {
     // Send-as for the same account reuses the approval, unasked.
     expect(await h.handlers.get('smtp:connectFor')!({}, 'acct-a', saved())).toEqual({ success: true });
     expect(showMessageBox).toHaveBeenCalledTimes(1);
+  });
+
+  // The same for sending. Breaks: another sending port was tried and trusted, and
+  // did not work; from the next start on the account's own port is refused, and
+  // its mail waits in the Outbox.
+  it.each([
+    ['while sending is connected', false],
+    ['after a restart, before anything was sent', true],
+  ])('keeps the approved certificate of the sending settings that work when changed ones fail, %s', async (_name, restarted) => {
+    await arm('acct-a', 'smtp');
+    answers(0);
+    expect(await h.handlers.get('smtp:connect')!({}, saved(), 'acct-a')).toEqual({ success: true });
+    h.smtpClient = restarted ? null : h.smtpClients.get('acct-a');
+    const other = await startMailServer({ protocol: 'smtp', mode: 'starttls', chain: otherCert.pem, key: otherCert.key });
+    extraServers.push(other);
+    await arm('acct-a', 'smtp');
+    showMessageBox.mockImplementationOnce(async () => { await other.close(); return { response: 0 }; });
+    expect(await h.handlers.get('smtp:connect')!({}, saved({ port: other.port }), 'acct-a')).toMatchObject({ success: false, code: 'CONNECTION_REFUSED' });
+    h.smtpClient = null; // the next start
+    expect(await h.handlers.get('smtp:connect')!({}, saved(), 'acct-a')).toEqual({ success: true });
+    expect(showMessageBox).toHaveBeenCalledTimes(2);
+    const pin = (await getAccountSecrets('acct-a'))?.certificates?.smtp;
+    expect(pin).toMatchObject({ port: smtpServer.port, sha256: approvedCert.sha256 });
+    expect(pin).not.toHaveProperty('previous');
+  });
+
+  // Another sending port is tried while mail goes on leaving through the one the
+  // account has, and its certificate is turned down. Breaks: the window is not told
+  // that nothing changed, and says "your mail waits in the Outbox", which it does not.
+  it('says that the account keeps its sending settings when changed ones are turned down', async () => {
+    await arm('acct-a', 'smtp');
+    answers(0);
+    expect(await h.handlers.get('smtp:connect')!({}, saved(), 'acct-a')).toEqual({ success: true });
+    const other = await startMailServer({ protocol: 'smtp', mode: 'starttls', chain: otherCert.pem, key: otherCert.key });
+    extraServers.push(other);
+    for (const answer of [async () => ({ response: 1 }), async () => { h.state.current = 'acct-b'; return { response: 0 }; }]) {
+      resetCertificateTrustForTest();
+      h.state.current = 'acct-a';
+      h.smtpClient = h.smtpClients.get('acct-a');
+      await arm('acct-a', 'smtp');
+      showMessageBox.mockImplementationOnce(answer);
+      expect(await h.handlers.get('smtp:connect')!({}, saved({ port: other.port }), 'acct-a')).toMatchObject({ success: false, code: 'CERTIFICATE_UNTRUSTED', settingsKept: true });
+    }
+    expect(other.credentialCommands).toBe(0);
+    // An account with nothing that works is not told so.
+    h.state.current = 'acct-a';
+    h.smtpClient = null;
+    resetCertificateTrustForTest();
+    await arm('acct-a', 'smtp');
+    answers(1);
+    expect(await h.handlers.get('smtp:connect')!({}, saved({ port: other.port }), 'acct-a')).not.toHaveProperty('settingsKept');
   });
 
   // Review item 3. Breaks: the retry connects account A's sending password on

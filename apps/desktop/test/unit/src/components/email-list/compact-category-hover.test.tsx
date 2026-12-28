@@ -10,7 +10,7 @@ import { emailRecord } from '../../../../helpers/email-fixtures';
 import { cleanup, render, settle } from '../../../../helpers/render';
 
 vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({
-  CategoryBadges: () => <span>Promotions</span>,
+  CategoryBadges: ({ givesWay }: { givesWay?: boolean }) => <span data-gives-way={String(!!givesWay)}>Promotions</span>,
   applyEmailCategories: vi.fn(),
 }));
 
@@ -48,6 +48,27 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); delete (window as unknown as Record<string, unknown>).electronAPI; });
 
+describe('a compact row in a narrow window', () => {
+  // THE regression: at 900x700 a mail with two categories showed their names and no subject. A test sees no
+  // layout: it holds what the browser measures by, and the row was looked at in the app at 900x700 and, beside the
+  // agent, at 1200x768. There the date must not be pushed out of the row either.
+  it('keeps room for the subject, and lets the names of the categories give way', async () => {
+    const view = render(<CompactThreadRow {...rowProps(1)} />);
+    await settle();
+    const subject = view.all('span').find((span) => span.textContent === 'Details')!;
+    // Subject and preview are cut as one text: each for itself, they left "C… -".
+    expect(subject.parentElement!.classList.contains('truncate')).toBe(true);
+    const text = subject.closest('.grow')!;
+    expect(['basis-40', 'min-w-0'].every((name) => text.classList.contains(name))).toBe(true);
+    // One share of the row for the sender in every row, so that the subjects still stand under each other.
+    expect(text.previousElementSibling!.classList.contains('max-w-[30%]')).toBe(true);
+    // The categories stand beside what says when, not among it: that one keeps its width.
+    const marks = text.parentElement!.lastElementChild!;
+    expect(view.find('[data-gives-way]')!.getAttribute('data-gives-way')).toBe('true');
+    expect([marks.querySelector('[data-gives-way]'), !!marks.querySelector('.text-right'), marks.classList.contains('flex-shrink-0')]).toEqual([null, true, true]);
+  });
+});
+
 describe('compact category hover actions', () => {
   // Regression: category editing must share the hidden action strip instead of occupying space beside the date.
   it('keeps category controls hidden with the other actions until hover', async () => {
@@ -58,7 +79,7 @@ describe('compact category hover actions', () => {
     const strip = category.closest('[aria-hidden]')!;
     expect(strip.getAttribute('aria-hidden')).toBe('true');
     expect(strip.classList.contains('invisible')).toBe(true);
-    expect(strip.querySelector('[title="Archive"]')).not.toBeNull();
+    expect(strip.querySelector('[aria-label="Archive"]')).not.toBeNull();
     view.rerender(<CompactThreadRow {...props} isHovered />);
     expect(strip.getAttribute('aria-hidden')).toBe('false');
     expect(strip.classList.contains('visible')).toBe(true);

@@ -208,7 +208,7 @@ describe('ExtensionManager updates', () => {
     install([installed()], [offer({ permissions: ['email:read', 'email:send'] })]);
     const view = await mount();
 
-    expect(view.container.textContent).toContain('1 of them ask for something new');
+    expect(view.container.textContent).toContain('It asks for something new, so it opens for review first.');
     expect(button(view, 'Update all')).toBeUndefined();
 
     await click(view.byLabel('Update otp-code to version 1.1.0'));
@@ -217,6 +217,35 @@ describe('ExtensionManager updates', () => {
     // Handing it to Browse is what puts the checksum and the permission diff in
     // front of the reader before anything is downloaded.
     expect(api.registryDetail).toHaveBeenCalledWith('otp-code');
+  });
+
+  // Regression: "1 of them ask for something new" where two updates wait and one is new.
+  it('says how many of several updates ask for something new', async () => {
+    const other = installed({ id: 'vip-scoring', path: '/ext/vip' });
+    install([installed(), other], [offer({ permissions: ['email:read', 'email:send'] }), offer({ id: 'vip-scoring', version: '2.0.0' })]);
+    const one = await mount();
+    expect(one.container.textContent).toContain('1 of them asks for something new, so it opens for review first.');
+    one.unmount();
+
+    install([installed(), other], [
+      offer({ permissions: ['email:read', 'email:send'] }),
+      offer({ id: 'vip-scoring', version: '2.0.0', permissions: ['email:read', 'email:send'] }),
+    ]);
+    const both = await mount();
+    expect(both.container.textContent).toContain('2 of them ask for something new, so they open for review first.');
+  });
+
+  // Regression: a copy that lost its panel page on the way in is offered as "Update to
+  // version 1.0.0", the version already installed, which reads as a mistake and is skipped.
+  it('says that a copy with a missing file is installed again, not updated', async () => {
+    install([installed()], [offer({ version: '1.0.0', incomplete: true })]);
+    const view = await mount();
+
+    expect(view.container.textContent).toContain('Part of it is missing');
+    expect(view.byLabel('Install otp-code again')?.textContent).toContain('Install again');
+
+    await click(view.byLabel('Install otp-code again'));
+    expect(api.installFromRegistry).toHaveBeenCalledWith('otp-code', ['email:read']);
   });
 
   // Regression: one failure in the middle of Update all was reported as the

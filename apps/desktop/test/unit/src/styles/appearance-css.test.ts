@@ -98,3 +98,20 @@ describe('the components that consume the density classes', () => {
     expect(read('src/components/settings/AppearanceTab.tsx')).toContain('list-snippet');
   });
 });
+
+// THE regression (R-34): in the dark theme the Calendar page was grey inside a
+// navy window. It keeps its own names for the colours, so they are set apart.
+describe('the calendar in the dark theme', () => {
+  const darkBlock = (css: string, selector: string) => css.slice(css.indexOf(selector)).split('}')[0]!;
+  const valueOf = (block: string, name: string) => new RegExp(`${name}:\\s*([^;]+);`).exec(block)?.[1];
+
+  it('has the colours of the app', () => {
+    const app = darkBlock(CSS, '.dark {');
+    const calendar = darkBlock(read('src/components/calendar/calendar.css'), '.dark .calendar-workspace {');
+    for (const name of ['--background', '--foreground', '--card', '--muted', '--muted-foreground', '--border', '--accent']) {
+      expect(valueOf(calendar, name), name).toBe(valueOf(app, name));
+    }
+    expect(valueOf(calendar, '--cal-surface')).toBe('hsl(var(--background))');
+    expect(valueOf(calendar, '--cal-canvas')).toBe('hsl(var(--background))');
+  });
+});

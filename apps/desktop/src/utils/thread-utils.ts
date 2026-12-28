@@ -2,14 +2,25 @@ import type { EmailRecord, ViewFilter } from '@sarvinbox/core';
 // Deep import, not the barrel: the core barrel pulls in Node-only transports
 // and crashes the renderer. See `vite/renderer-aliases.ts`.
 import {
+  compareConversationOrder,
+  conversationFoldersOf,
   conversationStarTargetIds,
+  isDeletedOrJunkCopy,
   isDraftRow as isDraftRowTags,
   isLiveDraft,
+  isReceivedCopy,
+  isSnoozedCopy,
+  listDateOf,
+  WAS_SNOOZED_TAG,
   type ConversationFolders,
 } from '@sarvinbox/core/conversation-membership';
+import {
+  awaitingScoreSince, compareThreadRank, isAwaitingScore, unreadInList, type ThreadRank, type UnreadState,
+} from '@sarvinbox/core/thread-order';
 
 import type { InboxSection, SectionFilter } from '../config/inbox-types';
 import { SECTION_FILTER_LABELS } from '../config/inbox-types';
+import { AGENT_CONFIG_KEY, isStoredOrderChosen } from '../services/agent-settings';
 
 import { parseAddressList } from './email-address';
 
@@ -18,10 +29,10 @@ export interface EmailThread {
   emails: EmailRecord[];
   latestEmail: EmailRecord;
   oldestEmail: EmailRecord;
-  /** Email whose AI categories the thread row should show. This is the latest
-   *  NON-DRAFT message — a draft reply is often the newest email in the thread
-   *  but carries no category, which would otherwise blank the row's badge. */
+  /** The newest message that is not a draft: what the row stands for in the keys and the open mail. */
   badgeEmailId: string;
+  /** The message whose categories the row shows, and the one its menu changes: {@link categoryMessageOf}. */
+  categoryEmailId: string;
   hasUnread: boolean;
   unreadCount: number;
   messageCount: number;
@@ -40,6 +51,16 @@ export interface EmailThread {
    * no LLM involved. Drives Smart Prioritize ranking and the score badge.
    */
   agentPriorityScore: number;
+  /** The newest message is new mail the AI has not looked at yet ({@link isAwaitingScore}). */
+  awaitingScore?: boolean;
+  /**
+   * Where the row stands in the list, and the time it shows (Unix seconds): its
+   * newest message, or the moment mail of it came back from a snooze. In a
+   * search it is the newest message's own date. Absent: that date.
+   */
+  listDate?: number;
+  /** The folder roles it was built with ({@link ThreadOrder.folders}). */
+  folders?: ConversationFolders | null;
   senderDisplay: string; // Pre-computed sender display: "First .. Last" or just "First"
 }
 
@@ -115,32 +136,96 @@ export function hasImportanceFlag(email: EmailRecord): boolean {
  * section is fed by the |important| tag (server flag, manual mark, or AI
  * categorization), and double-feeding it made the two features look
  * redundant.
+ *
+ * On only when the user chose it (Settings → Inbox → Sort by): a stored `true`
+ * from before that choice existed was a default ({@link isStoredOrderChosen}).
  */
 export function isSmartPrioritizeEnabled(): boolean {
   try {
-    const raw = localStorage.getItem('sarvinbox-agent-config');
+    const raw = localStorage.getItem(AGENT_CONFIG_KEY);
     if (!raw) return false;
     const cfg = JSON.parse(raw);
-    return cfg?.enabled === true && cfg?.autoPrioritize === true;
+    return cfg?.enabled === true && cfg?.autoPrioritize === true && isStoredOrderChosen();
   } catch {
     return false;
   }
 }
 
 /**
- * Display order for thread lists: date (newest first) by default; with
- * Smart Prioritize on, agent score first, date as tiebreak. Returns a new
- * sorted array — callers pass the buildThreads output.
+ * How the rows of a list are ordered: 'date' is newest first whatever Smart
+ * Prioritize says, 'snoozed' what comes back first on top.
  */
-export function sortThreadsForDisplay(threads: EmailThread[]): EmailThread[] {
-  const smart = isSmartPrioritizeEnabled();
-  return [...threads].sort((a, b) => {
-    if (smart) {
-      const diff = (b.agentPriorityScore || 0) - (a.agentPriorityScore || 0);
-      if (diff !== 0) return diff;
-    }
-    return b.latestEmail.date - a.latestEmail.date;
-  });
+export interface ThreadOrder {
+  order?: 'preference' | 'date' | 'snoozed';
+  /** The account's folder roles (`conversationFoldersOf`), so its own Trash, Spam and Drafts names count too. */
+  folders?: ConversationFolders | null;
+}
+
+/**
+ * How a list without sections orders its rows. The list draws them so, and the
+ * keys, the reader's "3 of 40", its page turning and the next mail after a
+ * removal walk them so: with an order of their own they would skip rows. Search
+ * results are read by date, whatever order the inbox is in, and snoozed mail by
+ * when it comes back; main cuts the pages the same way.
+ */
+export function flatListOrder(view: {
+  searchQuery?: string | null;
+  viewingSnoozed?: boolean | null;
+  folders?: Parameters<typeof conversationFoldersOf>[0];
+  /** All Inboxes holds mail of other accounts, whose folders are not these. */
+  listsSeveralAccounts: boolean;
+}): ThreadOrder {
+  return {
+    order: view.searchQuery ? 'date' : view.viewingSnoozed ? 'snoozed' : 'preference',
+    folders: view.listsSeveralAccounts ? null : conversationFoldersOf(view.folders),
+  };
+}
+
+/** The time of a row: see {@link EmailThread.listDate}. */
+export const threadListDate = (thread: Pick<EmailThread, 'listDate' | 'latestEmail'>): number => thread.listDate ?? thread.latestEmail.date;
+
+/** When the first snoozed message of a conversation comes back (Unix seconds), or null with none. */
+export function threadSnoozedUntil(thread: Pick<EmailThread, 'emails'>): number | null {
+  const times = thread.emails.filter(isSnoozedCopy).map((email) => email.snoozeUntil!);
+  return times.length > 0 ? Math.min(...times) : null;
+}
+
+/** The date of the newest snoozed message, as main breaks ties between conversations that come back together. */
+const newestSnoozedDate = (thread: Pick<EmailThread, 'emails'>): number =>
+  Math.max(0, ...thread.emails.filter(isSnoozedCopy).map((email) => email.date));
+
+/** Mail of it came back from a snooze, and nobody has opened it since. */
+export const threadCameBack = (thread: Pick<EmailThread, 'emails'>): boolean =>
+  thread.emails.some((email) => (email.tags || '').includes(`|${WAS_SNOOZED_TAG}|`));
+
+/** Where a row stands in the list, as the database and main rank it (`@sarvinbox/core/thread-order`). */
+const rankOfRow = (thread: EmailThread): ThreadRank => ({
+  // The conversation's own id, never the row key of All Inboxes: ties are broken as the database breaks them.
+  threadId: thread.latestEmail.threadId || thread.latestEmail.id,
+  accountId: thread.latestEmail.accountId ?? '',
+  date: threadListDate(thread),
+  score: thread.agentPriorityScore || 0,
+  awaiting: !!thread.awaitingScore,
+});
+
+/**
+ * Display order for thread lists, by the ONE order the pages are cut in
+ * (`compareThreadRank`): newest first by default; in priority order, new mail
+ * still waiting for its score, then agent score, date as tiebreak.
+ * `order: 'date'` keeps newest first even then: search results are read by
+ * date. Returns a new sorted array — callers pass the buildThreads output.
+ */
+export function sortThreadsForDisplay(threads: EmailThread[], { order = 'preference' }: ThreadOrder = {}): EmailThread[] {
+  // The Snoozed page arrives in this order (one just unsnoozed goes last, until it
+  // leaves), and the sort is stable. Mail that comes back together is newest first.
+  if (order === 'snoozed') {
+    return [...threads].sort((a, b) =>
+      (threadSnoozedUntil(a) ?? Infinity) - (threadSnoozedUntil(b) ?? Infinity) || newestSnoozedDate(b) - newestSnoozedDate(a));
+  }
+  const priorityFirst = order === 'preference' && isSmartPrioritizeEnabled();
+  return threads.map((thread) => ({ thread, rank: rankOfRow(thread) }))
+    .sort((a, b) => compareThreadRank(a.rank, b.rank, priorityFirst))
+    .map(({ thread }) => thread);
 }
 
 export function hasStarredFlag(email: EmailRecord): boolean {
@@ -170,23 +255,51 @@ export function isRead(email: EmailRecord): boolean {
   return (email.flags || []).includes('\\Seen');
 }
 
-// Folder tags whose copies must NOT count toward a thread's "unread" (and thus
-// bold) state. Keep in sync with THREAD_STATE_EXCLUDED_FOLDERS + liveUnreadSum in
-// packages/storage-node/src/repositories/thread-sql.ts — this is what makes the
-// client's bold definition match the DB folder-unread badge, the unread filter,
-// and the Unread section: a thread whose ONLY unread copy sits in Trash/Spam/
-// Junk (or is \Deleted) is NOT shown unread, exactly like the server counts.
-const UNREAD_EXCLUDED_FOLDER_TAGS = [
-  '|Trash|', '|Spam|', '|[Gmail]/Trash|', '|[Gmail]/Spam|',
-  '|Junk|', '|Junk Email|', '|Deleted Items|', '|deleted|',
-];
-
 /** True when this message counts as LIVE unread for the row's bold state —
- *  unread, not a draft, and not sitting in a Trash/Spam/Junk/deleted copy. */
-export function isUnreadCountable(email: EmailRecord): boolean {
-  if (isRead(email) || isDraft(email)) return false;
-  const tags = email.tags || '';
-  return !UNREAD_EXCLUDED_FOLDER_TAGS.some((t) => tags.includes(t));
+ *  unread, not a draft, and not a deleted or junked copy, as the server counts it. */
+export function isUnreadCountable(email: EmailRecord, folders?: ConversationFolders | null): boolean {
+  if (isRead(email) || isDraftEmail(email, folders)) return false;
+  return !isDeletedOrJunkCopy(email.tags, folders) && !(email.tags || '').includes('|deleted|');
+}
+
+/**
+ * The unread messages behind a row's bold. A row made of nothing but Trash or
+ * Spam mail is a row of that folder's own list (or a search hit in it): its
+ * unread mail is what the sidebar counts beside the folder, so it is bold.
+ */
+function unreadBehindRow(emails: EmailRecord[], folders?: ConversationFolders | null): EmailRecord[] {
+  const listedThere = emails.every((email) => isDeletedOrJunkCopy(email.tags, folders));
+  if (!listedThere) return emails.filter((email) => isUnreadCountable(email, folders));
+  return emails.filter((email) => !isRead(email) && !['|draft|', '|deleted|'].some((tag) => (email.tags || '').includes(tag)));
+}
+
+/**
+ * The folder a list shows, for what "unread" means in it: its path, or null for
+ * All Email. Undefined for a list that is no folder (a search, a category).
+ */
+export type ListFolder = string | null | undefined;
+
+/**
+ * Unread mail of the conversation as the list of `folder` counts it, which is
+ * how its sections and its Unread filter are read (`unreadInList`). Not the
+ * row's bold (`hasUnread`), which any unread copy sets.
+ */
+export function threadUnreadIn(thread: EmailThread, folder: ListFolder): UnreadState {
+  return folder === undefined
+    ? { unread: thread.hasUnread, importantUnread: thread.isImportant && thread.hasUnread }
+    : unreadInList(thread.emails, folder, thread.folders);
+}
+
+/** Does a conversation belong in a section of this filter, in the list of `folder`? Which of several takes it: {@link placeInSections}. */
+export function threadMatchesSection(thread: EmailThread, filter: SectionFilter, folder: ListFolder): boolean {
+  switch (filter) {
+    case 'important_unread': return threadUnreadIn(thread, folder).importantUnread;
+    case 'important': return thread.isImportant;
+    case 'unread': return threadUnreadIn(thread, folder).unread;
+    case 'starred': return thread.isStarred;
+    case 'everything_else': return true;
+    default: return false;
+  }
 }
 
 /**
@@ -205,15 +318,16 @@ export function isUnreadCountable(email: EmailRecord): boolean {
  * `categorySlugs` (the enabled AI categories, from `getCachedCategorySlugs()`)
  * is only consulted for `noCategory`; an EMPTY list means "defs not loaded yet"
  * → keep the thread, since guessing would hide mail that does match.
+ * `folder`: whose list it is, which decides what is unread in it ({@link threadUnreadIn}).
  */
 export function threadMatchesViewFilter(
   thread: EmailThread,
   filter?: ViewFilter | null,
   categorySlugs: string[] = [],
+  folder?: ListFolder,
 ): boolean {
   if (!filter) return true;
-  if (filter.isUnread === true && !thread.hasUnread) return false;
-  if (filter.isUnread === false && thread.hasUnread) return false;
+  if (typeof filter.isUnread === 'boolean' && threadUnreadIn(thread, folder).unread !== filter.isUnread) return false;
   if (filter.isFlagged && !thread.isStarred) return false;
   if (filter.hasAttachments && !thread.emails.some((e) => e.hasAttachments)) return false;
   if (filter.noCategory && categorySlugs.length > 0) {
@@ -240,9 +354,10 @@ export function threadStaysVisible(
   filter: ViewFilter | null | undefined,
   categorySlugs: string[],
   selectedEmailId?: string | null,
+  folder?: ListFolder,
 ): boolean {
   return (
-    threadMatchesViewFilter(thread, filter, categorySlugs) ||
+    threadMatchesViewFilter(thread, filter, categorySlugs, folder) ||
     (!!selectedEmailId && thread.emails.some((e) => e.id === selectedEmailId))
   );
 }
@@ -250,7 +365,8 @@ export function threadStaysVisible(
 /**
  * The FLAT list's render-time pass of {@link threadStaysVisible}.
  *
- * With no filter active it returns the input array UNCHANGED — same reference,
+ * `kept` are the rows the reader came through (`openedRows`), which stay as the
+ * open one does. With no filter active it returns the input array UNCHANGED — same reference,
  * so it can sit in a `useMemo` on the hot render path without manufacturing a
  * new array (and a re-render of every row) on every keystroke elsewhere.
  */
@@ -259,9 +375,11 @@ export function visibleThreadsUnderFilter(
   filter: ViewFilter | null | undefined,
   categorySlugs: string[],
   selectedEmailId?: string | null,
+  folder?: ListFolder,
+  kept?: ReadonlyMap<string, unknown>,
 ): EmailThread[] {
   if (!filter) return threads;
-  return threads.filter((t) => threadStaysVisible(t, filter, categorySlugs, selectedEmailId));
+  return threads.filter((t) => !!kept?.has(t.threadId) || threadStaysVisible(t, filter, categorySlugs, selectedEmailId, folder));
 }
 
 /**
@@ -278,6 +396,16 @@ export function visibleThreadsUnderFilter(
  */
 export function adjustTotalForFilteredOut(total: number | null | undefined, droppedCount: number): number {
   return Math.max(0, (total || 0) - Math.max(0, droppedCount));
+}
+
+/**
+ * Mail of the conversation is marked as spam but is not in Spam: the filter found
+ * it out after the user had opened, starred or snoozed it, so it stays where it
+ * is. Not once the user has said "Not spam".
+ */
+export function holdsSuspectedSpam(thread: Pick<EmailThread, 'emails' | 'folders'>): boolean {
+  return thread.emails.some((email) => (email.tags || '').includes('|spam|') && email.spamUserVerdict !== 'ham'
+    && !isDeletedOrJunkCopy(email.tags, thread.folders));
 }
 
 function getThreadImportanceScore(emails: EmailRecord[]): number {
@@ -321,7 +449,30 @@ export function draftRecipientDisplay(email: Pick<EmailRecord, 'toAddress' | 'cc
   return recipients.length > 0 ? [...new Set(recipients)].join(', ') : NO_RECIPIENTS_LABEL;
 }
 
-export function buildThreads(emails: EmailRecord[]): EmailThread[] {
+/**
+ * The message of a conversation that carries its categories: the newest one the
+ * user RECEIVED. The AI sorts incoming mail and a category's list shows it, so a
+ * category put on the user's own reply, or on a draft, was in no list. With
+ * nothing received, the newest message.
+ *
+ * Without the account's folders (All Inboxes, whose rows are of several accounts)
+ * a Sent folder may have any name, so mail in an INBOX goes first there.
+ */
+export function categoryMessageOf(emails: readonly EmailRecord[], folders?: ConversationFolders | null): EmailRecord | undefined {
+  const newestFirst = [...emails].sort((a, b) => b.date - a.date || compareConversationOrder(b, a));
+  const messages = newestFirst.filter((email) => !isDraftEmail(email, folders));
+  const inInbox = folders ? undefined : messages.find((email) => (email.tags || '').includes('|INBOX|'));
+  return inInbox ?? messages.find((email) => isReceivedCopy(email.tags, folders)) ?? messages[0] ?? newestFirst[0];
+}
+
+/** What stands in the sender's place on mail that has no From, as "(no subject)" does in the subject's. */
+export const NO_SENDER = '(no sender)';
+
+/** Who a message is from, as the lists and the reader name them. */
+export const senderName = (email: Pick<EmailRecord, 'fromName' | 'fromAddress'>): string => email.fromName || email.fromAddress || NO_SENDER;
+
+export function buildThreads(emails: EmailRecord[], options: ThreadOrder = {}): EmailThread[] {
+  const awaitingSince = awaitingScoreSince();
   const threadMap = new Map<string, EmailRecord[]>();
 
   for (const email of emails) {
@@ -334,7 +485,7 @@ export function buildThreads(emails: EmailRecord[]): EmailThread[] {
 
   const threadList: EmailThread[] = [];
   for (const [groupKey, threadEmails] of threadMap) {
-    const sortedAsc = [...threadEmails].sort((a, b) => a.date - b.date);
+    const sortedAsc = [...threadEmails].sort((a, b) => a.date - b.date || compareConversationOrder(a, b));
     // Row identity = the group key: the real threadId for normal views, and
     // account+thread for the unified view. This keeps dual-delivered copies as
     // DISTINCT rows for selection / hover / React keys / DOM anchors. It's UI-only
@@ -343,18 +494,18 @@ export function buildThreads(emails: EmailRecord[]): EmailThread[] {
     const threadId = groupKey;
     const oldestEmail = sortedAsc[0];
     const latestEmail = sortedAsc[sortedAsc.length - 1];
-    // The row's category badge follows the latest NON-DRAFT message: a draft
-    // reply is frequently the newest email but has no category, so using
-    // latestEmail.id would blank the badge even when the conversation IS
-    // categorized. Falls back to latestEmail when the thread is only a draft.
-    const nonDraftAsc = sortedAsc.filter((e: EmailRecord) => !isDraft(e));
-    const badgeEmailId = (nonDraftAsc.length > 0 ? nonDraftAsc[nonDraftAsc.length - 1] : latestEmail).id;
+    // The latest NON-DRAFT message: a draft reply is frequently the newest email.
+    // Falls back to latestEmail when the thread is only a draft.
+    const nonDraftAsc = sortedAsc.filter((e: EmailRecord) => !isDraftEmail(e, options.folders));
+    const newestMessage = nonDraftAsc.length > 0 ? nonDraftAsc[nonDraftAsc.length - 1] : latestEmail;
+    const badgeEmailId = newestMessage.id;
+    const awaitingScore = isAwaitingScore(newestMessage, awaitingSince);
     // A draft is the user's OWN message — it must never count as "unread mail",
     // or a thread with an AI-drafted reply shows bold/unread forever (clicking
     // can't clear it because the real message is already read).
-    const unreadEmails = sortedAsc.filter((e: EmailRecord) => isUnreadCountable(e));
+    const unreadEmails = unreadBehindRow(sortedAsc, options.folders);
     const firstUnreadEmail = unreadEmails.length > 0 ? unreadEmails[0] : null;
-    const draftCount = sortedAsc.filter((e: EmailRecord) => isDraft(e)).length;
+    const draftCount = sortedAsc.length - nonDraftAsc.length;
     // Show the real conversation size (Gmail-style): the whole-thread count
     // from the DB aggregate (Trash/Spam excluded, matching getByThread), so a
     // multi-message thread still shows "(N)" even when only one of its messages
@@ -376,12 +527,13 @@ export function buildThreads(emails: EmailRecord[]): EmailThread[] {
     const isStarred = typeof threadStarredFromDb === 'boolean'
       ? threadStarredFromDb
       : sortedAsc.some(e => hasStarredFlag(e));
-    // Computed from the LOADED rows (via isUnreadCountable) — NOT a DB aggregate.
+    // Computed from the LOADED rows (via unreadBehindRow) — NOT a DB aggregate.
     // This is deliberate: optimistic mark-read/unread flips the |read| tag on the
     // in-memory rows and rebuilds threads, so bold must re-derive from those rows
     // to update instantly. A cached thread aggregate would ignore the optimistic
     // flip and leave the row bold. isUnreadCountable applies the SAME predicate
-    // the DB badge/filter use (no |read|, not draft/deleted, not Trash/Spam/Junk),
+    // the DB badge/filter use (no |read|, not draft/deleted, not Trash/Spam/Junk
+    // outside those folders' own lists),
     // so bold and the counts share one definition while staying optimistic-safe.
     const hasUnread = unreadEmails.length > 0;
     const isPriority = isImportant || isStarred || hasUnread;
@@ -398,9 +550,9 @@ export function buildThreads(emails: EmailRecord[]): EmailThread[] {
     // Compute sender display using full-thread sender info from DB subqueries
     // (Trash/Spam excluded), matching the whole-thread messageCount above.
     // Use first names only when showing "A .. B" to save space in the list.
-    const firstSenderFull = oldestEmail.threadFirstSender || oldestEmail.fromName || oldestEmail.fromAddress || '';
-    const lastSenderFull = oldestEmail.threadLastSender || latestEmail.fromName || latestEmail.fromAddress || '';
-    const toFirstName = (name: string) => name.split(/\s+/)[0] || name;
+    const firstSenderFull = oldestEmail.threadFirstSender || senderName(oldestEmail);
+    const lastSenderFull = oldestEmail.threadLastSender || senderName(latestEmail);
+    const toFirstName = (name: string) => (name === NO_SENDER ? name : name.split(/\s+/)[0] || name);
     let senderDisplay: string;
     if (nonDraftAsc.length === 0) {
       // Only drafts loaded (the Drafts folder, or a lone new draft): name the
@@ -418,6 +570,7 @@ export function buildThreads(emails: EmailRecord[]): EmailThread[] {
       latestEmail,
       oldestEmail,
       badgeEmailId,
+      categoryEmailId: (categoryMessageOf(sortedAsc, options.folders) ?? newestMessage).id,
       hasUnread,
       unreadCount: unreadEmails.length,
       messageCount,
@@ -429,13 +582,16 @@ export function buildThreads(emails: EmailRecord[]): EmailThread[] {
       isPriority,
       importanceScore,
       agentPriorityScore,
+      awaitingScore,
+      listDate: options.order === 'date' ? latestEmail.date : Math.max(...sortedAsc.map(listDateOf)),
+      ...(options.folders ? { folders: options.folders } : {}),
       senderDisplay,
     });
   }
 
   // Single ordering point for every consumer (flat lists, section buckets,
   // AI box): date order, or score-first when Smart Prioritize is on.
-  return sortThreadsForDisplay(threadList);
+  return sortThreadsForDisplay(threadList, options);
 }
 
 // Section assignment (stateless, for AI Box and similar views)
@@ -449,6 +605,8 @@ export interface SectionData {
   loading?: boolean;
   /** 0-based current page for Gmail-style per-section pagination. */
   page?: number;
+  /** It could not be read, and there are no older rows to show: not the same as empty. */
+  failed?: boolean;
 }
 
 /**
@@ -472,6 +630,29 @@ export function sectionIsVisible(view: { hideWhenEmpty: boolean; threadCount: nu
   return !view.hideWhenEmpty || view.threadCount > 0;
 }
 
+/**
+ * Which rows each section shows: the first section a conversation fits takes it,
+ * and "Everything else" takes what no other section does, wherever it stands in
+ * the user's order. The same rule as the section queries (`sectionMembership`),
+ * and `matches` asks what a section holds as they do ({@link threadUnreadIn}), so
+ * a row an action just changed goes where the next read will put it, and never to
+ * two sections. The rows keep the order they came in.
+ */
+export function placeInSections<S extends Pick<InboxSection, 'id' | 'filter'>>(
+  threads: readonly EmailThread[],
+  sections: readonly S[],
+  matches: (thread: EmailThread, filter: SectionFilter) => boolean,
+): Map<string, EmailThread[]> {
+  const placed = new Map<string, EmailThread[]>(sections.map((section) => [section.id, []]));
+  const named = sections.filter((section) => section.filter !== 'none' && section.filter !== 'everything_else');
+  const rest = sections.find((section) => section.filter === 'everything_else');
+  for (const thread of threads) {
+    const section = named.find((candidate) => matches(thread, candidate.filter)) ?? rest;
+    if (section) placed.get(section.id)!.push(thread);
+  }
+  return placed;
+}
+
 export function assignThreadsToSections(
   threads: EmailThread[],
   sections: InboxSection[],
@@ -479,21 +660,20 @@ export function assignThreadsToSections(
 ): SectionData[] {
   const result: SectionData[] = [];
   const usedThreadIds = new Set<string>();
+  // The one order of a mail list, within each section too.
+  const ordered = sortThreadsForDisplay(threads);
 
   for (const section of sections) {
     if (section.filter === 'none') continue;
 
     let sectionThreads: EmailThread[];
     if (section.filter === 'everything_else') {
-      sectionThreads = threads.filter(t => !usedThreadIds.has(t.threadId));
+      sectionThreads = ordered.filter(t => !usedThreadIds.has(t.threadId));
     } else {
-      sectionThreads = threads.filter(t =>
+      sectionThreads = ordered.filter(t =>
         !usedThreadIds.has(t.threadId) && matchesFn(t, section.filter)
       );
     }
-
-    // Explicit date sort guarantees newest-first within each section
-    sectionThreads.sort((a, b) => b.latestEmail.date - a.latestEmail.date);
 
     if (section.maxItems > 0) {
       sectionThreads = sectionThreads.slice(0, section.maxItems);

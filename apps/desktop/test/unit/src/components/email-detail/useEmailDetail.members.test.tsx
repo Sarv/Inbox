@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import type { EmailRecord } from '@sarvinbox/core';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EmailDetailContext } from '../../../../../src/components/email-detail/types';
@@ -94,8 +95,8 @@ const baseState = () => ({
   fetchEmailBody: vi.fn(),
   loadingBodies: new Set<string>(),
   failedBodies: new Set<string>(),
-  snoozeEmail: vi.fn(),
-  unsnoozeEmail: vi.fn(),
+  snoozeEmails: vi.fn(),
+  unsnoozeEmails: vi.fn(),
   markAsStarred: vi.fn(),
   setEmailLabel: vi.fn(),
   restoreDraft: null,
@@ -103,7 +104,6 @@ const baseState = () => ({
   pendingSend: [],
   viewAccountId: null,
   getNavigationThreads: () => [],
-  getNavigationTotalCount: () => 0,
   _accountIdFor: () => undefined,
 });
 let state = baseState();
@@ -120,6 +120,7 @@ vi.mock('../../../../../src/store/email-store', () => ({
   ),
 }));
 
+const { consumePendingFilterDraft } = await import('../../../../../src/utils/filter-draft-bridge');
 const { useEmailDetail } = await import(
   '../../../../../src/components/email-detail/hooks/useEmailDetail'
 );
@@ -179,6 +180,29 @@ describe('useEmailDetail — unread-preserving review preview', () => {
     expect(state.markAsRead.mock.calls.every(([, read]) => read === true)).toBe(true);
   });
 
+  // THE regression: the open card is the conversation's FIRST message. When a
+  // later one was selected, that one was marked read a second time and the card
+  // in front of the user stayed unread, here and on the server.
+  it('marks the open card read when a later message is the selected one', async () => {
+    unreadThread();
+    // Mounted twice, as React does in development: the whole-thread pass is then
+    // cancelled, and this effect alone has to do it.
+    mounted = render(<StrictMode><Harness /></StrictMode>);
+    for (let i = 0; i < 3; i++) await settle();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx().displayEmail?.id).toBe('a');
+    expect(state.markAsRead.mock.calls.map(([id]) => id).sort()).toEqual(['a', 'b']);
+  });
+
+  // Breaks: a mail the user has just marked unread turns read again under their eyes.
+  it('leaves the card alone that the user marked unread', async () => {
+    unreadThread();
+    state.manuallyMarkedUnreadId = 'a' as never;
+    await mount();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(new Set(state.markAsRead.mock.calls.map(([id]) => id))).toEqual(new Set(['b']));
+  });
+
   it('cancels pending expanded-message and whole-thread read timers when switched into preview mode', async () => {
     unreadThread();
     await mount();
@@ -221,6 +245,19 @@ describe('useEmailDetail — unread-preserving review preview', () => {
     await ctx().handleMarkRead();
     expect(state.markAsRead).toHaveBeenCalledWith('a', true);
     expect(state.markAsRead).toHaveBeenCalledWith('b', true);
+  });
+});
+
+describe('useEmailDetail — "Filter messages like this"', () => {
+  // THE regression of FILTER-SAVED-IN-WRONG-ACCOUNT: from mail of another account in
+  // All Inboxes the filter was made for the active one, where that mail never comes.
+  it.each([['home', 'home'], [undefined, 'work']])('makes it for the account the mail is in (%s)', async (accountId, expected) => {
+    Object.assign(state, { activeAccountId: 'work' });
+    await mount();
+    ctx().handleFilterLikeThis({ ...B, accountId });
+    expect(consumePendingFilterDraft()).toMatchObject({ name: `From ${B.fromAddress}`, accountId: expected });
+    ctx().handleFilterLikeThis({ ...B, fromAddress: '' });
+    expect(consumePendingFilterDraft()).toBeNull();
   });
 });
 
@@ -374,6 +411,39 @@ describe('useEmailDetail — scrolling the expanded card into view', () => {
     await mount();
     vi.advanceTimersByTime(100);
     expect(scrolls).toHaveBeenCalledExactlyOnceWith({ behavior: 'smooth', block: 'center' });
+  });
+
+  // THE regression of MAIL-07: with every message unread the view jumped to the
+  // second one. The first stood above the window and was marked read unseen.
+  it('stays at the top when the first message is unread too', async () => {
+    const all = [A, B].map((row) => ({ ...row, tags: '|INBOX|' }));
+    state.emails = all;
+    state.threadEmails = all;
+    const scrolls = plantCard('b');
+    await mount();
+    vi.advanceTimersByTime(1_000);
+    expect(scrolls).not.toHaveBeenCalled();
+    // Both are open to read, the first one on screen.
+    expect(ctx().mainEmailExpanded).toBe(true);
+    expect([...ctx().expandedThreads]).toEqual(['b']);
+  });
+
+  // THE regression of MAIL-V-01: a message taller than the window was centred, so
+  // its text filled the window and who wrote it, and when, stood above. One that
+  // fits stays in the middle.
+  it.each([[900, 'start'], [600, 'center'], [200, 'center']])('shows a message %s px high from its %s in a pane of 600', async (height, block) => {
+    const pane = document.createElement('div');
+    pane.setAttribute('data-email-detail-scroll', '');
+    Object.defineProperty(pane, 'clientHeight', { value: 600 });
+    document.body.append(pane);
+    const scrolls = plantCard('b');
+    const card = document.getElementById('thread-b')!;
+    Object.defineProperty(card, 'offsetHeight', { value: height });
+    pane.append(card);
+    await mount();
+    vi.advanceTimersByTime(100);
+    pane.remove();
+    expect(scrolls).toHaveBeenCalledExactlyOnceWith({ behavior: 'smooth', block });
   });
 
   // A reply that folds into the open thread must be scrolled to, or it lands

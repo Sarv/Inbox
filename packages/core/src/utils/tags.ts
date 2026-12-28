@@ -6,6 +6,14 @@
 /** IMAP system flags mapped to our lowercase tag names. */
 export const FLAG_TAG_NAMES = ['read', 'starred', 'answered', 'draft', 'deleted'] as const;
 
+/**
+ * Tag names the app itself gives a meaning (a flag, a state, a folder's role): a label or
+ * category stored under one of them would read as that flag on every message carrying it.
+ */
+export const RESERVED_TAG_NAMES: readonly string[] = [
+  ...FLAG_TAG_NAMES, 'important', 'spam', 'snoozed', 'was_snoozed', 'bulk', 'unread', 'inbox', 'sent', 'trash', 'archive', 'drafts', 'junk',
+];
+
 const FLAG_TO_TAG: Record<string, string> = {
   '\\Seen': 'read',
   '\\Flagged': 'starred',
@@ -83,6 +91,21 @@ export function addTag(tags: string, tag: string): string {
 export function removeTag(tags: string, tag: string): string {
   const safeTag = sanitizeTagName(tag);
   return buildTags(parseTags(tags).filter((t) => t !== safeTag));
+}
+
+/**
+ * Take one change of a tags string (`before` became `after`) back out of what it
+ * is `now`: the tags the change added go, those it removed return, and whatever
+ * else has happened to the mail since stays. For an action the mail server
+ * refuses long after the click: writing `before` back whole would undo a label
+ * or a star the user set in the meantime.
+ */
+export function undoTagChange(now: string, before: string, after: string): string {
+  if (now === after) return before;
+  const had = parseTags(before);
+  const got = parseTags(after);
+  const kept = parseTags(now).filter((tag) => had.includes(tag) || !got.includes(tag));
+  return buildTags([...kept, ...had.filter((tag) => !got.includes(tag) && !kept.includes(tag))]);
 }
 
 /** Convert IMAP flags to our tag names (unknown custom `\Flags` kept lowercased). */

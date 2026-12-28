@@ -56,6 +56,11 @@ export interface SyncStateEvents {
   'new-email': (emailId: string, folderPath: string) => void;
   'email-updated': (emailId: string, folderPath: string, changes: string[]) => void;
   'email-deleted': (emailId: string, folderPath: string) => void;
+  /** A folder's list changed and no per-message event says so: a gap that was
+   *  filled, a message another client moved here, a membership put right. */
+  'folder-changed': (folderPath: string) => void;
+  /** The server refused an action for good: it is among the failed ones now. */
+  'action-failed': () => void;
 }
 
 /**
@@ -68,6 +73,8 @@ export class SyncStateManager extends EventEmitter {
   private _state: SyncState = 'idle';
   private _folderStates: Map<string, FolderSyncState> = new Map();
   private _startTime: number | null = null;
+  /** When the running sync last got something done. */
+  private _lastProgressAt = 0;
   private _lastError: Error | null = null;
   private _currentFolder: string | null = null;
   private _messagesProcessed = 0;
@@ -149,10 +156,10 @@ export class SyncStateManager extends EventEmitter {
   isSyncing(): boolean {
     if (this._state !== 'syncing') return false;
     if (this._startTime !== null) {
-      const age = Date.now() - this._startTime;
+      const age = Date.now() - this._lastProgressAt;
       if (age > SyncStateManager.STALE_SYNC_TIMEOUT_MS) {
         logger.warn(
-          `Stale global sync detected (running ${Math.round(age / 1000)}s without completion) — auto-resetting to idle`,
+          `Stale global sync detected (${Math.round(age / 1000)}s without progress) — auto-resetting to idle`,
         );
         this._currentFolder = null;
         this._startTime = null;
@@ -194,6 +201,7 @@ export class SyncStateManager extends EventEmitter {
     }
 
     this._startTime = Date.now();
+    this._lastProgressAt = this._startTime;
     this._lastError = null;
     this._messagesProcessed = 0;
     this._messagesTotal = 0;
@@ -235,8 +243,10 @@ export class SyncStateManager extends EventEmitter {
    * Update folder progress
    */
   updateFolderProgress(folderPath: string, processed: number, total?: number): void {
+    this._lastProgressAt = Date.now();
     const state = this._folderStates.get(folderPath);
     if (state) {
+      state.lastSyncTime = this._lastProgressAt;
       const delta = processed - state.messagesProcessed;
       state.messagesProcessed = processed;
       this._messagesProcessed += delta;
@@ -258,6 +268,7 @@ export class SyncStateManager extends EventEmitter {
     if (state) {
       state.status = 'completed';
     }
+    this._lastProgressAt = Date.now();
 
     if (this._currentFolder === folderPath) {
       this._currentFolder = null;
@@ -369,6 +380,20 @@ export class SyncStateManager extends EventEmitter {
    */
   emitEmailDeleted(emailId: string, folderPath: string): void {
     this.emit('email-deleted', emailId, folderPath);
+  }
+
+  /**
+   * Emit that a folder's list changed without per-message events
+   */
+  emitFolderChanged(folderPath: string): void {
+    this.emit('folder-changed', folderPath);
+  }
+
+  /**
+   * Emit that the server refused an action for good, which waits among the failed ones now
+   */
+  emitActionFailed(): void {
+    this.emit('action-failed');
   }
 
   /**

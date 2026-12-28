@@ -1,3 +1,17 @@
+import { format, isSameDay, isSameYear } from 'date-fns';
+
+import { clockTime } from './clock';
+
+/**
+ * The date of a list row (Unix seconds): the time for today, "Dec 16" for this
+ * year, "Dec 16, 2025" for another one. Never a time alone for an older mail.
+ */
+export function formatListDate(seconds: number, now: Date = new Date()): string {
+  const date = new Date(seconds * 1000);
+  if (isSameDay(date, now)) return clockTime(date.getTime());
+  return format(date, isSameYear(date, now) ? 'MMM d' : 'MMM d, yyyy');
+}
+
 /**
  * Format a snooze_until timestamp as a human-readable countdown.
  * @param snoozeUntil Unix timestamp in seconds

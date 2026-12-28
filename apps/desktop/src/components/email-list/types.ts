@@ -9,8 +9,10 @@ export interface ThreadActions {
   onToggleStar: (emailId: string, currentlyStarred: boolean, e: React.MouseEvent) => void;
   onArchive: (emailId: string, e: React.MouseEvent) => void;
   onDelete: (emailId: string, e: React.MouseEvent) => void;
+  /** Only while Trash is listed: a row there offers Restore, and Delete is for good. */
+  onRestore?: (emailId: string, e: React.MouseEvent) => void;
   onToggleRead: (emailId: string, isRead: boolean, e: React.MouseEvent) => void;
-  onSnooze: (emailId: string, snoozeUntil: number, e: React.MouseEvent) => void;
+  onSnooze: (emailId: string, snoozeUntil: number) => void;
   onUnsnooze: (emailId: string) => Promise<void>;
 }
 
@@ -60,7 +62,7 @@ export interface ThreadRowProps {
 export interface SnoozeDropdownProps {
   emailId?: string;
   isSnoozed?: boolean;
-  onSnooze?: (emailId: string, snoozeUntil: number, e: React.MouseEvent) => void;
+  onSnooze?: (emailId: string, snoozeUntil: number) => void;
   onBulkSnooze?: (snoozeUntil: number) => void;
   onUnsnooze?: (emailId: string) => Promise<void>;
   onClose: () => void;
@@ -159,10 +161,12 @@ export interface BulkActionBarProps {
   onBulkMove: (folderId: string) => void;
   /** Copy the selection to a chosen folder (originals stay). */
   onBulkCopy: (folderId: string) => void;
-  /** Current view is Trash: swap Archive/Report-spam for "Restore to Inbox". */
+  /** Current view is Trash: swap Archive/Report-spam for "Restore from Trash". */
   isTrashView?: boolean;
   /** Current view is Spam: swap "Report spam" for "Not spam — move to Inbox". */
   isSpamView?: boolean;
+  /** The accounts the selection belongs to: Move and Copy go to a folder of one. */
+  selectedAccountIds?: string[];
 }
 
 export interface LoadMoreIndicatorProps {

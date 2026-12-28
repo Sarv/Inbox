@@ -5,6 +5,7 @@ import {
   describeDuplicateRoles,
   classifyFolder,
   findFolderByType,
+  findInboxFolder,
   folderTypeMatchStrength,
   isTrashFolder,
   isSpamFolder,
@@ -506,5 +507,28 @@ describe('isStarredFolder — exact, not substring', () => {
     for (const path of ['Startups', 'Clients/Restart', 'Mustard', 'Stars', 'Starred clients', 'Unstarred']) {
       expect([path, isStarredFolder({ path })]).toEqual([path, false]);
     }
+  });
+});
+
+describe('findInboxFolder', () => {
+  const folder = (path: string, specialUse: string | null = null) => ({ path, specialUse });
+
+  // Breaks: All Inboxes lists "Archive/Inbox" as the account's inbox when the
+  // server names it first, and the newest mail of that account is missing.
+  it('is the INBOX by its whole path, whatever comes first and whatever others are called', () => {
+    const inbox = folder('INBOX');
+    expect(findInboxFolder([folder('Archive/Inbox'), folder('Clients.INBOX'), inbox])).toBe(inbox);
+    expect(findInboxFolder([folder('Shared', '\\Inbox'), inbox])).toBe(inbox);
+    expect(findInboxFolder([folder('Archive/Inbox')])).toBeNull();
+    expect(findInboxFolder([])).toBeNull();
+  });
+
+  // Breaks: an account whose server spells it another way has no inbox at all.
+  it('is found in any case, or by what the server says it is for', () => {
+    const spelled = folder('Inbox');
+    const marked = folder('Eingang', '\\Inbox');
+    expect(findInboxFolder([folder('Archive/Inbox'), spelled])).toBe(spelled);
+    expect(findInboxFolder([folder('Archive/Inbox'), marked])).toBe(marked);
+    expect(findInboxFolder([{ specialUse: null }, spelled])).toBe(spelled);
   });
 });

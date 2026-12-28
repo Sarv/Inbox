@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
-import { SEND_ATTEMPT_FAILED_MESSAGE, SEND_GAVE_UP_MESSAGE, SENT_COPY_PENDING_MESSAGE, SendQueue } from '../../../src/smtp/send-queue';
+import { SEND_ATTEMPT_FAILED_MESSAGE, SEND_GAVE_UP_MESSAGE, SEND_NO_CONNECTION_MESSAGE, SEND_NO_SERVER_MESSAGE, SEND_OTHERS_HAVE_IT_MESSAGE, SEND_PARTLY_REFUSED_MESSAGE, SEND_WAITING_FOR_SERVER_MESSAGE, SENT_COPY_PENDING_MESSAGE, SendQueue } from '../../../src/smtp/send-queue';
+import { HANDED_OVER_STATUS, SEND_MAYBE_SENT_MESSAGE } from '../../../src/smtp/send-status';
 import { captureLogs, type CapturedLogs } from '../../../src/test-support/log-capture';
-import type { SendEmailOptions } from '../../../src/types/smtp';
+import type { SendEmailOptions, SendHooks } from '../../../src/types/smtp';
 import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
 
 // Regression for the "quit within the undo window loses the whole email" bug.
@@ -26,6 +27,7 @@ interface Row {
   sent_append_pending?: boolean;
   raw_mime?: string | null;
   message_id?: string | null;
+  created_at?: number;
 }
 
 // Minimal, faithful in-memory stand-in for the pending_sends methods SendQueue
@@ -44,7 +46,7 @@ function makeFakeStorage() {
     lastError: r.last_error ?? null,
     nextRetryAt: r.next_retry_at,
     scheduledAt: r.scheduled_at ?? null,
-    createdAt: 0,
+    createdAt: r.created_at ?? 0,
     updatedAt: 0,
     smtpAccepted: r.smtp_accepted ?? false,
     sentAppendPending: r.sent_append_pending ?? false,
@@ -107,6 +109,10 @@ function makeFakeStorage() {
       const r = rows.get(id); if (r) { r.status = 'failed'; r.last_error = lastError ?? null; }
     },
     async deletePendingSend(id: number) { rows.delete(id); },
+    async discardPendingSend(id: number) {
+      if (rows.get(id)?.status !== 'executing') rows.delete(id);
+      return !rows.has(id);
+    },
     async cancelHeldSend(id: number) {
       const r = rows.get(id);
       if (r && r.status === 'pending' && r.next_retry_at != null && r.next_retry_at > now()) { rows.delete(id); return true; }
@@ -797,7 +803,7 @@ describe('SendQueue Sent-folder APPEND', () => {
     // Crash-safety: the marker exists while the append runs, so a crash here
     // resumes as append-only instead of re-sending.
     expect(markedBeforeAppend).toEqual({ accepted: true, pending: true });
-    expect(appendSentFn).toHaveBeenCalledWith(RAW, '<m@x>', PAYLOAD);
+    expect(appendSentFn).toHaveBeenCalledWith(RAW, '<m@x>', expect.objectContaining(PAYLOAD));
     expect(storage.rows.size).toBe(0);                 // completed → row gone
   });
 
@@ -822,7 +828,7 @@ describe('SendQueue Sent-folder APPEND', () => {
     const queue = new SendQueue();
     queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => connected, appendSentFn: appendSentFn as any });
     await queue.enqueueAndSend(PAYLOAD);
-    expect(appendSentFn).toHaveBeenCalledWith(RAW, '', PAYLOAD);
+    expect(appendSentFn).toHaveBeenCalledWith(RAW, '', expect.objectContaining(PAYLOAD));
   });
 
   it('reports success when the append fails, keeps the marker, and completes it later WITHOUT re-sending', async () => {
@@ -918,6 +924,20 @@ describe('SendQueue Sent-folder APPEND', () => {
   // CASA 6.2.1 / log privacy. Breaks: the IMAP failure's text (which can
   // quote the server, a folder the user named) becomes the row's text, which
   // the Outbox shows, or a log line.
+  // Breaks: the Outbox's line for every mail sent names the user's mail domain.
+  it.each([true, false])('names a sent message without its domain (Sent copy owed: %s)', async (needsSentAppend) => {
+    const queue = makeQueue(needsSentAppend);
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      sendFn.mockResolvedValue({ success: true, messageId: '<unique-1@sentinel.example>', rawMessage: 'raw', needsSentAppend });
+      await queue.enqueueAndSend(PAYLOAD);
+      expect(logs.containing('succeeded (messageId=unique-1)')).toHaveLength(1);
+      expect(logs.containing('sentinel')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+  });
+
   it('stores a fixed sentence for a deferred Sent copy and logs only its kind', async () => {
     appendSentFn.mockRejectedValue(Object.assign(new Error('NO [TRYCREATE] sentinel-folder does not exist'), { code: 'TRYCREATE' }));
     const queue = makeQueue(true);
@@ -1367,5 +1387,954 @@ describe('SendQueue — one transmission per send', () => {
     expect(() => queue.initialize({ storage: storage as any, sendFn: slowSend as any, isConnected: () => false })).not.toThrow();
     expect(() => queue.initialize({ storage: makeFakeStorage() as any, sendFn: slowSend as any, isConnected: () => true }))
       .toThrow(/cannot be re-pointed/);
+  });
+});
+
+// What breaks if this block fails: a message written on a train, or while the
+// office server is down, is given up on after a few minutes; or one the server
+// may already have taken is sent again without end.
+describe('SendQueue — a server that cannot be reached', () => {
+  const MINUTE = 60;
+  const DAY = 24 * 60 * MINUTE;
+  let storage: ReturnType<typeof makeFakeStorage>;
+  let sendFn: Mock;
+  let givenUp: Mock<() => void>;
+  let queue: SendQueue;
+  let connected: boolean;
+
+  const unreached = { success: false, transient: true, failure: 'no-connection', error: 'connect ECONNREFUSED' };
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const row = (id: number) => storage.rows.get(id)!;
+  /** A message in the outbox since now. */
+  const add = async (): Promise<number> => {
+    const id = await storage.savePendingSend(PAYLOAD);
+    row(id).created_at = nowSec();
+    return id;
+  };
+  /** Let time pass with the app's own drain running, once a minute. */
+  const run = async (seconds: number) => {
+    for (let passed = 0; passed < seconds; passed += MINUTE) {
+      vi.setSystemTime(Date.now() + MINUTE * 1000);
+      await queue.processQueue();
+    }
+  };
+  const wire = () => {
+    const made = new SendQueue();
+    made.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => connected, onGivenUp: givenUp });
+    return made;
+  };
+
+  beforeEach(() => {
+    storage = makeFakeStorage();
+    connected = true;
+    sendFn = vi.fn(async () => unreached);
+    givenUp = vi.fn<() => void>();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-08-19T00:00:00Z'));
+    queue = wire();
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  // Regression (workflow-tools-1): five tries, all used up within eight minutes
+  // of no network, and the message was marked as failed for good.
+  it('keeps a message waiting through an hour with no network, then sends it once', async () => {
+    const id = await add();
+    await run(60 * MINUTE);
+    expect(row(id)).toMatchObject({ status: 'pending', retry_count: 0, last_error: SEND_WAITING_FOR_SERVER_MESSAGE });
+
+    sendFn.mockImplementation(async () => ({ success: true }));
+    const before = sendFn.mock.calls.length;
+    await run(60 * MINUTE);
+    expect(sendFn.mock.calls.length).toBe(before + 1);
+    expect(storage.rows.size).toBe(0);
+    expect(givenUp).not.toHaveBeenCalled();
+  });
+
+  it.each(['not-connected', 'not-initialized'])('does not count a try made with no sending connection (%s)', async (failure) => {
+    sendFn.mockImplementation(async () => ({ ...unreached, failure }));
+    const id = await add();
+    await run(60 * MINUTE);
+    expect(row(id)).toMatchObject({ status: 'pending', retry_count: 0 });
+  });
+
+  // Breaks: the waits grow to hours, and mail leaves long after the network is back.
+  it('never waits more than 15 minutes between two tries', async () => {
+    const id = await add();
+    let longest = 0;
+    for (let i = 0; i < 200; i++) {
+      vi.setSystemTime(Math.max(Date.now(), (row(id).next_retry_at ?? 0) * 1000));
+      await queue.processQueue();
+      longest = Math.max(longest, row(id).next_retry_at! - nowSec());
+    }
+    expect(longest).toBe(15 * MINUTE);
+  });
+
+  // Breaks: a message no server will ever take waits in silence for ever.
+  it('stops after three days, says why, and tells the user', async () => {
+    const id = await add();
+    await run(3 * DAY - 30 * MINUTE);
+    expect(row(id).status).toBe('pending');
+    expect(givenUp).not.toHaveBeenCalled();
+    await run(60 * MINUTE);
+    expect(row(id)).toMatchObject({ status: 'failed', last_error: SEND_NO_SERVER_MESSAGE });
+    expect(givenUp).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: a laptop closed from Friday to Tuesday gives up on the first try of
+  // Tuesday morning, before its Wi-Fi is up.
+  it('does not give up on the first tries after days asleep, or after a restart', async () => {
+    const id = await add();
+    await run(60 * MINUTE); // an hour offline, then the lid is closed
+    vi.setSystemTime(Date.now() + 4 * DAY * 1000);
+    await queue.processQueue();
+    expect(row(id).status).toBe('pending');
+    queue = wire();
+    await run(2 * MINUTE);
+    expect(row(id).status).toBe('pending');
+    await run(30 * MINUTE); // awake, and still nothing answers
+    expect(row(id).status).toBe('failed');
+  });
+
+  // Breaks: a message scheduled for next week has "waited" a week when its time comes.
+  it('counts the three days from the time a scheduled message was due', async () => {
+    const id = await storage.scheduleSend(PAYLOAD, nowSec() + 7 * DAY);
+    row(id).created_at = nowSec();
+    vi.setSystemTime(Date.now() + 7 * DAY * 1000);
+    await run(2 * DAY);
+    expect(row(id).status).toBe('pending');
+    await run(DAY + 30 * MINUTE);
+    expect(row(id).status).toBe('failed');
+    expect(givenUp).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a message waiting when its age cannot be read', async () => {
+    const id = await add();
+    await run(3 * DAY - 30 * MINUTE);
+    storage.getAllSends = async () => { throw new Error('database is locked'); };
+    await run(60 * MINUTE);
+    expect(row(id).status).toBe('pending');
+  });
+
+  // THE safety rule: a connection lost after the message was handed over keeps
+  // the five-try limit, or the recipient gets a copy for every try of three days.
+  it('still gives up after the retry limit when a connection was made', async () => {
+    sendFn.mockImplementation(async () => ({ success: false, transient: true, failure: 'ESOCKET', error: 'read ECONNRESET' }));
+    const id = await add();
+    await run(DAY);
+    expect(sendFn).toHaveBeenCalledTimes(6); // the first try and five retries
+    expect(row(id)).toMatchObject({ status: 'failed', last_error: SEND_GAVE_UP_MESSAGE });
+    expect(givenUp).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: tries that never left this computer, between two that did, hide the
+  // limit or reset it.
+  it('keeps the count of real failures across tries that never connected', async () => {
+    const lost = { success: false, transient: true, failure: 'ESOCKET', error: 'x' };
+    const id = await add();
+    sendFn.mockResolvedValueOnce(lost).mockResolvedValueOnce(lost);
+    await run(60 * MINUTE);
+    expect(row(id)).toMatchObject({ status: 'pending', retry_count: 2 });
+  });
+
+  // Breaks: ten waiting messages each wait out a two-minute connect timeout, one
+  // after another, on every drain.
+  it('stops a drain at the first message that cannot reach the server', async () => {
+    await add(); await add(); await add();
+    vi.setSystemTime(Date.now() + 1000);
+    expect(await queue.processQueue()).toEqual({ sent: 0, queued: 3, failed: 0 });
+    expect(sendFn).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: back online, and the message still waits out the rest of its 15 minutes.
+  it('makes only the messages that waited for the server due when it is back', async () => {
+    const id = await add();
+    await run(60 * MINUTE);
+    const scheduled = await storage.scheduleSend(PAYLOAD, nowSec() + DAY);
+    const held = await storage.savePendingSend(PAYLOAD, nowSec() + 20);
+    const moved = await add(); // failed once, then moved to a time the user chose
+    Object.assign(row(moved), { last_error: SEND_WAITING_FOR_SERVER_MESSAGE, scheduled_at: nowSec() + DAY, next_retry_at: nowSec() + DAY });
+    const greylisted = await add();
+    Object.assign(row(greylisted), { last_error: '450 later', retry_count: 1, next_retry_at: nowSec() + 300 });
+
+    await queue.wakeUnreached();
+    expect((await storage.getDueSends(nowSec())).map((send) => send.id)).toEqual([id]);
+    expect(row(scheduled).next_retry_at).toBe(nowSec() + DAY);
+    expect(row(held).next_retry_at).toBe(nowSec() + 20);
+
+    // And the waits start short again.
+    await queue.processQueue();
+    expect(row(id).next_retry_at! - nowSec()).toBe(15);
+  });
+
+  it('waking never throws: not before it is wired, nor when the outbox cannot be read', async () => {
+    await expect(new SendQueue().wakeUnreached()).resolves.toBeUndefined();
+    storage.getAllSends = async () => { throw new Error('locked'); };
+    await expect(queue.wakeUnreached()).resolves.toBeUndefined();
+  });
+
+  // Breaks: a notice for a failure the composer is already showing the user.
+  it('tells the user only about a message nobody was watching', async () => {
+    sendFn.mockImplementation(async () => ({ success: false, transient: false, failure: 'EENVELOPE', error: 'refused' }));
+    const retried = await add(); // the user pressed Retry on a failed one
+    row(retried).last_error = SEND_GAVE_UP_MESSAGE;
+    await queue.processQueue();
+    expect(givenUp).not.toHaveBeenCalled();
+
+    await storage.scheduleSend(PAYLOAD, nowSec() + 10);
+    await run(MINUTE);
+    expect(givenUp).toHaveBeenCalledTimes(1);
+  });
+
+  // The app was started with no network, or the server refused the sign-in: no
+  // connection was ever opened, so nothing is tried. These messages waited without
+  // end, with no reason in the Outbox and no word to the user.
+  describe('with no sending connection', () => {
+    beforeEach(() => { connected = false; });
+
+    it('says why a message waits, tries nothing, and sends it once connected', async () => {
+      const id = await add();
+      await run(2 * MINUTE);
+      expect(row(id)).toMatchObject({ status: 'pending', retry_count: 0, last_error: SEND_NO_CONNECTION_MESSAGE });
+      const written = vi.spyOn(storage, 'updatePendingSendAttempt');
+      await run(60 * MINUTE);
+      expect(written).not.toHaveBeenCalled(); // once, not at every look
+      expect(sendFn).not.toHaveBeenCalled();
+
+      connected = true;
+      sendFn.mockImplementation(async () => ({ success: true }));
+      await run(MINUTE);
+      expect(sendFn).toHaveBeenCalledTimes(1);
+      expect(storage.rows.size).toBe(0);
+    });
+
+    // Breaks: every start of the app calls the messages in the Outbox stuck for a
+    // moment, before the window had the time to connect.
+    it('leaves the rows alone in the first moments, and reports nothing', async () => {
+      const id = await add();
+      expect(await queue.processQueue()).toEqual({ sent: 0, queued: 0, failed: 0 });
+      vi.setSystemTime(Date.now() + 10_000);
+      expect(await queue.processQueue()).toEqual({ sent: 0, queued: 0, failed: 0 });
+      expect(row(id).last_error ?? null).toBeNull();
+      // A connection in between starts the wait anew.
+      vi.setSystemTime(Date.now() + 10_000);
+      connected = true;
+      sendFn.mockImplementation(async () => ({ success: true }));
+      await queue.processQueue();
+      connected = false;
+      const next = await add();
+      await queue.processQueue();
+      expect(row(next).last_error ?? null).toBeNull();
+    });
+
+    it('stops after three days, says why, and tells the user once', async () => {
+      const ids = [await add(), await add()];
+      await run(3 * DAY - 30 * MINUTE);
+      expect(ids.map((id) => row(id).status)).toEqual(['pending', 'pending']);
+      expect(givenUp).not.toHaveBeenCalled();
+      await run(60 * MINUTE);
+      for (const id of ids) expect(row(id)).toMatchObject({ status: 'failed', last_error: SEND_NO_SERVER_MESSAGE });
+      expect(givenUp).toHaveBeenCalledTimes(1);
+      expect(sendFn).not.toHaveBeenCalled();
+    });
+
+    // Breaks: a laptop opened on Tuesday gives up on Friday's mail before its Wi-Fi is up.
+    it('does not give up in the first minutes after days asleep, or after a restart', async () => {
+      const id = await add();
+      await run(60 * MINUTE);
+      vi.setSystemTime(Date.now() + 4 * DAY * 1000);
+      await run(10 * MINUTE);
+      expect(row(id).status).toBe('pending');
+      queue = wire();
+      await run(10 * MINUTE);
+      expect(row(id).status).toBe('pending');
+      await run(10 * MINUTE); // awake for a quarter of an hour, and still no connection
+      expect(row(id).status).toBe('failed');
+    });
+
+    // Breaks: Undo, or the time the user chose, is lost to a message about the server.
+    it('touches no message that is held for Undo, scheduled, or being sent', async () => {
+      const scheduled = await storage.scheduleSend(PAYLOAD, nowSec() + 5 * DAY);
+      const sending = await add();
+      row(sending).status = 'executing';
+      const copyOwed = await add();
+      await storage.markSendAppendPending(copyOwed, 'mime', '<m@x>');
+      await run(4 * DAY);
+      const held = await storage.savePendingSend(PAYLOAD, nowSec() + 90);
+      await run(MINUTE);
+      expect(row(scheduled)).toMatchObject({ status: 'pending', next_retry_at: row(scheduled).scheduled_at });
+      expect(row(held)).toMatchObject({ status: 'pending' });
+      expect(row(sending).status).toBe('executing');
+      expect(row(copyOwed).status).toBe('append_pending');
+      for (const id of [scheduled, held, sending, copyOwed]) expect(row(id).last_error ?? null).toBeNull();
+    });
+
+    // Its three days start when it was due, not when it was written.
+    it('counts from the time a scheduled message was due, and keeps the count of real failures', async () => {
+      const id = await storage.scheduleSend(PAYLOAD, nowSec() + 7 * DAY);
+      Object.assign(row(id), { created_at: nowSec(), retry_count: 2 });
+      vi.setSystemTime(Date.now() + 7 * DAY * 1000);
+      await run(2 * DAY);
+      expect(row(id)).toMatchObject({ status: 'pending', retry_count: 2, last_error: SEND_NO_CONNECTION_MESSAGE });
+    });
+
+    // Breaks: an outbox that cannot be read is taken for one with nothing in it, or changed.
+    it('changes nothing when the outbox cannot be read, and looks again', async () => {
+      const id = await add();
+      await run(MINUTE);
+      const read = vi.spyOn(storage, 'getDueSends').mockRejectedValueOnce(new Error('database is locked'));
+      await expect(run(MINUTE)).rejects.toThrow('database is locked');
+      expect(row(id).status).toBe('pending');
+      read.mockRestore();
+      await run(MINUTE);
+      expect(row(id).last_error).toBe(SEND_NO_CONNECTION_MESSAGE);
+    });
+
+    // Breaks: one failed write, and the message is taken for one being sent: no
+    // drain picks it up again before the next start of the app.
+    it.each([['the reason', 'updatePendingSendAttempt', MINUTE], ['the end of the wait', 'markPendingSendFailed', 3 * DAY]] as const)(
+      'keeps a message waiting when %s cannot be written, and writes it later', async (_what, write, waited) => {
+        const id = await add();
+        vi.spyOn(storage, write).mockRejectedValueOnce(new Error('disk full'));
+        await expect(run(waited + MINUTE)).rejects.toThrow('disk full');
+        expect(row(id).status).toBe('pending');
+        await run(MINUTE);
+        expect(row(id).last_error).toBe(write === 'markPendingSendFailed' ? SEND_NO_SERVER_MESSAGE : SEND_NO_CONNECTION_MESSAGE);
+      });
+
+    // Two drains, or a cancel, between the read and the write.
+    it('leaves a message alone that somebody else took first', async () => {
+      const id = await add();
+      await run(MINUTE);
+      vi.spyOn(storage, 'claimPendingSend').mockResolvedValue(false);
+      await run(4 * DAY);
+      expect(row(id)).toMatchObject({ status: 'pending' });
+      expect(givenUp).not.toHaveBeenCalled();
+    });
+
+    // Breaks: it waited for days, was refused at last, and nobody is told.
+    it('tells the user when the message is refused after such a wait', async () => {
+      await add();
+      await run(5 * MINUTE);
+      connected = true;
+      sendFn.mockImplementation(async () => ({ success: false, transient: false, failure: 'EENVELOPE', error: 'refused' }));
+      await run(MINUTE);
+      expect(givenUp).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('SendQueue — what a message is called and who gets it', () => {
+  type Sent = SendEmailOptions & { queued: NonNullable<SendEmailOptions['queued']> };
+  const REFUSED = ['gone@x.example'];
+  const partly = () => ({ success: true, messageId: '<m@x>', needsSentAppend: false, refused: REFUSED });
+  let storage: ReturnType<typeof makeFakeStorage>;
+  let sendFn: Mock<any[], any>;
+  const told = { givenUp: vi.fn(), refused: vi.fn(), started: vi.fn() };
+  const wire = (over: Record<string, unknown> = {}) => {
+    const queue = new SendQueue();
+    queue.initialize({ storage: storage as any, sendFn: sendFn as any, isConnected: () => true,
+      onGivenUp: told.givenUp, onPartlyRefused: told.refused, onAttemptStarted: told.started, ...over });
+    return queue;
+  };
+  const rows = () => [...storage.rows.values()];
+  const sentAs = () => sendFn.mock.calls.map(([payload]) => (payload as Sent).queued);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-12-24T09:00:00Z'));
+    storage = makeFakeStorage();
+    sendFn = vi.fn(async () => ({ success: true, messageId: '<m@x>', needsSentAppend: false }));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  // Breaks (W8): THE regression. The app ends after the server took the message
+  // and before the row was marked: the recipient gets it twice, as two messages.
+  it('sends a message again after a crash under the name it had', async () => {
+    let crash = () => { /* set below */ };
+    sendFn.mockImplementationOnce(() => new Promise((_resolve, reject) => { crash = () => reject(new Error('ended')); }));
+    const { messageId } = await wire().enqueueHeld(PAYLOAD, 0);
+    void wire().processQueue();
+    await vi.waitFor(() => expect(rows()[0]!.status).toBe('executing'));
+
+    const afterRestart = wire();
+    await afterRestart.loadFromStorage();
+    await afterRestart.processQueue();
+    expect(sentAs().map((queued) => queued.messageId)).toEqual([messageId, messageId]);
+    crash();
+  });
+
+  // Breaks: two messages share a name, and the second is dropped as a copy; or
+  // the window decides what a message is called and who gets it.
+  it('names every message itself, on every way into the Outbox', async () => {
+    const queue = wire({ newMessageId: (() => { let n = 0; return () => `<${++n}@own.example>`; })() });
+    const forged = { ...PAYLOAD, queued: { messageId: '<forged@x>', at: 5, dateMs: 5, onlyTo: ['a@b.com'] } };
+    await queue.enqueueAndSend(forged);
+    await queue.enqueueHeld(forged, 5000);
+    await queue.scheduleSend(forged, Date.now() / 1000 + 60);
+    const at = Date.now() / 1000;
+    expect(sentAs()).toEqual([{ messageId: '<1@own.example>', at }]);
+    expect(rows().map((row) => (row.payload as Sent).queued)).toEqual([{ messageId: '<2@own.example>', at }, { messageId: '<3@own.example>', at }]);
+    expect((await wire().enqueueHeld({ ...PAYLOAD, from: 'Me <me@mine.example>' }, 5000)).messageId).toMatch(/^<\d+\.\w+@mine\.example>$/);
+  });
+
+  // Breaks (W1): THE regression. The message counts as sent and leaves the
+  // Outbox, and the person it did not reach is never heard of.
+  it.each([[false], [true]])('keeps the message for the people the server refused (Sent copy owed: %s)', async (needsSentAppend) => {
+    sendFn.mockResolvedValueOnce({ ...partly(), needsSentAppend, rawMessage: 'raw' });
+    const queue = wire({ appendSentFn: async () => {} });
+    const { id } = await queue.enqueueHeld(PAYLOAD, 5000);
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'sent', refused: REFUSED, sent: 1, failed: 0 });
+
+    expect(rows()).toMatchObject([{ status: 'failed', last_error: SEND_PARTLY_REFUSED_MESSAGE }]);
+    expect((rows()[0]!.payload as Sent)).toMatchObject({ ...PAYLOAD, queued: { messageId: '<m@x>', at: Date.now() / 1000, dateMs: Date.now(), onlyTo: REFUSED } });
+    // Nothing is sent again by itself.
+    vi.setSystemTime(Date.now() + 86_400_000);
+    await queue.processQueue();
+    expect(sendFn).toHaveBeenCalledTimes(1);
+    // The window was open and has the answer; nobody else is told.
+    expect(told.refused).not.toHaveBeenCalled();
+  });
+
+  // "Retry" of the copy that is kept for the people the server refused.
+  describe('a kept copy that is sent again and fails', () => {
+    const MINUTE = 60_000;
+    /** The copy as the Outbox has it after the first send, with Retry pressed. */
+    const retried = async (over: Record<string, unknown> = {}) => {
+      sendFn.mockResolvedValueOnce(partly());
+      const queue = wire(over);
+      const { id } = await queue.enqueueHeld(PAYLOAD, 5000);
+      await queue.commitHeld(id);
+      const [copy] = rows();
+      Object.assign(copy!, { status: 'pending', retry_count: 0, next_retry_at: null, created_at: Date.now() / 1000 });
+      return { queue, copy: copy! };
+    };
+
+    // Breaks: THE regression. The row says that the server did not accept the
+    // message, as if nobody had it, and the user writes it to everybody anew.
+    it('says again that everyone else has it when they are refused again', async () => {
+      const { queue, copy } = await retried();
+      sendFn.mockResolvedValueOnce({ success: false, transient: false, failure: 'EENVELOPE', error: 'The server did not accept a recipient.', refused: REFUSED });
+      await queue.processQueue();
+      expect(rows()).toMatchObject([{ id: copy.id, status: 'failed', last_error: SEND_PARTLY_REFUSED_MESSAGE }]);
+      expect((rows()[0]!.payload as Sent).queued.onlyTo).toEqual(REFUSED);
+    });
+
+    // Breaks: another reason (the sign-in, the size) is reported as wrong addresses, or without the word about the others.
+    it('names another reason, and that the others have it', async () => {
+      const { queue } = await retried();
+      sendFn.mockResolvedValueOnce({ success: false, transient: false, failure: 'EAUTH', error: 'The server refused the sign-in.' });
+      await queue.processQueue();
+      expect(rows()).toMatchObject([{ status: 'failed', last_error: `The server refused the sign-in. ${SEND_OTHERS_HAVE_IT_MESSAGE}` }]);
+    });
+
+    // Breaks: the same after the last of its tries, and after one that threw.
+    it('says so as well while it is tried again, and when it is given up', async () => {
+      const { queue } = await retried();
+      sendFn.mockRejectedValue(new Error('unexpected'));
+      await queue.processQueue();
+      expect(rows()).toMatchObject([{ status: 'pending', last_error: `${SEND_ATTEMPT_FAILED_MESSAGE} ${SEND_OTHERS_HAVE_IT_MESSAGE}` }]);
+      for (let i = 0; i < 20 && rows()[0]!.status !== 'failed'; i++) {
+        vi.setSystemTime(Date.now() + 60 * MINUTE);
+        await queue.processQueue();
+      }
+      expect(rows()).toMatchObject([{ status: 'failed', last_error: `${SEND_GAVE_UP_MESSAGE} ${SEND_OTHERS_HAVE_IT_MESSAGE}` }]);
+    });
+
+    // Breaks: and after three days without the server, with a sending connection or without one.
+    it.each([[true], [false]])('says so when the server was not reached for days (connected: %s)', async (connected) => {
+      let isUp = true;
+      const { queue } = await retried({ isConnected: () => isUp });
+      isUp = connected;
+      sendFn.mockResolvedValue({ success: false, transient: true, failure: 'no-connection', error: 'connect ECONNREFUSED' });
+      for (let i = 0; i < 3 * 24 * 12 + 12 && rows()[0]!.status !== 'failed'; i++) {
+        vi.setSystemTime(Date.now() + 5 * MINUTE);
+        await queue.processQueue();
+      }
+      expect(rows()).toMatchObject([{ status: 'failed', last_error: `${SEND_NO_SERVER_MESSAGE} ${SEND_OTHERS_HAVE_IT_MESSAGE}` }]);
+    });
+
+    // Breaks: an ordinary message that nobody got claims that somebody has it.
+    it('says nothing of others about a message nobody got', async () => {
+      const refusal = 'The server did not accept a recipient.';
+      sendFn.mockResolvedValueOnce({ success: false, transient: false, failure: 'EENVELOPE', error: refusal, refused: REFUSED });
+      expect(await wire().enqueueAndSend(PAYLOAD)).toEqual({ status: 'failed', error: refusal });
+      expect(rows()).toMatchObject([{ status: 'failed', last_error: refusal }]);
+    });
+  });
+
+  // Breaks: the commit that comes after an earlier drain sent it says only "sent".
+  it('names them to a commit that comes late', async () => {
+    sendFn.mockResolvedValueOnce(partly());
+    const queue = wire();
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);
+    await queue.processQueue();
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'sent', refused: REFUSED });
+  });
+
+  // Breaks: a message scheduled for the night reaches two of three people and nobody is told.
+  it('tells the user about one nobody was watching', async () => {
+    sendFn.mockResolvedValueOnce(partly());
+    const queue = wire();
+    await queue.scheduleSend(PAYLOAD, Date.now() / 1000 + 60);
+    vi.setSystemTime(Date.now() + 61_000);
+    await queue.processQueue();
+    expect(told.refused).toHaveBeenCalledTimes(1);
+    expect(told.givenUp).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a full disk at that moment turns a message that went out into one that is sent again.
+  it('still reports a sent message when that copy cannot be kept', async () => {
+    sendFn.mockResolvedValueOnce(partly());
+    const queue = wire();
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);
+    storage.savePendingSend = async () => { throw new Error('disk full'); };
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'sent', refused: REFUSED });
+    expect(rows()).toEqual([]);
+  });
+
+  // Breaks (W20): THE regression. "Discard" on a message that is being sent
+  // answers that it will not go, and it arrives.
+  it('does not discard a message that is being sent, and does one that waits', async () => {
+    let finish = () => { /* set below */ };
+    sendFn.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ success: true, messageId: '<m@x>' }); }));
+    const queue = wire();
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);
+    const drain = queue.processQueue();
+    await vi.waitFor(() => expect(told.started).toHaveBeenCalledTimes(1));
+    expect(await queue.discard(id)).toBe(false);
+    expect(storage.rows.has(id)).toBe(true);
+    finish();
+    await drain;
+
+    const waiting = await queue.enqueueHeld(PAYLOAD, 5000);
+    expect(await queue.discard(waiting.id)).toBe(true);
+    expect(rows()).toEqual([]);
+    // Sent by another run of the app: not this queue's, and still not to be thrown away.
+    const elsewhere = await queue.enqueueHeld(PAYLOAD, 0);
+    storage.rows.get(elsewhere.id)!.status = 'executing';
+    expect(await queue.discard(elsewhere.id)).toBe(false);
+    await expect(new SendQueue().discard(1)).rejects.toThrow();
+  });
+
+  // Breaks: "Discard" on a message the recipient already has, while its copy is
+  // being put into Sent, answers that it was not sent.
+  it('does not discard one the server has taken while its Sent copy is uploaded', async () => {
+    sendFn.mockResolvedValueOnce({ success: true, messageId: '<m@x>', needsSentAppend: true, rawMessage: 'raw' });
+    let uploaded = () => { /* set below */ };
+    const queue = wire({ appendSentFn: () => new Promise<void>((resolve) => { uploaded = resolve; }) });
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);
+    const drain = queue.processQueue();
+    await vi.waitFor(() => expect(rows()[0]!.status).toBe('append_pending'));
+    expect(await queue.discard(id)).toBe(false);
+    expect(storage.rows.has(id)).toBe(true);
+    uploaded();
+    await drain;
+    expect(rows()).toEqual([]);
+  });
+
+  describe('a message nobody waits for any more', () => {
+    const refusedForGood = () => ({ success: false, transient: false, failure: 'EENVELOPE', error: 'no' });
+    const outcomes = [['refused for good', refusedForGood, 1, 0], ['refused for some', partly, 0, 1]] as const;
+
+    // Breaks: THE regression. The window says that the message goes out by
+    // itself, the drain already running sends it, the server refuses it, and
+    // the user, whose draft is gone, is never told.
+    it.each(outcomes)('is announced when a drain that was already running sends it (%s)', async (_name, answer, givenUp, refused) => {
+      let finish = () => { /* set below */ };
+      sendFn.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ success: true, messageId: '<a@x>' }); }));
+      sendFn.mockResolvedValueOnce(answer());
+      const queue = wire();
+      await queue.enqueueHeld(PAYLOAD, 0);
+      const drain = queue.processQueue();
+      await vi.waitFor(() => expect(sendFn).toHaveBeenCalledTimes(1));
+      const { id } = await queue.enqueueHeld(PAYLOAD, 5000);
+      expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'queued' });
+      finish();
+      await drain;
+      expect(sendFn).toHaveBeenCalledTimes(2);
+      expect([told.givenUp.mock.calls.length, told.refused.mock.calls.length]).toEqual([givenUp, refused]);
+    });
+
+    // Breaks: the app is closed within the Undo time and sends the message at
+    // the next start; that it was refused then is only a number by the Outbox.
+    it.each(outcomes)('is announced when it is from before this start of the app (%s)', async (_name, answer, givenUp, refused) => {
+      await wire().enqueueHeld(PAYLOAD, 5000);
+      vi.setSystemTime(Date.now() + 60_000);
+      sendFn.mockResolvedValueOnce(answer());
+      const afterRestart = wire();
+      await afterRestart.loadFromStorage();
+      await afterRestart.processQueue();
+      expect([told.givenUp.mock.calls.length, told.refused.mock.calls.length]).toEqual([givenUp, refused]);
+    });
+
+    // Breaks: the window is closed right after Send (on a Mac the app goes on);
+    // the message goes out when its Undo time is over, is refused, and that is told to nobody.
+    it.each(outcomes)('is announced when its window was closed meanwhile (%s)', async (_name, answer, givenUp, refused) => {
+      sendFn.mockResolvedValueOnce(answer());
+      const queue = wire();
+      await queue.enqueueHeld(PAYLOAD, 5000);
+      queue.windowGone();
+      vi.setSystemTime(Date.now() + 6000);
+      await queue.processQueue();
+      expect([told.givenUp.mock.calls.length, told.refused.mock.calls.length]).toEqual([givenUp, refused]);
+    });
+
+    // Breaks: the Outbox could not be written when the message was released, or
+    // a calendar answer was given offline: "it will be sent", and then silence.
+    it('is announced after a release that failed, and after an answer given offline', async () => {
+      sendFn.mockResolvedValue(refusedForGood());
+      let connected = true;
+      const queue = wire({ isConnected: () => connected });
+      const { id } = await queue.enqueueHeld(PAYLOAD, 5000);
+      const release = storage.clearSendHold;
+      storage.clearSendHold = async () => { throw new Error('locked'); };
+      expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'deferred' });
+      storage.clearSendHold = release;
+      vi.setSystemTime(Date.now() + 6000);
+      await queue.processQueue();
+      expect(told.givenUp).toHaveBeenCalledTimes(1);
+
+      connected = false;
+      expect(await queue.enqueueAndSend(PAYLOAD)).toMatchObject({ status: 'queued' });
+      connected = true;
+      await queue.processQueue();
+      expect(told.givenUp).toHaveBeenCalledTimes(2);
+    });
+
+    // Breaks: what the window has just said comes a second time as a notice of
+    // the system, for a message it still waits for or one retried by hand.
+    it('is not one the window has the answer for', async () => {
+      sendFn.mockResolvedValue(refusedForGood());
+      const queue = wire();
+      const { id } = await queue.enqueueHeld(PAYLOAD, 5000);
+      // Another account's outbox is first looked at after a message was put into it.
+      await queue.loadFromStorage();
+      expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'failed' });
+      queue.windowGone();
+      Object.assign(storage.rows.get(id)!, { status: 'pending', next_retry_at: null });
+      await queue.processQueue();
+      expect(sendFn).toHaveBeenCalledTimes(2);
+      expect(told.givenUp).not.toHaveBeenCalled();
+
+      // Nor one that was announced already, and is retried by hand from the Outbox.
+      const afterRestart = wire();
+      const old = storage.rows.get(id)!;
+      Object.assign(old, { status: 'pending', next_retry_at: null });
+      await afterRestart.loadFromStorage();
+      await afterRestart.processQueue();
+      expect(told.givenUp).toHaveBeenCalledTimes(1);
+      Object.assign(old, { status: 'pending', next_retry_at: null, last_error: null });
+      await afterRestart.processQueue();
+      expect(sendFn).toHaveBeenCalledTimes(4);
+      expect(told.givenUp).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // Breaks (W21): the connection is back, a new message goes out at once, and the
+  // one that timed out before it sits in the Outbox for another quarter of an hour.
+  it('sends what waited for an answer as soon as another message goes through', async () => {
+    const timedOut = { success: false, transient: true, failure: 'ETIMEDOUT', error: 'silent' };
+    const greylisted = { success: false, transient: true, failure: 'EENVELOPE', error: 'reply code 450' };
+    const queue = wire();
+    sendFn.mockResolvedValueOnce(timedOut).mockResolvedValueOnce(greylisted);
+    const first = await queue.enqueueHeld(PAYLOAD, 0);
+    const second = await queue.enqueueHeld(PAYLOAD, 0);
+    await queue.processQueue();
+    expect(rows().map((row) => row.retry_count)).toEqual([1, 1]);
+
+    vi.setSystemTime(Date.now() + 2000); // long before the next try
+    await queue.enqueueHeld(PAYLOAD, 0);
+    expect(await queue.processQueue()).toMatchObject({ sent: 2 });
+    // The one the server asked to wait keeps waiting.
+    expect(storage.rows.has(first.id)).toBe(false);
+    expect(storage.rows.get(second.id)).toMatchObject({ status: 'pending', retry_count: 1 });
+  });
+
+  it('makes one that timed out due when the connection is opened again', async () => {
+    sendFn.mockResolvedValueOnce({ success: false, transient: true, failure: 'ESOCKET', error: 'lost' });
+    const queue = wire();
+    const { id } = await queue.enqueueHeld(PAYLOAD, 0);
+    await queue.processQueue();
+    await queue.wakeUnreached();
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'sent' });
+  });
+
+  // Breaks: a message too large for the line uses up its five tries at once,
+  // because the small ones around it go through.
+  it('lets a message that failed in this drain keep its wait', async () => {
+    const queue = wire();
+    sendFn.mockResolvedValueOnce({ success: false, transient: true, failure: 'ETIMEDOUT', error: 'silent' });
+    const large = await queue.enqueueHeld(PAYLOAD, 0);
+    await queue.enqueueHeld(PAYLOAD, 0);
+    await queue.processQueue();
+    expect(sendFn).toHaveBeenCalledTimes(2);
+    expect(storage.rows.get(large.id)!.next_retry_at).toBe(Date.now() / 1000 + 15);
+  });
+
+  describe('one that keeps timing out while others go out', () => {
+    const silent = { success: false, transient: true, failure: 'ETIMEDOUT', error: 'silent' };
+    const LARGE = { ...PAYLOAD, subject: 'large' };
+    const triesOfLarge = () => sendFn.mock.calls.filter(([payload]) => (payload as SendEmailOptions).subject === 'large').length;
+    const sendSmall = async (queue: SendQueue) => { await queue.enqueueHeld(PAYLOAD, 0); await queue.processQueue(); };
+
+    // Breaks: a message with a large file is given up for good within a minute,
+    // because every small one that goes out uses up one of its five tries.
+    it('is tried early once, and that try does not count', async () => {
+      sendFn.mockImplementation(async (payload: SendEmailOptions) => (payload.subject === 'large' ? silent : { success: true, messageId: '<m@x>' }));
+      const queue = wire();
+      const { id } = await queue.enqueueHeld(LARGE, 0);
+      await queue.processQueue();
+      const turn = Date.now() / 1000 + 15;
+      for (let n = 0; n < 5; n++) { vi.setSystemTime(Date.now() + 2000); await sendSmall(queue); }
+      expect(triesOfLarge()).toBe(2);
+      // Its turn is where it was: put off with every early try, it would never come.
+      expect(storage.rows.get(id)).toMatchObject({ status: 'pending', retry_count: 1, next_retry_at: turn });
+
+      // Then it is tried as ever, and that counts.
+      vi.setSystemTime(turn * 1000);
+      await sendSmall(queue);
+      expect(triesOfLarge()).toBe(3);
+      expect(storage.rows.get(id)).toMatchObject({ status: 'pending', retry_count: 2 });
+
+      // The connection was opened again: that is news for it, too.
+      const next = Date.now() / 1000 + 30;
+      vi.setSystemTime(Date.now() + 4000);
+      await queue.wakeUnreached();
+      await queue.processQueue();
+      expect(triesOfLarge()).toBe(4);
+      expect(storage.rows.get(id)).toMatchObject({ status: 'pending', retry_count: 2, next_retry_at: next });
+
+      // An early try that is still silent when its turn has come is that turn.
+      await queue.wakeUnreached();
+      sendFn.mockImplementationOnce(async () => { vi.setSystemTime(next * 1000); return silent; });
+      await queue.processQueue();
+      expect(storage.rows.get(id)).toMatchObject({ status: 'pending', retry_count: 3, next_retry_at: next + 60 });
+    });
+
+    // Breaks: after two timeouts of a server that hung, the first message that
+    // goes through again no longer takes the waiting one with it.
+    it('goes with the first that goes through, however often it timed out before', async () => {
+      sendFn.mockResolvedValueOnce(silent).mockResolvedValueOnce(silent);
+      const queue = wire();
+      const { id } = await queue.enqueueHeld(LARGE, 0);
+      await queue.processQueue();
+      vi.setSystemTime(Date.now() + 15_000);
+      await queue.processQueue();
+      expect(storage.rows.get(id)).toMatchObject({ retry_count: 2 });
+      await sendSmall(queue);
+      expect(storage.rows.has(id)).toBe(false);
+    });
+
+    // Breaks: a Retry by hand of one that was due early waits for less than the
+    // first of its five waits, and does not count as a try.
+    it('counts a try by hand from the start', async () => {
+      sendFn.mockResolvedValue(silent);
+      const queue = wire();
+      const { id } = await queue.enqueueHeld(LARGE, 0);
+      await queue.processQueue();
+      await queue.wakeUnreached();
+      Object.assign(storage.rows.get(id)!, { retry_count: 0 });
+      await queue.processQueue();
+      expect(storage.rows.get(id)).toMatchObject({ status: 'pending', retry_count: 1, next_retry_at: Date.now() / 1000 + 15 });
+    });
+
+    // Breaks: a message that can never go is tried for ever.
+    it('is still given up after its five tries', async () => {
+      sendFn.mockImplementation(async (payload: SendEmailOptions) => (payload.subject === 'large' ? silent : { success: true, messageId: '<m@x>' }));
+      const queue = wire();
+      const { id } = await queue.enqueueHeld(LARGE, 0);
+      for (let minute = 0; minute < 30; minute++) { await sendSmall(queue); vi.setSystemTime(Date.now() + 60_000); }
+      expect(storage.rows.get(id)).toMatchObject({ status: 'failed', last_error: SEND_GAVE_UP_MESSAGE });
+      expect(told.givenUp).toHaveBeenCalledTimes(1);
+      expect(triesOfLarge()).toBe(7);
+    });
+  });
+});
+
+// The app ends, or the connection breaks, after the mail server got the whole
+// message and before its answer came. The mail may have been delivered, and
+// nothing here can find out: sending it again by itself wrote to people twice.
+describe('SendQueue — a message that was handed over and never confirmed', () => {
+  let storage: ReturnType<typeof makeFakeStorage>;
+  let queue: SendQueue;
+  let answer: (payload: SendEmailOptions, hooks: SendHooks) => Promise<any>;
+  const sendFn = vi.fn((payload: SendEmailOptions, hooks: SendHooks) => answer(payload, hooks));
+  const onMaybeSent = vi.fn();
+  const onGivenUp = vi.fn();
+  const lost = async (_payload: SendEmailOptions, { onHandedOver }: SendHooks) => {
+    onHandedOver?.();
+    return { success: false, maybeSent: true, transient: false, failure: 'ECONNECTION', error: 'socket closed' };
+  };
+  const startApp = () => {
+    queue = new SendQueue();
+    queue.initialize({ storage: storage as any, sendFn, isConnected: () => true, onMaybeSent, onGivenUp });
+  };
+  const row = (id = 1) => storage.rows.get(id)!;
+
+  beforeEach(() => {
+    storage = makeFakeStorage();
+    answer = lost;
+    for (const fn of [sendFn, onMaybeSent, onGivenUp]) fn.mockClear();
+    setLogSink({ write: () => {} });
+    startApp();
+  });
+  afterEach(() => setLogSink(null));
+
+  // Breaks (LV84-2): the row says 'executing' while the server has the mail, so
+  // the next start takes it for one that never left and sends it a second time.
+  it('is marked in the moment itself, before the server has answered', async () => {
+    let atHandOver = '';
+    answer = async (_payload, hooks) => {
+      expect(row().status).toBe('executing');
+      hooks.onHandedOver?.();
+      atHandOver = row().status;
+      return { success: true, messageId: '<m@x>' };
+    };
+    expect(await queue.enqueueAndSend(PAYLOAD)).toEqual({ status: 'success', messageId: '<m@x>' });
+    expect(atHandOver).toBe(HANDED_OVER_STATUS);
+    expect(storage.rows.size).toBe(0); // confirmed: nothing is left to wonder about
+  });
+
+  // Breaks (LV84-2): the app is ended in that moment and the next start sends the
+  // mail again by itself; or it stays "sending" for ever and nobody is told.
+  it('waits for the user after a restart, and they are told', async () => {
+    await queue.enqueueHeld(PAYLOAD, 0);
+    await storage.updatePendingSendStatus(1, HANDED_OVER_STATUS);
+    await storage.savePendingSend(PAYLOAD);
+    await storage.updatePendingSendStatus(2, 'executing');
+    startApp();
+    answer = async () => ({ success: true });
+    await queue.loadFromStorage();
+    await queue.processQueue();
+    expect(row()).toMatchObject({ status: 'failed', last_error: SEND_MAYBE_SENT_MESSAGE });
+    expect(onMaybeSent).toHaveBeenCalledOnce();
+    // The other one was stopped earlier, so nobody has it: it must still leave.
+    expect(sendFn).toHaveBeenCalledOnce();
+    expect(storage.rows.has(2)).toBe(false);
+    // Said once, not at every reconnect.
+    await queue.loadFromStorage();
+    expect(onMaybeSent).toHaveBeenCalledOnce();
+  });
+
+  // Breaks (EX89-2): only the server's "OK" is lost, and the queue sends the same
+  // mail again a few seconds later, up to five times.
+  it('is not sent again by itself when the answer got lost', async () => {
+    const result = await queue.enqueueAndSend(PAYLOAD);
+    expect(result).toEqual({ status: 'failed', error: SEND_MAYBE_SENT_MESSAGE, maybeSent: true });
+    expect(row()).toMatchObject({ status: 'failed', last_error: SEND_MAYBE_SENT_MESSAGE, retry_count: 0 });
+    await queue.wakeUnreached();
+    await queue.processQueue();
+    expect(sendFn).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: a send that breaks before the hand-over is held back too, and mail
+  // written on a bad connection never leaves.
+  it('is retried as before when the connection broke earlier', async () => {
+    answer = async () => ({ success: false, transient: true, failure: 'ECONNECTION', error: 'socket closed' });
+    expect(await queue.enqueueAndSend(PAYLOAD)).toMatchObject({ status: 'queued' });
+    expect(row()).toMatchObject({ status: 'pending', retry_count: 1 });
+  });
+
+  // Breaks: a server that answers "try later" to the whole message is not
+  // believed, and greylisted mail stops leaving.
+  it('is retried as before when the server answered that it did not take it', async () => {
+    answer = async (_payload, { onHandedOver }) => {
+      onHandedOver?.();
+      return { success: false, transient: true, failure: 'EMESSAGE', error: '451 later' };
+    };
+    expect(await queue.enqueueAndSend(PAYLOAD)).toMatchObject({ status: 'queued' });
+    expect(row()).toMatchObject({ status: 'pending', retry_count: 1 });
+  });
+
+  // Breaks: the user is told "this message was not sent" about one that people
+  // may have, or, with the window closed, nothing at all.
+  it('is announced as what it is when nobody was watching', async () => {
+    await queue.scheduleSend(PAYLOAD, Math.floor(Date.now() / 1000) - 1);
+    await queue.processQueue();
+    expect(onMaybeSent).toHaveBeenCalledOnce();
+    expect(onGivenUp).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the window reads only "failed" and tells the user to send it again.
+  it('is told to the window that sent it, which needs no notice', async () => {
+    const { id } = await queue.enqueueHeld(PAYLOAD, 5000);
+    expect(await queue.commitHeld(id)).toMatchObject({ outcome: 'failed', maybeSent: true, error: SEND_MAYBE_SENT_MESSAGE, failed: 1 });
+    expect(onMaybeSent).not.toHaveBeenCalled();
+    // One that was refused is not.
+    answer = async () => ({ success: false, transient: false, error: 'no' });
+    const refused = await queue.enqueueHeld(PAYLOAD, 5000);
+    expect((await queue.commitHeld(refused.id)).maybeSent).toBeUndefined();
+  });
+
+  // Breaks: the user's own Retry or Discard no longer works on such a message.
+  it('goes out again, or away, when the user says so', async () => {
+    await queue.enqueueAndSend(PAYLOAD);
+    answer = async () => ({ success: true });
+    await storage.updatePendingSendStatus(1, 'pending'); // what Retry does
+    await queue.processQueue();
+    expect(sendFn).toHaveBeenCalledTimes(2);
+    expect(sendFn.mock.calls[1]![0].queued?.messageId).toBe(sendFn.mock.calls[0]![0].queued?.messageId);
+    expect(storage.rows.size).toBe(0);
+
+    answer = lost;
+    await queue.enqueueAndSend(PAYLOAD);
+    expect(await queue.discard(2)).toBe(true);
+    expect(storage.rows.size).toBe(0);
+  });
+
+  // Breaks: it can be thrown out of the Outbox while it is on its way, and the
+  // user is told that it will not be sent.
+  it('cannot be discarded while the server still has to answer', async () => {
+    let discarded: boolean | undefined;
+    answer = async (_payload, { onHandedOver }) => {
+      onHandedOver?.();
+      discarded = await queue.discard(1);
+      return { success: true };
+    };
+    await queue.enqueueAndSend(PAYLOAD);
+    expect(discarded).toBe(false);
+  });
+
+  // Breaks: a send function that throws after the hand-over is taken for one that
+  // sent nothing, and the mail goes out twice.
+  it('is kept the same way when the send function throws after it', async () => {
+    answer = async (_payload, { onHandedOver }) => { onHandedOver?.(); throw new Error('unexpected'); };
+    expect(await queue.enqueueAndSend(PAYLOAD)).toMatchObject({ status: 'failed', maybeSent: true });
+  });
+
+  // Breaks: the copy kept for refused recipients no longer says that the others
+  // have the message, and the user writes to them again.
+  it('says that the others have it when only some were still to get it', async () => {
+    await storage.savePendingSend({ ...PAYLOAD, queued: { messageId: '<m@x>', at: 1, onlyTo: ['b@x'] } });
+    await queue.processQueue();
+    expect(row().last_error).toBe(`${SEND_MAYBE_SENT_MESSAGE} ${SEND_OTHERS_HAVE_IT_MESSAGE}`);
+  });
+
+  // Breaks: the note cannot be written (disk full, database closed) and the send
+  // itself is stopped, or the app ends with an error nobody caught.
+  it.each([
+    ['answers with an error', async () => { throw new Error('disk full'); }],
+    ['throws at once', () => { throw new Error('closed'); }],
+  ])('is sent all the same when the store %s', async (_how, broken) => {
+    answer = async (_payload, { onHandedOver }) => {
+      const write = storage.updatePendingSendStatus;
+      storage.updatePendingSendStatus = broken as typeof write;
+      onHandedOver?.();
+      storage.updatePendingSendStatus = write;
+      return { success: true };
+    };
+    expect(await queue.enqueueAndSend(PAYLOAD)).toMatchObject({ status: 'success' });
+  });
+
+  // Breaks: the server took the mail, its row could not be removed, and the mail
+  // is put back in the queue as "not sent" and goes out twice.
+  it('counts as sent when only its row could not be brought up to date', async () => {
+    answer = async (_payload, { onHandedOver }) => { onHandedOver?.(); return { success: true, messageId: '<m@x>' }; };
+    storage.deletePendingSend = async () => { throw new Error('disk full'); };
+    expect(await queue.enqueueAndSend(PAYLOAD)).toEqual({ status: 'success', messageId: '<m@x>' });
+    expect(row().status).toBe(HANDED_OVER_STATUS);
+    await queue.processQueue();
+    expect(sendFn).toHaveBeenCalledOnce();
   });
 });

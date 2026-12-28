@@ -1,4 +1,6 @@
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
 import { createLogger } from '@sarvinbox/core/logger';
+import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 import {
   Puzzle,
   Power,
@@ -17,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import { dateAndTime } from '../utils/clock';
 import {
   describePermission,
   EXTENSION_TRUST_NOTICE,
@@ -68,6 +71,8 @@ interface ExtensionInfo {
   enabled: boolean;
   path: string;
   error?: string;
+  /** Its own code kept failing while it ran: how often since it started, and when last. */
+  problems?: { count: number; lastAt: number };
   activatedAt?: number;
   workflowIds: string[];
 }
@@ -86,6 +91,26 @@ interface ExtensionCardProps {
   isUpdating?: boolean;
 }
 
+/** What an extension's update button says, and why. */
+function describeUpdate(update: AvailableUpdate): { label: string; hint: string } {
+  if (update.newPermissions.length > 0) {
+    return { label: 'Review', hint: `Version ${update.version} asks for something new - review it first` };
+  }
+  if (update.repair) {
+    return { label: 'Install again', hint: 'A file of this extension is missing. Your settings are kept.' };
+  }
+  return { label: 'Update', hint: `Update to version ${update.version}` };
+}
+
+/** The line under "updates are available": which of them have to be looked at first. */
+function describeReviews(reviews: number, updates: number): string {
+  if (reviews === 0) return 'Your settings, and whether each one is turned on, are kept.';
+  if (updates === 1) return 'It asks for something new, so it opens for review first.';
+  return reviews === 1
+    ? '1 of them asks for something new, so it opens for review first.'
+    : `${reviews} of them ask for something new, so they open for review first.`;
+}
+
 function ExtensionCard({
   extension,
   info,
@@ -102,18 +127,21 @@ function ExtensionCard({
   const isBuiltin = extension.source === 'builtin';
   const isActive = info?.state === 'active';
   const hasError = info?.state === 'error';
+  // Running, but not doing its job every time. Green would say all is well.
+  const problems = isActive ? info?.problems : undefined;
+  const granted = new Set(extension.grantedPermissions);
 
   return (
     <div className="bg-card border border-border rounded-lg overflow-hidden">
       {/* Header */}
       <div className="p-4">
         <div className="flex items-start justify-between">
-          <div className="flex items-start gap-3">
+          <div className="flex min-w-0 items-start gap-3">
             <div className={`p-2 rounded-lg ${
-              isActive ? 'bg-green-500/10' : hasError ? 'bg-red-500/10' : 'bg-muted'
+              problems ? 'bg-amber-500/10' : isActive ? 'bg-green-500/10' : hasError ? 'bg-red-500/10' : 'bg-muted'
             }`}>
               <Puzzle className={`h-5 w-5 ${
-                isActive ? 'text-green-500' : hasError ? 'text-red-500' : 'text-muted-foreground'
+                problems ? 'text-amber-500' : isActive ? 'text-green-500' : hasError ? 'text-red-500' : 'text-muted-foreground'
               }`} />
             </div>
             <div>
@@ -127,13 +155,16 @@ function ExtensionCard({
                 )}
                 {update && (
                   <span className="text-xs px-1.5 py-0.5 bg-blue-500/10 text-blue-500 rounded">
-                    v{update.version} available
+                    {update.repair ? 'Part of it is missing' : `v${update.version} available`}
                   </span>
                 )}
               </div>
-              <p className="text-sm text-muted-foreground mt-0.5">
-                {manifest?.description || 'No description'}
-              </p>
+              {/* A copy that did not load has no description to show, and its error says why. */}
+              {(manifest || !hasError) && (
+                <p className="text-sm text-muted-foreground mt-0.5">
+                  {manifest?.description || 'No description'}
+                </p>
+              )}
               {manifest?.author && (
                 <p className="text-xs text-muted-foreground mt-1">
                   by {manifest.author}
@@ -142,12 +173,14 @@ function ExtensionCard({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="ml-3 flex flex-shrink-0 items-center gap-2">
             {/* Status indicator */}
             {isLoading ? (
               <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
             ) : hasError ? (
               <AlertTriangle className="h-4 w-4 text-red-500" />
+            ) : problems ? (
+              <AlertTriangle className="h-4 w-4 text-amber-500" />
             ) : isActive ? (
               <CheckCircle className="h-4 w-4 text-green-500" />
             ) : null}
@@ -157,25 +190,25 @@ function ExtensionCard({
                 about to replace what is running. */}
             {update && onUpdate && (
               <Tooltip
-                content={
-                  update.newPermissions.length > 0
-                    ? `Version ${update.version} asks for something new - review it first`
-                    : `Update to version ${update.version}`
-                }
+                content={describeUpdate(update).hint}
                 delayMs={40}
               >
                 <button
                   onClick={onUpdate}
                   disabled={isLoading || isUpdating}
-                  aria-label={`Update ${manifest?.name || extension.id} to version ${update.version}`}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-blue-500/10 hover:bg-blue-500/20 text-blue-500 transition-colors disabled:opacity-50"
+                  aria-label={
+                    update.repair
+                      ? `Install ${manifest?.name || extension.id} again`
+                      : `Update ${manifest?.name || extension.id} to version ${update.version}`
+                  }
+                  className="flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 text-xs rounded-lg bg-blue-500/10 hover:bg-blue-500/20 text-blue-500 transition-colors disabled:opacity-50"
                 >
                   {isUpdating ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 flex-shrink-0 animate-spin" />
                   ) : (
-                    <ArrowUpCircle className="h-3.5 w-3.5" />
+                    <ArrowUpCircle className="h-3.5 w-3.5 flex-shrink-0" />
                   )}
-                  {update.newPermissions.length > 0 ? 'Review' : 'Update'}
+                  {describeUpdate(update).label}
                 </button>
               </Tooltip>
             )}
@@ -219,6 +252,12 @@ function ExtensionCard({
             {info.error}
           </div>
         )}
+        {problems && (
+          <div className="mt-3 p-2 bg-amber-500/10 border border-amber-500/20 rounded text-sm text-amber-700 dark:text-amber-400">
+            Had problems {problems.count.toLocaleString()} times since it started, last at{' '}
+            {dateAndTime(problems.lastAt)}. Some mail may not have been handled by it.
+          </div>
+        )}
       </div>
 
       {/* Expanded details */}
@@ -248,11 +287,13 @@ function ExtensionCard({
               <div className="flex flex-wrap gap-2">
                 {sortPermissionsByRisk(manifest.permissions).map((perm) => {
                   const display = describePermission(perm);
+                  // It asks for this one, and was not given it when it was installed.
+                  const refused = !granted.has(perm);
                   return (
-                    <Tooltip key={perm} content={display.description} delayMs={40}>
-                      <span className="inline-flex items-center gap-1 px-2 py-1 bg-muted rounded text-xs">
+                    <Tooltip key={perm} content={refused ? `Not allowed. ${display.description}` : display.description} delayMs={40}>
+                      <span className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs ${refused ? 'border border-dashed border-border text-muted-foreground' : 'bg-muted'}`}>
                         <span aria-hidden="true">{display.icon}</span>
-                        {display.name}
+                        {display.name}{refused && ' (not allowed)'}
                       </span>
                     </Tooltip>
                   );
@@ -282,7 +323,7 @@ function ExtensionCard({
           <div className="text-xs text-muted-foreground space-y-1">
             <div>Installed: {new Date(extension.installedAt).toLocaleDateString()}</div>
             {info?.activatedAt && (
-              <div>Last activated: {new Date(info.activatedAt).toLocaleString()}</div>
+              <div>Last activated: {dateAndTime(info.activatedAt)}</div>
             )}
             <div className="truncate">Path: {extension.path}</div>
           </div>
@@ -322,10 +363,12 @@ export function ExtensionManager() {
   const [updates, setUpdates] = useState<AvailableUpdate[]>([]);
   const [updatingIds, setUpdatingIds] = useState<Set<string>>(new Set());
   const [updateError, setUpdateError] = useState<string | null>(null);
+  /** Why the last install from a folder failed, shown at the button that started it. */
+  const [folderInstallError, setFolderInstallError] = useState<string | null>(null);
   /** An update handed over to Browse because it needs a fresh consent. */
   const [browseExtensionId, setBrowseExtensionId] = useState<string | null>(null);
-  // Named so it cannot shadow the global confirm() Uninstall still uses: that
-  // returns a boolean, this a promise, and a promise is always truthy.
+  // Named so it is never taken for the global confirm(): that returns a boolean,
+  // this a promise, and a promise is always truthy.
   const { confirm: confirmInDialog, confirmDialog } = useConfirm();
 
   /**
@@ -435,10 +478,8 @@ export function ExtensionManager() {
     }
   };
 
-  const handleUninstall = async (extensionId: string) => {
-    if (!confirm(`Are you sure you want to uninstall this extension?`)) {
-      return;
-    }
+  const handleUninstall = async (extensionId: string, name: string) => {
+    if (!await confirmInDialog({ title: `Uninstall ${name}?`, message: 'This removes the extension and its permissions.', confirmLabel: 'Uninstall' })) return;
 
     setLoadingIds((prev) => new Set(prev).add(extensionId));
     try {
@@ -472,13 +513,16 @@ export function ExtensionManager() {
       destructive: false,
     });
     if (!confirmed) return;
+    setFolderInstallError(null);
     try {
       const result = await window.electronAPI?.extensions?.selectAndInstall();
-      if (result?.success) {
-        await loadExtensions();
-      }
+      // Closing the folder picker is not a failure, and changed nothing.
+      if (!result || result.code === FAILURE_CODES.CANCELLED) return;
+      if (!result.success) setFolderInstallError(result.error ?? 'Could not install the extension from that folder.');
+      await loadExtensions();
     } catch (err) {
-      log.error('Failed to install extension:', err);
+      log.error('Failed to install extension:', errorDiagnostic(err));
+      setFolderInstallError('Could not install the extension from that folder.');
     }
   };
 
@@ -631,7 +675,11 @@ export function ExtensionManager() {
       </div>
 
       {tab === 'browse' && (
-        <ExtensionBrowser onInstalled={loadExtensions} initialExtensionId={browseExtensionId} />
+        <ExtensionBrowser
+          installed={extensions}
+          onInstalled={loadExtensions}
+          initialExtensionId={browseExtensionId}
+        />
       )}
 
       {tab === 'installed' && (
@@ -688,9 +736,7 @@ export function ExtensionManager() {
                     : `${updates.length} updates are available`}
                 </div>
                 <div className="text-sm text-muted-foreground">
-                  {reviewUpdates.length > 0
-                    ? `${reviewUpdates.length} of them ask for something new, so they open for review first.`
-                    : 'Your settings, and whether each one is turned on, are kept.'}
+                  {describeReviews(reviewUpdates.length, updates.length)}
                 </div>
               </div>
             </div>
@@ -785,7 +831,7 @@ export function ExtensionManager() {
                   info={extensionInfo.get(ext.id)}
                   onEnable={() => handleEnable(ext.id)}
                   onDisable={() => handleDisable(ext.id)}
-                  onUninstall={() => handleUninstall(ext.id)}
+                  onUninstall={() => handleUninstall(ext.id, extensionInfo.get(ext.id)?.manifest?.name || ext.id)}
                   update={updateById.get(ext.id)}
                   onUpdate={() => {
                     const update = updateById.get(ext.id);
@@ -825,6 +871,9 @@ export function ExtensionManager() {
               Install from folder
             </button>
           </Tooltip>
+          {folderInstallError && (
+            <p role="alert" className="mt-2 text-sm text-red-500">{folderInstallError}</p>
+          )}
         </div>
         </>
       )}

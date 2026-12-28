@@ -430,6 +430,11 @@ export interface FirstSplitGetResult {
   source?: EmailRecord | null;
   /** With `withSource`: the members' distinct senders. */
   roster?: FirstSplitRosterEntry[];
+  /**
+   * A filter with "Skip AI checks" matches the first member, or the filters could not be
+   * read: nothing is split by itself then, also not on opening. The reader may still ask.
+   */
+  keptFromAI?: boolean;
 }
 
 /**

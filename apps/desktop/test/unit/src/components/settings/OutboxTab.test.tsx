@@ -1,8 +1,12 @@
 // @vitest-environment happy-dom
 import { PGP_UNLOCK_THEN_RETRY_MESSAGE } from '@sarvinbox/core/pgp-failure';
+import { SEND_MAYBE_SENT_MESSAGE } from '@sarvinbox/core/send-status';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OutboxTab } from '../../../../../src/components/settings/OutboxTab';
+import { useEmailStore } from '../../../../../src/store/email-store';
+import { showSendNotice, useSendNoticeStore } from '../../../../../src/store/send-notice';
+import { formatSendTime } from '../../../../../src/utils/time-presets';
 import { fire, render, settle } from '../../../../helpers/render';
 
 // The real frame needs a layout engine; the preview test only needs to know
@@ -50,6 +54,8 @@ const api = {
     failed: vi.fn(async (): Promise<{ success: boolean; data: unknown[] }> => ({ success: true, data: [] })),
     retryOne: vi.fn(),
     delete: vi.fn(),
+    retry: vi.fn(),
+    discardAll: vi.fn(),
   },
   smtp: {
     rescheduleSend: vi.fn(async (_id: number, _sendAt: number) => ({ success: true, moved: true })),
@@ -80,6 +86,25 @@ afterEach(() => {
 });
 
 describe('OutboxTab scheduled rows', () => {
+  // Breaks: the user schedules a message, shuts the computer, and learns only
+  // from the recipient that it did not leave at the time they chose.
+  it('says what a scheduled message needs to leave on time', async () => {
+    const view = render(<OutboxTab />);
+    await settle();
+    expect(view.container.textContent).toContain('Sarv Inbox must be running and the computer awake at this time. Otherwise it is sent when you next open the app.');
+    view.unmount();
+  });
+
+  // Breaks (LT-120): the Outbox writes a time as "2033-05-18T…, 09:03:20", to the
+  // second, where every other place says "Wed 18 May, 9:03".
+  it('writes the time as the composer does', async () => {
+    const view = render(<OutboxTab />);
+    await settle();
+    expect(view.container.textContent).toContain(formatSendTime(SCHEDULED_AT));
+    expect(view.container.textContent).not.toContain(new Date(SCHEDULED_AT * 1000).toLocaleString());
+    view.unmount();
+  });
+
   // THE reported bug. `overflow-hidden` on the list clipped the absolutely
   // positioned menu, so the clock button opened a menu nobody could see. happy-dom
   // does no layout, so the clipping itself is unobservable — the class is the
@@ -136,6 +161,7 @@ describe('OutboxTab scheduled rows', () => {
   });
 
   // A failing bridge must not leave the tab stuck on a spinner with no reason.
+  // Changed on purpose: a fixed sentence, not the bridge's own words.
   it('surfaces a rejected reschedule instead of throwing', async () => {
     api.smtp.rescheduleSend.mockRejectedValue(new Error('SendQueue not initialized'));
     const view = await openReschedule();
@@ -143,7 +169,8 @@ describe('OutboxTab scheduled rows', () => {
     fire(view.all('button').find((button) => button.textContent?.includes('Tomorrow morning')) ?? null, 'click');
     await settle();
 
-    expect(view.container.textContent).toContain('SendQueue not initialized');
+    expect(view.container.textContent).toContain('That did not work. Please try again.');
+    expect(view.container.textContent).not.toContain('SendQueue');
     view.unmount();
   });
 
@@ -276,9 +303,13 @@ describe('OutboxTab delivered rows', () => {
 
   // The badge reads from the shared classifier now; these are the readings it
   // has to keep giving for every row that IS still in the list.
-  it('badges a send mid-transmission as sending, not queued', async () => {
+  // Breaks (W20): a bin beside a message that can no longer be held back; it is
+  // "discarded" and delivered.
+  it('badges a send mid-transmission as sending, not queued, with no bin', async () => {
     const view = await show([row({ status: 'executing' })]);
     expect(view.container.textContent).toContain('Sending');
+    expect(view.byLabel('Discard send')).toBeNull();
+    expect(view.byLabel('Retry send')).toBeNull();
     view.unmount();
   });
 
@@ -288,9 +319,198 @@ describe('OutboxTab delivered rows', () => {
     view.unmount();
   });
 
+  // Breaks: a message no server could be reached for reads "Queued", as if new.
+  it('badges a send that has been tried, with nothing to count, as waiting', async () => {
+    const view = await show([row({ retryCount: 0, lastError: 'could not be reached' })]);
+    expect(view.container.textContent).toContain('Waiting to try again');
+    expect(view.container.textContent).not.toContain('Queued');
+    view.unmount();
+  });
+
+  // Breaks: a message waits for ever behind "it will be sent once it is
+  // connected", for an account that has nothing to connect with.
+  it('offers to set up sending for an account that has no settings for it', async () => {
+    useEmailStore.setState({ accounts: [{ id: 'acct-1', email: 'me@example.com', imapConfig: { host: 'imap.example.com', port: 993, username: 'me@example.com', secure: true } }] as never });
+    const view = await show([row({ retryCount: 1, lastError: 'This account is not connected to its outgoing mail server.', nextRetryAt: Math.floor(Date.now() / 1000) + 60 })]);
+    expect(view.container.textContent).toContain('Sending is not set up for this account.');
+    // Nor a time it would be sent at: no try can succeed.
+    expect(view.container.textContent).not.toContain('Trying again at');
+    expect(view.all('button').some((item) => item.textContent === 'Set up sending')).toBe(true);
+    view.unmount();
+    useEmailStore.setState({ accounts: [] });
+  });
+
+  // Breaks (W21): the message waits for minutes after the connection is back,
+  // with no word of when it goes and no way to send it now.
+  it('says when a waiting message goes, and sends it now on request', async () => {
+    const soon = new Date();
+    soon.setHours(23, 59, 0, 0);
+    const later = Math.floor(soon.getTime() / 1000) + 2 * 86_400;
+    const view = await show([
+      row({ retryCount: 1, lastError: 'The server took too long to answer.', nextRetryAt: Math.floor(soon.getTime() / 1000) }),
+      row({ id: 22, lastError: 'could not be reached', nextRetryAt: later }),
+      row({ id: 23 }),
+    ]);
+    const time = { hour: 'numeric', minute: '2-digit' } as const;
+    expect(view.container.textContent).toContain(`Trying again at ${soon.toLocaleTimeString(undefined, time)}.`);
+    expect(view.container.textContent).toContain(`Trying again at ${new Date(later * 1000).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', ...time })}.`);
+    // A new message that waits for its first try has neither.
+    const retry = view.all('button[aria-label="Retry send"]');
+    expect(retry).toHaveLength(2);
+    api.outbox.retry.mockResolvedValueOnce({ success: true, data: { outcome: 'queued', connected: false, lastError: null } });
+    fire(retry[1]!, 'click');
+    await settle();
+    expect(api.outbox.retry).toHaveBeenCalledWith(22, 'acct-1');
+    expect(view.container.textContent).toContain('re-queued');
+    // And the page no longer says that a failed message goes out by itself.
+    expect(view.container.textContent).toContain('a failed one goes out only when you press Retry');
+    view.unmount();
+  });
+
+  // Breaks (W29): people in Cc and Bcc are nowhere on the page.
+  it('lists everybody on a message', async () => {
+    const view = await show([row({ cc: 'c@x.example', bcc: 'b@x.example' }), row({ id: 22, to: '', cc: '', bcc: 'only@x.example' }), row({ id: 23, to: '' })]);
+    expect(view.container.textContent).toContain('To: friend@example.com · Cc: c@x.example · Bcc: b@x.example');
+    expect(view.container.textContent).toContain('Bcc: only@x.example');
+    expect(view.container.textContent).toContain('To: (unknown)');
+    view.unmount();
+  });
+
+  // Breaks (W29): "Still failing: …" stays above the list and reads as said of
+  // another message, which came after it.
+  it('takes a notice away once the list is another one, and not before', async () => {
+    let changed: () => void = () => {};
+    api.outbox.onChanged.mockImplementation(((listener: () => void) => { changed = listener; return () => {}; }) as never);
+    const failed = row({ status: 'failed', lastError: 'boom' });
+    const view = await show([failed]);
+    api.outbox.retry.mockResolvedValueOnce({ success: true, data: { outcome: 'failed', connected: true, lastError: 'boom' } });
+    fire(view.byLabel('Retry send'), 'click');
+    await settle();
+    expect(view.container.textContent).toContain('Still failing: boom');
+    changed();
+    await settle();
+    expect(view.container.textContent).toContain('Still failing: boom');
+    api.outbox.list.mockResolvedValue({ success: true, data: [failed, row({ id: 40 })] });
+    changed();
+    await settle();
+    expect(view.container.textContent).not.toContain('Still failing');
+    view.unmount();
+  });
+
+  // Breaks: an Outbox that cannot be read says "Outbox is empty", with mail in it.
+  it('does not call an Outbox it could not read empty', async () => {
+    api.outbox.list.mockRejectedValue(new Error('SENTINEL'));
+    const view = render(<OutboxTab />);
+    await settle();
+    expect(view.container.textContent).toContain('The Outbox could not be read');
+    expect(view.container.textContent).not.toContain('Outbox is empty');
+    expect(view.container.textContent).not.toContain('Messages (0)');
+    api.outbox.list.mockResolvedValue({ success: false, data: [] } as never);
+    fire(view.byLabel('Refresh outbox'), 'click');
+    await settle();
+    expect(view.container.textContent).toContain('The Outbox could not be read');
+    api.outbox.list.mockResolvedValue({ success: true, data: [] });
+    fire(view.byLabel('Refresh outbox'), 'click');
+    await settle();
+    expect(view.container.textContent).toContain('Outbox is empty');
+    view.unmount();
+  });
+
+  // Breaks (W29): a delete that never reached the server stands in a list that
+  // could not be read, and the page says "Failed actions (0), No failed actions".
+  it('does not say that no action failed when it could not read them, and still shows the messages', async () => {
+    const text = (view: ReturnType<typeof render>) => view.container.textContent ?? '';
+    api.opQueue.failed.mockRejectedValueOnce(new Error('SENTINEL'));
+    const view = await show([row({ subject: 'Still here' })]);
+    for (const unreadable of [true, true, false]) {
+      expect(text(view).includes('Failed actions could not be read')).toBe(unreadable);
+      expect(text(view).includes('Failed actions (0)')).toBe(!unreadable);
+      expect(text(view).includes('No failed actions')).toBe(!unreadable);
+      expect(text(view)).toContain('Still here');
+      if (api.opQueue.failed.mock.calls.length === 1) api.opQueue.failed.mockResolvedValueOnce({ success: false, data: [] });
+      fire(view.byLabel('Refresh outbox'), 'click');
+      await settle();
+    }
+    view.unmount();
+  });
+
+  const escape = () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); };
+
+  // Breaks (EXT-P10, W29): Escape does nothing in the preview, and with the time
+  // menu open it leaves the Outbox for the Inbox.
+  it('closes the preview, and the time menu, with Escape and nothing else', async () => {
+    const outside = vi.fn();
+    document.addEventListener('keydown', outside);
+    const view = await show([row({ nextRetryAt: SCHEDULED_AT, scheduledAt: SCHEDULED_AT })]);
+    api.outbox.get.mockResolvedValue({ success: true, data: { to: [], cc: [], bcc: [], subject: 'hi', body: 'text', htmlBody: '', status: 'pending', lastError: null, createdAt: 1, attachments: [] } });
+    fire(view.byLabel('Preview message'), 'click');
+    await settle();
+    expect(document.querySelector('[role="dialog"][aria-label="Message preview"]')).not.toBeNull();
+    escape();
+    await settle();
+    expect(document.querySelector('[role="dialog"][aria-label="Message preview"]')).toBeNull();
+    fire(view.byLabel('Change delivery time'), 'click');
+    expect(view.byLabel('Change delivery time')?.getAttribute('aria-expanded')).toBe('true');
+    escape();
+    await settle();
+    expect(view.byLabel('Change delivery time')?.getAttribute('aria-expanded')).toBe('false');
+    expect(outside).not.toHaveBeenCalled();
+    document.removeEventListener('keydown', outside);
+    view.unmount();
+  });
+
+  // Breaks (W29, x-writing-5): "Cancel" and "Cancel message" side by side say
+  // the same; and the page jumps down as the question opens.
+  it('asks before a scheduled message is dropped, in words that differ, without moving the page', async () => {
+    const view = await show([row({ nextRetryAt: SCHEDULED_AT, scheduledAt: SCHEDULED_AT })]);
+    fire(view.byLabel('Cancel scheduled message'), 'click');
+    await settle();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect([...dialog.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Keep it', 'Do not send']);
+    expect(dialog.closest('.space-y-6')).toBeNull();
+    fire(dialog.querySelectorAll('button')[0]!, 'click');
+    await settle();
+    expect(api.smtp.cancelSend).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
   it('badges a dead-lettered send as failed', async () => {
     const view = await show([row({ status: 'failed', retryCount: 5, lastError: 'mailbox unavailable' })]);
     expect(view.container.textContent).toContain('Failed');
+    view.unmount();
+  });
+
+  // Breaks: a message that may have reached people is shown as "failed": the user sends it
+  // again without knowing that they may have it.
+  it('says of a message the server never confirmed that it may have been sent', async () => {
+    api.outbox.retry.mockResolvedValueOnce({ success: true, data: { outcome: 'failed', connected: true, lastError: SEND_MAYBE_SENT_MESSAGE } } as never);
+    const view = await show([row({ status: 'failed', lastError: SEND_MAYBE_SENT_MESSAGE })]);
+    expect(view.container.textContent).toContain('May have been sent');
+    expect(view.container.textContent).toContain(SEND_MAYBE_SENT_MESSAGE);
+    expect(view.all('span').map((badge) => badge.textContent)).not.toContain('Failed');
+    // Nothing here for "Retry all": pressed for mail that did not leave.
+    expect(view.all('button').some((button) => button.textContent?.trim() === 'Retry all')).toBe(false);
+
+    fire(view.byLabel('Retry send'), 'click');
+    await settle();
+    expect(view.container.textContent).not.toContain('Still failing');
+
+    fire(view.byLabel('Discard send'), 'click');
+    await settle();
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain('If it has already been sent, that is not undone.');
+    fire(document.querySelectorAll('[role="dialog"] button')[0]!, 'click');
+    await settle();
+    fire([...view.all('button')].find((button) => button.textContent?.trim() === 'Discard all')!, 'click');
+    await settle();
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain('Those that may already have been sent are not called back.');
+    view.unmount();
+  });
+
+  // Breaks: one being confirmed right now offers Retry or a bin, and goes out twice.
+  it('badges one the server has and has not confirmed yet as sending', async () => {
+    const view = await show([row({ status: 'handed_over' })]);
+    expect(view.container.textContent).toContain('Sending');
+    expect(view.byLabel('Discard send')).toBeNull();
     view.unmount();
   });
 
@@ -317,7 +537,7 @@ describe('OutboxTab delivered rows', () => {
 describe('OutboxTab names the account of the row it acts on', () => {
   const failedSend = { id: 21, accountId: 'acct-2', to: 'a@example.com', subject: 'x', status: 'failed', retryCount: 5, lastError: 'boom', nextRetryAt: null, scheduledAt: null, createdAt: 1_700_000_000 };
   const scheduled = { id: 11, accountId: 'acct-2', to: 'b@example.com', subject: 'Later', status: 'pending', retryCount: 0, lastError: null, nextRetryAt: SCHEDULED_AT, scheduledAt: SCHEDULED_AT, createdAt: 1_700_000_000 };
-  const failedOp = { id: 9, accountId: 'acct-2', type: 'move', folderPath: 'INBOX', uid: 3, status: 'failed', retryCount: 5, lastError: 'NO', createdAt: 1_700_000_000, data: { targetFolder: 'Archive' } };
+  const failedOp = { id: 9, accountId: 'acct-2', type: 'move', folderPath: 'INBOX', folderName: 'Inbox', destinationName: 'Archive', subject: 'Fair 3', sender: 'Mia', uid: 3, status: 'failed', retryCount: 5, lastError: 'NO', createdAt: 1_700_000_000, data: { destPath: 'Archive' } };
 
   const show = async () => {
     api.outbox.list.mockResolvedValue({ success: true, data: [failedSend, scheduled] });
@@ -327,7 +547,7 @@ describe('OutboxTab names the account of the row it acts on', () => {
     return view;
   };
   const accept = () => {
-    const confirmButton = [...document.querySelectorAll('button')].find((b) => /^(Discard|Cancel message)$/.test(b.textContent ?? ''));
+    const confirmButton = [...document.querySelectorAll('button')].find((b) => /^(Discard|Do not send)$/.test(b.textContent ?? ''));
     fire(confirmButton ?? null, 'click');
   };
 
@@ -425,20 +645,109 @@ describe('OutboxTab names the account of the row it acts on', () => {
     view.unmount();
   });
 
-  // Breaks: a delete queued by Message-ID alone (a discarded Gmail draft with
-  // no Drafts UID) shows its internal negative key as "UID -2814…".
-  it('shows a failed delete queued by Message-ID without a UID', async () => {
+  /** The text of the page with these failed actions on it. */
+  const shownOps = async (rows: Array<Record<string, unknown>>): Promise<string> => {
     api.outbox.list.mockResolvedValue({ success: true, data: [] });
-    api.opQueue.failed.mockResolvedValue({ success: true, data: [
-      { ...failedOp, id: 7, type: 'delete', folderPath: 'Drafts', uid: -281474976710655 },
-      { ...failedOp, id: 8 },
-    ] });
+    api.opQueue.failed.mockResolvedValue({ success: true, data: rows.map((row, id) => ({ ...failedOp, id, ...row })) });
     const view = render(<OutboxTab />);
     await settle();
-    expect(view.container.textContent).toContain('delete · by Message-ID');
-    expect(view.container.textContent).not.toContain('UID -');
-    expect(view.container.textContent).toContain('move · UID 3');
+    const text = view.container.textContent!;
     view.unmount();
+    return text;
+  };
+
+  // Changed on purpose (LT-060): the list named the kind and the number of an
+  // action ("delete · by Message-ID", "move · UID 3 · 5 retries"). Breaks:
+  // THE regression, nobody can tell from the list which email it is about.
+  it('names the email a failed action is about, not its number', async () => {
+    const text = await shownOps([{}, { type: 'delete', folderName: 'Drafts', uid: -281474976710655, subject: '', sender: '' }, { subject: undefined, sender: undefined }]);
+    expect(text).toContain('Changes the mail server did not accept, or that could not reach it.');
+    expect(text).toContain('Move to Archive in Inbox');
+    expect(text).toContain('Fair 3 · Mia · ');
+    expect(text).toContain('Delete forever in Drafts(no subject) · ');
+    expect(text).toContain('An email that is no longer on this computer · ');
+    expect(text).not.toMatch(/UID|retries|2814/);
+  });
+
+  // Breaks (LT-060): "moveToTrash in INBOX", "markStarred": the queue's own
+  // names. Every kind the queue has must read as the app's own words.
+  it.each([
+    ['markRead', 'Mark as read'], ['markUnread', 'Mark as unread'], ['markStarred', 'Add the star'], ['markUnstarred', 'Remove the star'],
+    ['markAnswered', 'Mark as replied to'], ['markForwarded', 'Mark as forwarded'], ['setImportance', 'Change the importance'],
+    ['copy', 'Copy to Archive'], ['moveToTrash', 'Move to Trash'], ['moveToSpam', 'Move to Spam'], ['archive', 'Archive'], ['delete', 'Delete forever'],
+    ['setLabel', 'Add the label “Archive”'], ['removeLabel', 'Remove the label “Archive”'],
+    ['applyCategoryLabel', 'Add the category “Archive”'], ['removeCategoryLabel', 'Remove the category “Archive”'],
+    ['setCategorySelection', 'Change the categories'], ['removeGmailLabels', 'Remove old labels'], ['readBack', 'Read this email again'],
+    ['somethingNew', 'Change an email'],
+  ])('says what %s was to do', async (type, words) => {
+    expect(await shownOps([{ type }])).toContain(`${words} in Inbox`);
+  });
+
+  // Breaks: a category or a target that is not known reads "“undefined”".
+  it('names the categories of a failed action, and nothing it does not know', async () => {
+    const text = await shownOps([
+      { type: 'applyCategoryLabel', destinationName: undefined, data: { categories: [{ slug: 'finance', name: 'Finance' }, { slug: 'travel' }] } },
+      { type: 'removeCategoryLabel', destinationName: undefined, data: null },
+      { type: 'move', destinationName: undefined },
+    ]);
+    expect(text).toContain('Add the category “Finance, travel” in');
+    expect(text).toContain('Remove the category in');
+    expect(text).toContain('Move to another folder in');
+  });
+
+  // Breaks (LT-026): the question says only that the change "can't be
+  // recovered", and the user finds the email somewhere else afterwards.
+  it('says before a discard that the emails go back to how the server has them', async () => {
+    const view = await show();
+    fire(view.byLabel('Discard failed action'), 'click'); await settle();
+    expect(document.body.textContent).toContain('The email goes back to how it is on the mail server.');
+    accept(); await settle();
+    expect(api.opQueue.delete).toHaveBeenCalledWith(9, 'acct-2');
+    fire(view.all('button').filter((button) => button.textContent?.includes('Discard all')).at(-1)!, 'click'); await settle();
+    expect(document.body.textContent).toContain('The emails go back to how they are on the mail server.');
+    view.unmount();
+  });
+
+  // Breaks (LT-062): the notice "It is in the Outbox" stays over the open Outbox,
+  // also after its message was discarded; or it goes though the list could not be read.
+  it('closes the notices that point here, when it opens and at every read of the list', async () => {
+    const problem = () => showSendNotice('Not sent.', { problem: true, outbox: true });
+    problem();
+    api.outbox.list.mockResolvedValueOnce({ success: false, data: [] });
+    api.opQueue.failed.mockResolvedValue({ success: true, data: [] });
+    const changed: Array<() => Promise<unknown>> = [];
+    api.outbox.onChanged.mockImplementation(((read: () => Promise<unknown>) => { changed.push(read); return () => {}; }) as never);
+    const view = render(<OutboxTab />);
+    await settle();
+    expect(useSendNoticeStore.getState().notices).toHaveLength(1);
+    api.outbox.list.mockResolvedValue({ success: true, data: [] });
+    await changed[0]!(); await settle();
+    expect(useSendNoticeStore.getState().notices).toEqual([]);
+    problem();
+    await changed[0]!(); await settle();
+    expect(useSendNoticeStore.getState().notices).toEqual([]);
+    view.unmount();
+  });
+
+  // Breaks: a failed action of another account stands there as the active one's, or the
+  // list says "200+" for two accounts whose lists are whole.
+  it('names the account of a failed action that is another account\'s', async () => {
+    api.outbox.list.mockResolvedValue({ success: true, data: [] });
+    const many = (accountId: string, count: number, more = {}) => Array.from({ length: count }, (_, n) => ({ ...failedOp, id: n + 1, accountId, folderPath: 'Clients', folderName: 'Clients', ...more }));
+    const other = { otherAccount: true, accountEmail: 'two@example.test' };
+    const shown = async (rows: unknown[]) => {
+      api.opQueue.failed.mockResolvedValue({ success: true, data: rows as never });
+      const view = render(<OutboxTab />);
+      await settle();
+      const text = view.container.textContent!;
+      view.unmount();
+      return text;
+    };
+    expect(await shown(many('acct-2', 1, other))).toContain('in Clients · two@example.test');
+    expect(await shown(many('acct-2', 1, { otherAccount: true, accountEmail: '' }))).toContain('in Clients · another account');
+    expect(await shown(many('acct-1', 1))).not.toContain('in Clients ·');
+    expect(await shown([...many('acct-1', 150), ...many('acct-2', 150, other)])).toContain('Failed actions (300)');
+    expect(await shown(many('acct-1', 200))).toContain('Failed actions (200+)');
   });
 
   it('words a refused move without a reason', async () => {
@@ -537,6 +846,93 @@ describe('OutboxTab with two accounts\' sends', () => {
 
     finish({ success: true, data: { outcome: 'sent', connected: true, lastError: null } });
     await settle();
+    view.unmount();
+  });
+});
+
+describe('OutboxTab buttons for a whole list', () => {
+  const send = (id: number, status: string) => ({ id, accountId: 'acct-1', to: 'a@example.com', subject: `Mail ${id}`, status, retryCount: 5, lastError: null, nextRetryAt: null, scheduledAt: null, createdAt: 1_700_000_000 });
+  const op = { id: 9, accountId: 'acct-1', type: 'move', folderPath: 'INBOX', uid: 3, status: 'failed', retryCount: 5, lastError: 'NO', createdAt: 1_700_000_000, data: { targetFolder: 'Archive' } };
+  const show = async (what: 'sends' | 'actions') => {
+    api.outbox.list.mockResolvedValue({ success: true, data: what === 'sends' ? [send(1, 'failed'), send(2, 'failed'), send(3, 'pending')] : [] });
+    api.opQueue.failed.mockResolvedValue({ success: true, data: what === 'actions' ? [op] : [] });
+    const view = render(<OutboxTab />);
+    await settle();
+    return view;
+  };
+  const press = async (name: string) => {
+    const buttons = [...document.querySelectorAll('button')].filter((button) => button.textContent?.trim() === name);
+    fire(buttons[0] ?? null, 'click'); // the question's own button comes before the list's
+    await settle();
+  };
+  const said = (view: Awaited<ReturnType<typeof show>>) => view.container.textContent ?? '';
+
+  // Breaks: Retry all is pressed, and nothing on the page says what became of the messages.
+  it.each([
+    [{ success: true, data: { retried: 2, connected: true, drained: { sent: 1, queued: 0, failed: 1 } } }, 'Retried 2 messages: 1 sent, 0 still queued, 1 failed.'],
+    [{ success: true, data: { retried: 1, connected: false, drained: { sent: 0, queued: 1, failed: 0 } } }, 'Sending (SMTP) is offline — 1 message re-queued'],
+    [{ success: false, error: 'No account is available.' }, 'No account is available.'],
+    [{ success: true, data: { retried: 1, maybeSent: 1, connected: true, drained: { sent: 1, queued: 0, failed: 0 } } }, '0 failed. What may already have been sent was left alone'],
+  ])('says what Retry all came to (%#)', async (answer, words) => {
+    api.outbox.retryAll.mockResolvedValue(answer as never);
+    const view = await show('sends');
+    await press('Retry all');
+    expect(said(view)).toContain(words);
+    view.unmount();
+  });
+
+  // Breaks: failed messages are thrown away without a yes, or the waiting ones are counted in.
+  it('discards the failed messages only after a yes, and says when it could not', async () => {
+    api.outbox.discardAll.mockResolvedValue({ success: false } as never);
+    const view = await show('sends');
+    await press('Discard all');
+    expect(document.body.textContent).toContain('Discard 2 failed messages?');
+    await press('Keep them');
+    expect(api.outbox.discardAll).not.toHaveBeenCalled();
+    await press('Discard all');
+    await press('Discard all');
+    expect(api.outbox.discardAll).toHaveBeenCalledOnce();
+    expect(said(view)).toContain('The messages could not be discarded.');
+    view.unmount();
+  });
+
+  // Breaks: the same for actions the server refused: a button that does nothing and says nothing.
+  it('does the same for failed actions', async () => {
+    api.opQueue.retry.mockResolvedValue({ success: false } as never);
+    api.opQueue.discardAll.mockResolvedValue({ success: false, error: 'No account is available.' } as never);
+    const view = await show('actions');
+    await press('Retry all');
+    expect(said(view)).toContain('Retry failed');
+    await press('Discard all');
+    expect(document.body.textContent).toContain('Discard all 1 failed action?');
+    await press('Keep them');
+    expect(api.opQueue.discardAll).not.toHaveBeenCalled();
+    await press('Discard all');
+    await press('Discard all');
+    expect(said(view)).toContain('No account is available.');
+    view.unmount();
+  });
+
+  // Breaks: a Retry that failed again, or that waits for the connection, reads as sent.
+  it.each([
+    [{ outcome: 'failed', connected: true, lastError: null }, 'Still failing: send was rejected'],
+    [{ outcome: 'queued', connected: false, lastError: null }, 'Sending (SMTP) is offline — message re-queued'],
+  ])('says what the Retry of one message came to (%#)', async (data, words) => {
+    api.outbox.retry.mockResolvedValue({ success: true, data } as never);
+    const view = await show('sends');
+    fire(view.byLabel('Retry send'), 'click');
+    await settle();
+    expect(said(view)).toContain(words);
+    view.unmount();
+  });
+
+  // Breaks: a preview that cannot be read stays "loading" for ever.
+  it('says when a message could not be loaded', async () => {
+    api.outbox.get.mockRejectedValue(new Error('gone'));
+    const view = await show('sends');
+    fire(view.byLabel('Preview message'), 'click');
+    await settle();
+    expect(document.body.textContent).toContain('Could not load message');
     view.unmount();
   });
 });

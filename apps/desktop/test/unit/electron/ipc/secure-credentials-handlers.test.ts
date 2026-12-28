@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   registry: [] as Array<{ id: string; email: string; imapConfig?: { host?: string }; smtpConfig?: { host?: string } }>,
   registryThrows: false,
   verified: new Set<string>(),
+  backup: vi.fn(),
   canPrompt: vi.fn(() => true),
   prompt: vi.fn(async (_reason: string) => {}),
 }));
@@ -34,6 +35,7 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
     return h.registry;
   },
 }));
+vi.mock('../../../../electron/services/core-db', () => ({ backupCoreDbSoon: h.backup }));
 vi.mock('../../../../electron/services/account-add-proof', () => ({
   hasVerifiedAccount: (id: string) => h.verified.has(id),
 }));
@@ -61,6 +63,7 @@ const onPlatform = (value: string) => Object.defineProperty(process, 'platform',
 beforeEach(() => {
   h.handlers.clear();
   h.set.mockClear();
+  h.backup.mockClear();
   h.get.mockClear();
   h.del.mockClear();
   h.registry = [{ id: 'acct-a', email: 'a@x.com', imapConfig: { host: 'imap.x.com' }, smtpConfig: { host: 'smtp.x.com' } }];
@@ -124,6 +127,39 @@ describe('secure-credentials IPC surface', () => {
   it('passes the host through to the vault with the secret', async () => {
     await h.handlers.get('secureCreds:set')!({}, 'acct-a', { imap: { password: 'pw', host: 'imap.x.com' } });
     expect(h.set).toHaveBeenCalledWith('acct-a', { imap: { password: 'pw', host: 'imap.x.com' } });
+  });
+});
+
+describe('a password and the backup of the saved data', () => {
+  // Breaks: the backup has an account without the password typed after it was made, and
+  // brings it back unable to send.
+  it.each([
+    ['one for sending, where none was saved', { smtp: { password: 'smtp-pw', host: 'smtp.x.com' } }],
+    ['another one for the mailbox', { imap: { password: 'changed', host: 'imap.x.com' } }],
+  ])('makes a new backup for %s', async (_what, secrets) => {
+    await expect(call('secureCreds:set', 'acct-a', secrets)).resolves.toMatchObject({ success: true });
+    expect(h.set.mock.invocationCallOrder[0]).toBeLessThan(h.backup.mock.invocationCallOrder[0]!);
+    expect(h.backup).toHaveBeenCalledOnce();
+  });
+  it('makes one for the first password of an account', async () => {
+    h.get.mockResolvedValueOnce(null as never);
+    await call('secureCreds:set', 'acct-a', { imap: { password: 'pw', host: 'imap.x.com' } });
+    expect(h.backup).toHaveBeenCalledOnce();
+  });
+
+  // Breaks: the whole file is copied and read through at every connect.
+  it.each([
+    ['the password it has already', { imap: { password: 'pw', host: 'imap.x.com' } }],
+    ['a token, which changes every hour', { imap: { accessToken: 'token' } }],
+    ['nothing', undefined],
+  ])('makes none for %s', async (_what, secrets) => {
+    await expect(call('secureCreds:set', 'acct-a', secrets)).resolves.toMatchObject({ success: true });
+    expect(h.backup).not.toHaveBeenCalled();
+  });
+  it('makes none for a password that was not saved', async () => {
+    h.set.mockRejectedValueOnce(new Error('locked'));
+    await expect(call('secureCreds:set', 'acct-a', { smtp: { password: 'smtp-pw' } })).resolves.toMatchObject({ success: false });
+    expect(h.backup).not.toHaveBeenCalled();
   });
 });
 

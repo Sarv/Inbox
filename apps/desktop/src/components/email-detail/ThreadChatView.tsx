@@ -12,8 +12,8 @@ import { applyEmailDarkMode, DARK_PAPER } from '../../utils/email-dark-mode';
 import { toForwardSource } from '../../utils/forward-quote';
 import type { MenuAnchor } from '../../utils/menu-placement';
 import { openExternalLink } from '../../utils/open-external';
-import { messageAccountOf, paneAccountOf } from '../../utils/pane-account';
-import { rememberSenderImagesAllowed, remoteImageFactsOf, useImageTrustSelector } from '../../utils/remote-images';
+import { messageAccountOf, namedAccountOf, paneAccountOf } from '../../utils/pane-account';
+import { forgetImagesAllowed, isSenderImagesAllowed, rememberSenderImagesAllowed, remoteImageFactsOf, useImageTrustSelector } from '../../utils/remote-images';
 import { hasTag } from '../../utils/tags';
 import { AttachmentPills } from '../attachment-viewer/AttachmentPills';
 import { InlineForward } from '../InlineForward';
@@ -21,6 +21,7 @@ import { InlineReply } from '../InlineReply';
 import { IconButton } from '../Tooltip';
 
 import { AI_SPLIT_FALLBACK_MARKER, AI_SPLIT_MARKER } from './ai-view-compose';
+import { CalendarInviteBanner } from './CalendarInviteBanner';
 import { frameCanvasFor, type RecoloredBody } from './chat-frame-canvas';
 import { carrierEmailOf, ownerEmailOf, presentTurns } from './chat-message-adapter';
 import {
@@ -33,13 +34,15 @@ import {
   splitFailureReason,
   type FirstSlotPrompt,
 } from './chat-view-rules';
+import { ChatPgpMessage, newestEncryptedId } from './ChatPgpMessage';
 import { buildEmailMenuHandlers, buildReplyHandlers, type EmailMenuWiring } from './email-menu-handlers';
 import { EmailMenu, EmailMenuPopover, type EmailMenuHandlers } from './EmailMenu';
 import { messageMenuLeadingItems, type MessageMenuTarget } from './message-menu-items';
+import { AiSpamHint } from './PhishingWarningBanner';
 import { ReplyActionsBar, ReplyQuickActions } from './ReplyActionsBar';
 import { SecurityIndicator } from './SecurityIndicator';
 import type { EmailDetailContext } from './types';
-import { hasLoadedBody, messageAccessibleName, parseAttachments } from './utils';
+import { carriesInvitation, hasLoadedBody, messageAccessibleName, parseAttachments } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
 
 const log = createLogger('ThreadChatView');
@@ -127,6 +130,7 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
     handleInlineForward,
     showInlineReply,
     inlineReplyMode,
+    inlineReplyOpenedItself,
     setInlineReplyMode,
     replyingToEmail,
     inlineReplyDraft,
@@ -136,24 +140,14 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
     inlineForwardDraft,
     handleCloseInlineForward,
     chatViewActive,
+    // For a bubble whose body failed to fetch, in place of an endless spinner.
+    retryBody,
   } = ctx;
 
   const emailsById = useMemo(
     () => new Map(threadEmails.map((email) => [email.id, email])),
     [threadEmails],
   );
-
-  // Bodies that permanently failed to fetch — so chat bubbles show a Retry
-  // affordance instead of an endless "Loading content…" spinner.
-  const retryBody = useCallback((emailId: string) => {
-    // fetchEmailBody skips ids already in failedBodies, so clear it first.
-    useEmailStore.setState((s) => {
-      const next = new Set(s.failedBodies);
-      next.delete(emailId);
-      return { failedBodies: next };
-    });
-    useEmailStore.getState().fetchEmailBody(emailId);
-  }, []);
 
   // The AI view: Standard's bubbles as they are, except the thread's FIRST
   // email, whose quoted history the AI split into the messages it quotes. Its
@@ -234,6 +228,7 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
   // live `viewAccountId`, which moves before a newly selected thread lands),
   // and its lists are the ones that count.
   const paneAccountId = useEmailStore(paneAccountOf);
+  const activeAccountId = useEmailStore((s) => s.activeAccountId);
   const blockFor = useCallback(
     (message: ChatMessage) => blockRemoteImagesFor(carrierEmailOf(message, emailsById), paneAccountId),
     [emailsById, paneAccountId],
@@ -250,7 +245,8 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
 
   // "Load images" on a bubble's own banner (the library's). The library has
   // already let that bubble's images through; this remembers the sender the
-  // SAME way the classic card's button does — `rememberSenderImagesAllowed`
+  // SAME way the classic card's "Always from this sender" does, and says so
+  // under the bubble with a way back — `rememberSenderImagesAllowed`
   // with the facts the decision above reads (`remoteImageFactsOf`, so the
   // row's own account, or the one the thread was read from). The sender's
   // other bubbles here then flip at once (the trust selector above re-decides)
@@ -264,14 +260,19 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
   // quoted author would trust one whose mail was never looked at. It loads
   // for this once and remembers nothing — as does a message in Spam or one
   // that failed its sender check (`rememberSenderImagesAllowed` refuses it).
+  const [imagesRemembered, setImagesRemembered] = useState<{ messageId: string; key: string; accountId?: string | null } | null>(null);
   const onLoadRemoteImages = useCallback(
     (message: ChatMessage) => {
       const carrier = carrierEmailOf(message, emailsById);
       if (!carrier || emailFor(message) !== carrier) return;
-      rememberSenderImagesAllowed(remoteImageFactsOf(carrier, paneAccountId));
+      const facts = remoteImageFactsOf(carrier, paneAccountId);
+      const entry = rememberSenderImagesAllowed(facts);
+      setImagesRemembered(entry && { messageId: message.id, key: entry.key, accountId: facts?.accountId });
     },
     [emailsById, emailFor, paneAccountId],
   );
+  // Said only while it is true: a choice that could not be stored is withdrawn.
+  const rememberedHere = imagesRemembered && isSenderImagesAllowed(imagesRemembered.key, imagesRemembered.accountId) ? imagesRemembered : null;
 
   /**
    * How one bubble's message is answered — from the same builder as its menus,
@@ -417,6 +418,11 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
     !!forwardingEmail &&
     chatMountsComposer({ chatViewActive, targetId: forwardingEmail.id, anchorId: displayEmail?.id });
 
+  // The encrypted messages the reader asked for. Kept out here: the view below
+  // remounts on a theme change, and an opened message would close with it.
+  const [openedPgp, setOpenedPgp] = useState<ReadonlySet<string>>(new Set());
+  const newestEncrypted = useMemo(() => newestEncryptedId(threadEmails), [threadEmails]);
+
   /**
    * The attachment strip for each bubble, rendered by the app rather than by
    * the library (whose own strip chat-view-theme.css hides).
@@ -433,25 +439,66 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
    * where a reader checks who a mail is really from; a banner under every
    * bubble turns the chat into a wall of warnings and is how people learn to
    * ignore the one that matters. The shield moved to the header — see
-   * `renderHeaderMeta`.
+   * `renderHeaderMeta`. The AI's spam opinion does show here: it is said of the
+   * rare message only, nothing else in the chat tells it, and it needs an answer.
    */
   const renderFooter = useCallback(
     (message: ChatMessage) => {
       const email = emailFor(message);
       if (!email) return null;
       const attachments = parseAttachments(email.attachmentNames, email.attachmentSizes);
-      if (attachments.length === 0) return null;
+      const ownAccountId = namedAccountOf(email, paneAccountId, activeAccountId);
       return (
-        <div className="mt-1.5">
-          <AttachmentPills
-            emailId={email.id}
-            accountId={(email as { accountId?: string }).accountId}
-            attachments={attachments}
-          />
-        </div>
+        <>
+          {rememberedHere?.messageId === message.id && (
+            <p role="status" className="mt-1.5 w-fit max-w-full rounded-md bg-card px-2.5 py-1 text-xs text-muted-foreground">
+              Images from this sender now load automatically.{' '}
+              <button
+                type="button"
+                onClick={() => {
+                  forgetImagesAllowed(rememberedHere.key, rememberedHere.accountId);
+                  setImagesRemembered(null);
+                }}
+                className="font-medium text-primary hover:underline"
+              >
+                Undo
+              </button>
+            </p>
+          )}
+          {message.id === email.id && (
+            <ChatPgpMessage
+              email={email}
+              paneAccountId={paneAccountId}
+              open={email.id === newestEncrypted || openedPgp.has(email.id)}
+              onOpen={() => setOpenedPgp((opened) => new Set(opened).add(email.id))}
+            />
+          )}
+          {/* The invitation, under the bubble that IS the mail and not under one
+              it merely quotes: the standard card that shows it is hidden here. */}
+          {message.id === email.id && carriesInvitation(email) && (
+            <div className="mt-1.5 rounded-lg bg-card text-foreground">
+              <CalendarInviteBanner
+                emailId={email.id}
+                accountId={ownAccountId}
+                calendarIcs={email.calendarIcs}
+                calendarAdded={email.calendarAdded}
+              />
+            </div>
+          )}
+          <AiSpamHint emailId={email.id} accountId={messageAccountOf(email, paneAccountId) ?? undefined} className="mt-1.5" />
+          {attachments.length > 0 && (
+            <div className="mt-1.5">
+              <AttachmentPills
+                emailId={email.id}
+                accountId={ownAccountId}
+                attachments={attachments}
+              />
+            </div>
+          )}
+        </>
       );
     },
-    [emailFor],
+    [emailFor, paneAccountId, activeAccountId, newestEncrypted, openedPgp, rememberedHere],
   );
 
   /**
@@ -487,6 +534,7 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
             authStatus={email.authStatus}
             spamScore={email.spamScore}
             spamReasons={email.spamReasons}
+            spamUserVerdict={email.spamUserVerdict}
           />
           <VerifiedBadge email={email.fromAddress} authStatus={email.authStatus} />
         </>
@@ -600,6 +648,8 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
         loading={false}
         maxRendered={MAX_RENDERED_BUBBLES}
         className="px-3 py-4"
+        // Times as everywhere else in the app ("12:20 AM"), not the system's way.
+        locale="en-US"
         // The library blocks every remote image unless told otherwise, and it
         // has no way to know the reader's setting — so the app answers, per
         // message, with the same rule the classic card uses (see
@@ -674,6 +724,7 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
             onClose={handleCloseInlineReply}
             onModeChange={setInlineReplyMode}
             embedded
+            openedItself={inlineReplyOpenedItself}
             draft={inlineReplyDraft}
             threadContext={polishThreadContext || undefined}
           />

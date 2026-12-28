@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { classifySend, isScheduled, nextDrainDelayMs, sendDeliveryTimeMs } from '../../../src/smtp/send-status';
+import { HANDED_OVER_STATUS, SEND_MAYBE_SENT_MESSAGE, classifySend, isBeingSent, isScheduled, mayHaveBeenSent, nextDrainDelayMs, sendDeliveryTimeMs } from '../../../src/smtp/send-status';
 
 // What breaks if this suite goes red: the Outbox tells the user the wrong thing
 // about mail that hasn't left yet. A scheduled send shown as "queued" has no
@@ -18,6 +18,26 @@ describe('classifySend', () => {
 
   it('calls a send the drain already owns sending', () => {
     expect(classifySend({ status: 'executing' }, NOW)).toBe('sending');
+  });
+
+  // Breaks: while the server still has to answer for a message, the Outbox calls it
+  // queued, offers to move or discard it, and quitting does not wait for it.
+  it('calls a send handed over and not answered for yet sending', () => {
+    expect(classifySend({ status: HANDED_OVER_STATUS }, NOW)).toBe('sending');
+    expect(isBeingSent({ status: HANDED_OVER_STATUS })).toBe(true);
+    expect(isBeingSent({ status: 'executing' })).toBe(true);
+    expect(isBeingSent({ status: 'pending' })).toBe(false);
+  });
+
+  // Breaks: a message people may have reads as one that was not sent, or "Retry
+  // all" sends it to them a second time.
+  it('knows a message that may have been sent from one that was not', () => {
+    expect(mayHaveBeenSent({ status: 'failed', lastError: SEND_MAYBE_SENT_MESSAGE })).toBe(true);
+    expect(mayHaveBeenSent({ status: 'failed', lastError: `${SEND_MAYBE_SENT_MESSAGE} Everyone else on this message has it.` })).toBe(true);
+    expect(mayHaveBeenSent({ status: 'failed', lastError: 'This message could not be sent.' })).toBe(false);
+    expect(mayHaveBeenSent({ status: 'failed' })).toBe(false);
+    // Being sent again now, by the user's own Retry.
+    expect(mayHaveBeenSent({ status: 'pending', lastError: SEND_MAYBE_SENT_MESSAGE })).toBe(false);
   });
 
   // Regression (behaviour CHANGED: append_pending used to read 'sending'): SMTP
@@ -62,6 +82,14 @@ describe('classifySend', () => {
   // is a delivery promise the queue is not making.
   it('calls a retrying send waiting even with a scheduled_at left over', () => {
     expect(classifySend({ status: 'pending', nextRetryAt: later, scheduledAt: earlier, retryCount: 2 }, NOW)).toBe('waiting');
+  });
+
+  // Regression: a try that never reached the server leaves no count. The row
+  // went back under Scheduled, showing the next try as the time the user chose.
+  it('calls a scheduled send waiting once a try has failed, even with no count', () => {
+    const waiting = { status: 'pending', nextRetryAt: later, scheduledAt: earlier, retryCount: 0 };
+    expect(classifySend({ ...waiting, lastError: 'could not be reached' }, NOW)).toBe('waiting');
+    expect(classifySend({ ...waiting, scheduledAt: later, lastError: null }, NOW)).toBe('scheduled');
   });
 });
 

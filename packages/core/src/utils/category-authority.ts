@@ -41,6 +41,33 @@ export function independentImportance(email: Pick<EmailRecord, 'gmailImportant' 
   return email.gmailImportant === true ? true : null;
 }
 
+/**
+ * What a new answer of the server changes in the categories a mail shows, or null when that
+ * answer is the whole selection and replaces them.
+ *
+ * It is the whole selection only on a server that keeps categories on the message. An ordinary
+ * one has room for the Important mark (and for the folder a mail lies in), so its silence about
+ * Finance says nothing: only what came or went there changes, and what is `held` (set by hand
+ * or by the AI) stays. The same while neither answer names a category besides Important.
+ */
+export function partialServerCategoryChange(
+  previous: readonly string[] | null | undefined, current: readonly string[],
+  { serverKeepsCategories = true, held = [] }: { serverKeepsCategories?: boolean; held?: readonly string[] } = {},
+): { added: string[]; removed: string[] } | null {
+  const before = previous ?? [];
+  if (serverKeepsCategories && [...before, ...current].some((slug) => slug !== 'important')) return null;
+  return {
+    added: current.filter((slug) => !before.includes(slug)),
+    removed: before.filter((slug) => !current.includes(slug) && (slug === 'important' || !held.includes(slug))),
+  };
+}
+
+/** A user's own selection after such a change: only the Important mark follows the server. */
+export function withServerImportance(selection: readonly string[], change: { added: readonly string[]; removed: readonly string[] }): string[] {
+  const kept = selection.filter((slug) => slug !== 'important' || !change.removed.includes(slug));
+  return change.added.includes('important') && !kept.includes('important') ? [...kept, 'important'] : kept;
+}
+
 /** Storage boundary parser: malformed metadata never invents a classification. */
 export function parseCategorySelection(raw: unknown): string[] | null {
   if (raw == null) return null;

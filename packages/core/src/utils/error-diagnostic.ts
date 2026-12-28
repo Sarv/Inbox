@@ -49,6 +49,15 @@ export function errorDiagnostic(error: unknown): ErrorDiagnostic {
 const CHROMIUM_NET_ERROR = /net::ERR_[A-Z0-9_]{1,64}/;
 
 /**
+ * Whether a request failed inside Chromium's network stack (Electron's `net.fetch`):
+ * no route, no DNS, a proxy, a refused certificate. The error is a plain Error with
+ * no `code`, so a check for Node's socket codes or undici's "fetch failed" misses it.
+ */
+export function isChromiumNetError(error: unknown): boolean {
+  return error instanceof Error && CHROMIUM_NET_ERROR.test(error.message);
+}
+
+/**
  * A DOMException's numeric `code` is a legacy constant (an abort carries 20, a
  * timeout 23) that says less than its name (`AbortError`, `TimeoutError`) does.
  * Matched by its tag, which holds across realms where `instanceof` does not.

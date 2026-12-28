@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { errorDiagnostic, failureCause } from '../../../src/utils/error-diagnostic';
+import { errorDiagnostic, failureCause, isChromiumNetError } from '../../../src/utils/error-diagnostic';
 import { TimeoutError, withTimeout } from '../../../src/utils/timeout';
 
 const CANARY = 'canary-invoice-4471';
@@ -123,5 +123,16 @@ describe('failureCause', () => {
     expect(failureCause('net::ERR_FAILED')).toBe('string');
     expect(failureCause(undefined)).toBe('undefined');
     expect(failureCause(null)).toBe('object');
+  });
+});
+
+describe('isChromiumNetError', () => {
+  // Breaks: being offline in main (Electron's `net.fetch`) is not recognised as a
+  // network failure, or an unrelated error is taken for one.
+  it('knows a failure of Chromium\'s network stack, and nothing else', () => {
+    expect(isChromiumNetError(new Error('net::ERR_INTERNET_DISCONNECTED'))).toBe(true);
+    expect(isChromiumNetError(new TypeError('fetch failed'))).toBe(false);
+    expect(isChromiumNetError('net::ERR_FAILED')).toBe(false);
+    expect(isChromiumNetError(null)).toBe(false);
   });
 });

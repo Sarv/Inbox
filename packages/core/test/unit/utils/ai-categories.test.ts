@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  aiThinksSpam,
   decodeAiCategories,
   encodeAiCategories,
+  encodeAiVerdict,
   labelDrainDecision,
   mirrorableCategories,
 } from '../../../src/utils/ai-categories';
@@ -152,5 +154,23 @@ describe('labelDrainDecision', () => {
     const first = labelDrainDecision('|invoice|', known);
     const second = labelDrainDecision('|invoice|', known);
     expect(second).toEqual(first);
+  });
+});
+
+describe('the spam opinion beside the categories', () => {
+  // Breaks: the hint above the email never shows, or shows on mail the AI has no such
+  // opinion of (or never saw).
+  it('is read back only where the AI had it', () => {
+    expect(aiThinksSpam(encodeAiVerdict([], true))).toBe(true);
+    expect(aiThinksSpam(encodeAiVerdict(['invoice'], false))).toBe(false);
+    expect(aiThinksSpam(encodeAiVerdict([], false))).toBe(false);
+    expect(aiThinksSpam(null)).toBe(false);
+  });
+
+  // Breaks: the opinion becomes a label in the user's mailbox on the server, or an email
+  // with it keeps a label the AI has cleared.
+  it('is never mirrored as a label', () => {
+    expect(labelDrainDecision(encodeAiVerdict(['invoice'], true), new Set(['invoice', 'spam']))).toEqual({ action: 'mirror', categories: ['invoice'] });
+    expect(labelDrainDecision(encodeAiVerdict([], true), new Set(['invoice', 'spam']))).toEqual({ action: 'mirror', categories: [] });
   });
 });

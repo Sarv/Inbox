@@ -17,7 +17,7 @@ function newDb(): Database.Database {
       id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL,
       total_count INTEGER NOT NULL DEFAULT 0, unread_count INTEGER NOT NULL DEFAULT 0
     );
-    CREATE TABLE emails (id TEXT PRIMARY KEY, thread_id TEXT, tags TEXT NOT NULL DEFAULT '||');
+    CREATE TABLE emails (id TEXT PRIMARY KEY, thread_id TEXT, tags TEXT NOT NULL DEFAULT '||', snooze_until INTEGER, snooze_original_tags TEXT);
     INSERT INTO folders (id, path) VALUES
       ('f-inbox','INBOX'), ('f-inv','Sarv Inbox/Invoices'), ('f-trash','Trash');
   `);

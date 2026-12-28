@@ -21,16 +21,34 @@ import {
 const WEDNESDAY_AFTERNOON = new Date(2026, 8, 23, 14, 20, 37, 500);
 
 describe('snoozePresets', () => {
-  it('offers tomorrow, the weekend and next week, all in the morning', () => {
-    const [tomorrow, weekend, nextWeek] = snoozePresets(WEDNESDAY_AFTERNOON);
+  // Changed deliberately: "Later today" is offered as for Send later, and "Next
+  // week" is Monday morning, no longer this same weekday in a week.
+  it('offers later today, tomorrow, the weekend and next week, from tomorrow on in the morning', () => {
+    const [laterToday, tomorrow, weekend, nextWeek] = snoozePresets(WEDNESDAY_AFTERNOON);
 
+    expect(laterToday.time).toEqual(new Date(2026, 8, 23, 17, 30, 0, 0));
     expect(tomorrow.time).toEqual(new Date(2026, 8, 24, 8, 0, 0, 0));
     expect(weekend.time).toEqual(new Date(2026, 8, 26, 9, 0, 0, 0));   // Saturday
-    expect(nextWeek.time).toEqual(new Date(2026, 8, 30, 8, 0, 0, 0));  // +7 days
+    expect(nextWeek.time).toEqual(new Date(2026, 8, 28, 8, 0, 0, 0));  // Monday
+  });
+
+  // Breaks: at 22:40 "Later today" brings the mail back at 01:40.
+  it('drops later today in the evening', () => {
+    expect(snoozePresets(new Date(2026, 8, 23, 22, 40)).map((option) => option.label)).toEqual(['Tomorrow', 'This weekend', 'Next week']);
+  });
+
+  // Breaks: on a Saturday "This weekend" is a week away, and on a Monday "Next
+  // week" reads as today, 8:00 AM.
+  it('says which weekend and which Monday it means', () => {
+    const rows = (now: Date) => Object.fromEntries(snoozePresets(now).map((option) => [option.label, option.sublabel]));
+    expect(rows(new Date(2026, 8, 26, 10, 0))).toMatchObject({ 'Next weekend': 'Sat, Oct 3, 9:00 AM', 'Next week': 'Mon, Sep 28, 8:00 AM' });
+    expect(rows(new Date(2026, 8, 28, 7, 0))).toMatchObject({ 'This weekend': 'Sat, 9:00 AM', 'Next week': 'Mon, Oct 5, 8:00 AM' });
   });
 
   it('labels each row with the time it resolves to', () => {
-    expect(snoozePresets(WEDNESDAY_AFTERNOON)[0]).toMatchObject({ label: 'Tomorrow', sublabel: 'Thu, 8:00 AM' });
+    expect(snoozePresets(WEDNESDAY_AFTERNOON).slice(0, 2)).toMatchObject([
+      { label: 'Later today', sublabel: '5:30 PM' }, { label: 'Tomorrow', sublabel: 'Thu, 8:00 AM' },
+    ]);
   });
 
   // Regression: every preset must be strictly in the future, or the snooze

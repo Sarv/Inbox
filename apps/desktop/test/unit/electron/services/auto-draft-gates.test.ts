@@ -12,13 +12,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Real account databases; the LLM is a fake behind the provider's fetch, and
 // the Drafts save is observed, not performed.
 
+/** An account name that stands for a registry that cannot be read. */
+const UNREADABLE = vi.hoisted(() => 'unreadable');
 const h = vi.hoisted(() => ({
   active: null as unknown,
   /** getStorage() answers from here first (one per call), then `active`. */
   storageQueue: [] as unknown[],
   ids: new Map<unknown, string>(),
   mainWindow: null as unknown,
+  /** The core database: the journal of unsent messages is in it. */
+  blobs: new Map<string, Buffer>(),
+  locked: false,
   llmCalls: 0,
+  /** What each LLM call was asked, as sent. */
+  prompts: [] as string[],
+  own: { email: 'me@me.test', name: 'Me', fullName: 'Me' },
+  nameAskedFor: [] as Array<string | null>,
   /** Runs inside each fake LLM call — the window in which the world can change. */
   onLlmCall: null as null | ((call: number) => void | Promise<void>),
   saves: [] as Array<{ draft: Record<string, unknown>; messageId: string | undefined }>,
@@ -29,7 +38,16 @@ const h = vi.hoisted(() => ({
   nextDraftId: '<Agent-Draft-1@Host.Test>',
 }));
 
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn() } }));
+vi.mock('electron', () => ({
+  ipcMain: { handle: vi.fn() },
+  // A key store that seals, and opens nothing while it is locked.
+  safeStorage: {
+    isEncryptionAvailable: () => !h.locked,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    encryptString: (text: string) => Buffer.from(`v11${text}`, 'utf8'), // 'v11': on Linux only this counts as protected
+    decryptString: (sealed: Buffer) => sealed.toString('utf8').slice(3),
+  },
+}));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => (h.storageQueue.length > 0 ? h.storageQueue.shift() : h.active),
   getAllAccountRuntimes: () => [],
@@ -54,19 +72,33 @@ vi.mock('../../../../electron/ipc/draft-handlers', () => ({
   }),
 }));
 vi.mock('../../../../electron/ipc/smtp-handlers', () => ({ sendEmailFromMain: vi.fn(), appendSentCopy: vi.fn() }));
-vi.mock('../../../../electron/services/accounts-registry', () => ({
-  resolveAccountEmail: () => 'me@me.test',
-  resolveAccountIdentity: () => ({ email: 'me@me.test', name: 'Me', aliases: ['me@me.test'] }),
-}));
+vi.mock('../../../../electron/services/accounts-registry', async () => {
+  const { senderNameFor } = await vi.importActual<typeof import('@sarvinbox/core')>('@sarvinbox/core');
+  return {
+    resolveAccountEmail: () => h.own.email,
+    resolveAccountIdentity: () => ({ email: h.own.email, name: h.own.name, aliases: [h.own.email] }),
+    readSenderName: (accountId: string | null, address: string) => {
+      h.nameAskedFor.push(accountId);
+      if (h.own.name === UNREADABLE) throw new Error('registry locked');
+      return senderNameFor(address, h.own.name, h.own.fullName);
+    },
+  };
+});
 vi.mock('../../../../electron/services/agent-config-store', () => ({ loadAgentConfig: vi.fn(async () => null) }));
 vi.mock('../../../../electron/services/ai-backlog-cap', () => ({ getAutoBacklogCap: () => 500 }));
-vi.mock('../../../../electron/services/core-db', () => ({ getMeta: () => null, setMeta: vi.fn() }));
+// What the user is writing right now (compose-journal) is one of its blobs.
+vi.mock('../../../../electron/services/core-db', () => ({
+  getMeta: () => null, setMeta: vi.fn(),
+  readBlob: (key: string) => h.blobs.get(key) ?? null,
+  writeBlob: (key: string, data: Buffer) => { h.blobs.set(key, data); },
+}));
 vi.mock('../../../../electron/services/gmail-label-api', () => ({
   ensureGmailLabelColor: vi.fn(), renameGmailLabel: vi.fn(), deleteGmailLabelsUnder: vi.fn(),
 }));
 // The provider's fetch: every LLM call of the drafter lands here.
 vi.mock('../../../../electron/services/net-fetch', () => ({
-  chromiumFetch: vi.fn(async () => {
+  chromiumFetch: vi.fn(async (_url: unknown, init?: { body?: unknown }) => {
+    h.prompts.push(String(init?.body ?? ''));
     h.llmCalls += 1;
     if (h.onLlmCall) await h.onLlmCall(h.llmCalls);
     const content = h.llmCalls % 2 === 1
@@ -82,8 +114,12 @@ vi.mock('../../../../electron/services/pipeline-ai-config-store', () => ({
   savePipelineAIConfig: vi.fn(), loadPipelineAIConfigSync: vi.fn(() => null), clearPipelineAIConfig: vi.fn(),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { sendEmailFromMain } from '../../../../electron/ipc/smtp-handlers';
+import { forgetUnsentMessage, keepUnsentMessage } from '../../../../electron/services/compose-journal';
 import {
+  AUTOMATIC_MAIL_FEEDBACK,
+  MAIL_GONE_FEEDBACK,
   SYSTEM_DISMISSAL_FEEDBACK,
   USER_HAS_DRAFT_FEEDBACK,
   autoDraftReply,
@@ -94,11 +130,21 @@ import {
 } from '../../../../electron/services/unified-pipeline-service';
 import { openTestAccount, type TestAccount } from '../../../helpers/account-storage';
 
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_200) });
+
 const T0 = 1_780_000_000;
 const T = 'thread-budget';
 
 updatePipelineAIConfig({ type: 'openai', apiKey: 'test-key', model: 'test-model', baseUrl: 'http://llm.test/v1' } as never);
 setPipelineUserProfile({ userEmail: 'me@me.test', userName: 'Me' });
+
+/** The composers a test opens. */
+const WRITING = ['w1', 'w2', 'w3'];
+/** What the window keeps of a message the user is typing (long before the first draft save). */
+const typing = (over: Record<string, unknown> = {}) => keepUnsentMessage({
+  composeId: 'w1', mode: 'reply', rev: 1, htmlBody: '<p>My own answer</p>', accountId: 'acct-active', sourceEmailId: 'e1', threadId: T, ...over,
+});
 
 let dir = '';
 let account: TestAccount;
@@ -113,11 +159,18 @@ beforeEach(async () => {
   h.ids = new Map<unknown, string>([[account.storage, 'acct-active'], [other.storage, 'acct-background']]);
   h.mainWindow = null;
   h.llmCalls = 0;
+  h.prompts = [];
+  h.own = { email: 'me@me.test', name: 'Me', fullName: 'Me' };
+  h.nameAskedFor = [];
+  setPipelineUserProfile({ userEmail: 'me@me.test', userName: 'Me' });
   h.onLlmCall = null;
   h.saves = [];
   h.onSave = null;
   h.saveResult = { success: true };
   h.saveError = null;
+  h.locked = false;
+  // The journal is read once and kept: what a test wrote is taken out by its id.
+  for (const id of WRITING) forgetUnsentMessage(id);
   vi.mocked(sendEmailFromMain).mockClear();
 });
 
@@ -130,7 +183,7 @@ afterEach(async () => {
 /** A reply-worthy email from a known sender, addressed to the user, with its pending reply decision. */
 async function replyWorthy(acct: TestAccount, id: string, date: number): Promise<void> {
   await acct.add(T, {
-    id, date, subject: 'Budget', fromAddress: 'boss@company.test', fromName: 'Boss', toAddress: 'me@me.test',
+    id, date, subject: 'Budget', fromAddress: 'boss@company.test', fromName: 'Boss', toAddress: h.own.email,
     rawBody: '<p>Me, can you approve the budget?</p>', cleanBody: 'Me, can you approve the budget?',
   });
   await acct.storage.getRepositories().agent.saveDecision({
@@ -199,6 +252,7 @@ describe('autoDraftSkipReason — the thread gates, in order', () => {
   // Breaks: an email without a thread id (never threaded yet) can never be
   // auto-drafted — there is no thread to hold a newer message or a draft.
   it('passes an email with no thread', async () => {
+    await account.add(T, { id: 'x' });
     expect(autoDraftSkipReason(account.storage, { id: 'x', threadId: null })).toBeNull();
   });
 });
@@ -218,6 +272,34 @@ describe('autoDraftReply', () => {
     expect(h.saves[0].messageId).toBe('<Agent-Draft-1@Host.Test>');
     expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'auto', draftKey: 'agent-draft-1@host.test' });
     expect(account.storage.getRepositories().agent.agentDraftKeysForThread(T)).toEqual(['agent-draft-1@host.test']);
+  });
+
+  // Breaks: the draft shows another name than mail sent from the same address: the
+  // user's own on support@, or their Full Name on an account they named otherwise. Sent
+  // from webmail, that name reaches the recipient. The model signs with the account's
+  // name too; on a shared mailbox it still learns who the user is.
+  it.each([
+    ['a shared mailbox', { email: 'support@acme.test', name: '' }, undefined, 'Asha Rao'],
+    ['an account the user named', { email: 'me@acme.test', name: 'Acme Billing' }, 'Acme Billing', 'Acme Billing'],
+    ['a personal account without a name', { email: 'me@acme.test', name: '' }, 'Asha Rao', 'Asha Rao'],
+  ])('%s: From shows the name sent mail shows', async (_what, own, from, signsAs) => {
+    h.own = { ...own, fullName: 'Asha Rao' };
+    setPipelineUserProfile({ userEmail: own.email, userName: 'Asha Rao' });
+    await replyWorthy(account, 'e1', T0);
+    await autoDraftReply('e1', account.storage);
+    expect(h.saves[0].draft).toMatchObject({ accountEmail: own.email });
+    expect(h.saves[0].draft.accountName).toBe(from);
+    expect(h.nameAskedFor).toEqual(['acct-active']);
+    expect(h.prompts.at(-1)).toContain(`you ARE ${signsAs}`);
+  });
+
+  // Breaks: a store that cannot be read for a moment costs the user the whole draft.
+  it('saves the draft without a name when the name cannot be read', async () => {
+    h.own.name = UNREADABLE;
+    await replyWorthy(account, 'e1', T0);
+    await autoDraftReply('e1', account.storage);
+    expect(h.saves).toHaveLength(1);
+    expect(h.saves[0].draft.accountName).toBeUndefined();
   });
 
   // Breaks: the Drafts save resolving "whichever account is active at SAVE
@@ -569,5 +651,180 @@ describe('runPipeline1 — no renderer round-trip, no wait', () => {
     await expect(runPipeline1('x', null)).resolves.toBeUndefined();
     const broken = { getRepositories: () => ({ agent: { markExtractionDone: () => { throw new Error('disk full'); } } }) };
     await expect(runPipeline1('x', broken)).resolves.toBeUndefined();
+  });
+});
+
+// What breaks if this block fails: the AI answers in the user's name a mail they have
+// just deleted or reported as spam, or one a filter put in Trash.
+describe('autoDraftReply — the mail is gone', () => {
+  const gone: Array<[string, (id: string) => void]> = [
+    ['deleted for good', (id) => account.run('DELETE FROM emails WHERE id = ?', id)],
+    ['in Trash', (id) => account.run("UPDATE emails SET tags = '|Trash|', folder_id = 'f-trash' WHERE id = ?", id)],
+    ['reported as spam', (id) => account.run("UPDATE emails SET spam_user_verdict = 'spam' WHERE id = ?", id)],
+    ['judged spam', (id) => account.run("UPDATE emails SET tags = '|INBOX|spam|' WHERE id = ?", id)],
+  ];
+
+  // Breaks: a mail that was gone before the AI came to it still gets an answer. And the
+  // proposal waits on in "Needs your review", for a mail nobody can open.
+  it.each(gone.slice(1))('%s before the AI starts: nothing is written, the proposal is settled', async (_what, take) => {
+    await replyWorthy(account, 'e1', T0);
+    take('e1');
+    expect(autoDraftSkipReason(account.storage, { id: 'e1', threadId: T })).toBe('gone');
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(0);
+    expect(h.saves).toEqual([]);
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'rejected', feedback: MAIL_GONE_FEEDBACK });
+  });
+
+  // Breaks: the seconds the AI writes are the seconds in which the user deletes the mail:
+  // checked only at the start, the answer goes out all the same.
+  it.each(gone)('%s while the AI writes: nothing is saved or sent', async (_what, take) => {
+    await replyWorthy(account, 'e1', T0);
+    h.onLlmCall = (call) => { if (call === 2) take('e1'); };
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(2);
+    expect(h.saves).toEqual([]);
+    expect(sendEmailFromMain).not.toHaveBeenCalled();
+    // A proposal goes with its deleted mail; the others are settled by the app, not by the user.
+    expect(decisionRow(account, 'dec-e1') ?? 'gone with the mail').toEqual(_what === 'deleted for good'
+      ? 'gone with the mail' : expect.objectContaining({ status: 'rejected', feedback: MAIL_GONE_FEEDBACK }));
+    expect(SYSTEM_DISMISSAL_FEEDBACK).toContain(MAIL_GONE_FEEDBACK);
+  });
+
+  // Breaks: a mail whose state cannot be read is taken for "still there" and answered.
+  it('writes nothing, and settles nothing, while that cannot be read', async () => {
+    await replyWorthy(account, 'e1', T0);
+    const email = account.storage.getRepositories().email as unknown as { isGoneSync: (id: string) => boolean };
+    const real = email.isGoneSync;
+    email.isGoneSync = () => { throw new Error('disk I/O error'); };
+    try {
+      await autoDraftReply('e1', account.storage);
+    } finally {
+      email.isGoneSync = real;
+    }
+    expect(h.llmCalls).toBe(0);
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'pending', feedback: null });
+  });
+});
+
+describe('autoDraftReply — mail a program sent', () => {
+  // Breaks: every out-of-office notice and bounce gets an answer written for it, and the
+  // proposal counts as one the user dismissed, which stops the conversation's next draft.
+  it('writes nothing, and settles the proposal as its own decision', async () => {
+    await replyWorthy(account, 'e1', T0);
+    account.run('UPDATE emails SET auto_reply = 1 WHERE id = ?', 'e1');
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(0);
+    expect(h.saves).toEqual([]);
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'rejected', feedback: AUTOMATIC_MAIL_FEEDBACK });
+
+    // The person is back and writes: that is answered as ever.
+    expect(SYSTEM_DISMISSAL_FEEDBACK).toContain(AUTOMATIC_MAIL_FEEDBACK);
+    await replyWorthy(account, 'e2', T0 + 600);
+    await autoDraftReply('e2', account.storage);
+    expect(h.saves).toHaveLength(1);
+  });
+
+  // Breaks: mail that came before its headers were read (or whose server gave none) gets
+  // no draft any more, although a draft reaches nobody without the user.
+  it('still drafts for mail nobody could judge', async () => {
+    await replyWorthy(account, 'e1', T0);
+    account.run('UPDATE emails SET auto_reply = NULL WHERE id = ?', 'e1');
+    await autoDraftReply('e1', account.storage);
+    expect(h.saves).toHaveLength(1);
+  });
+});
+
+// What breaks if this block fails: the AI answers while the user is typing their own
+// answer, and the other side gets both. No draft exists yet: the window saves the first one
+// late, and with "save drafts" off never.
+describe('autoDraftReply — the user is typing', () => {
+  // Breaks: it is noticed only once the first draft is saved.
+  it.each([
+    ['in this conversation', { sourceEmailId: 'another-mail' }],
+    ['to this mail, whose conversation the window did not name', { threadId: undefined }],
+    ['to this mail, moved into another conversation since', { threadId: 'thread-before-the-move' }],
+    ['a forward of it', { mode: 'forward' }],
+    ['from an account the window did not name', { accountId: undefined }],
+  ])('%s: nothing is written over it', async (_what, over) => {
+    await replyWorthy(account, 'e1', T0);
+    typing(over);
+    expect(autoDraftSkipReason(account.storage, { id: 'e1', threadId: T })).toBe('user-has-draft');
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(0);
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'rejected', feedback: USER_HAS_DRAFT_FEEDBACK });
+  });
+
+  // Breaks: the user starts typing in the seconds the AI writes, and the AI's answer goes out first.
+  it('drops an answer that was being written when the user began', async () => {
+    await replyWorthy(account, 'e1', T0);
+    h.onLlmCall = (call) => { if (call === 2) typing(); };
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(2);
+    expect(h.saves).toEqual([]);
+    expect(sendEmailFromMain).not.toHaveBeenCalled();
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'rejected', feedback: USER_HAS_DRAFT_FEEDBACK });
+  });
+
+  // Breaks: any open composer stops every automatic draft: a new message, another
+  // conversation, or one from another mailbox (the same thread id exists in both).
+  it('goes on beside a new message, another conversation and another account', async () => {
+    await replyWorthy(account, 'e1', T0);
+    typing({ composeId: 'w1', mode: 'new', sourceEmailId: undefined, threadId: undefined });
+    typing({ composeId: 'w2', sourceEmailId: 'other-mail', threadId: 'thread-other' });
+    typing({ composeId: 'w3', accountId: 'acct-background' });
+    await autoDraftReply('e1', account.storage);
+    expect(h.saves).toHaveLength(1);
+  });
+
+  // Breaks: an open composer whose text cannot be read is taken for no composer.
+  it('writes nothing, and settles nothing, while a message being typed cannot be read', async () => {
+    await replyWorthy(account, 'e1', T0);
+    typing({ encrypt: true, sourceEmailId: 'other-mail', threadId: 'thread-other' }); // sealed by the key store
+    h.locked = true;
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(0);
+    expect(h.saves).toEqual([]);
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'pending', feedback: null });
+
+    // Open again: it is about another conversation, and the draft is written.
+    h.locked = false;
+    await autoDraftReply('e1', account.storage);
+    expect(h.saves).toHaveLength(1);
+  });
+});
+
+// What breaks if this block fails: the user answers a mail quickly and presses Send, and the
+// AI's answer leaves before their own, which waits a moment for "Undo" (or for its time, or
+// for the network). No Sent copy, no draft and no open composer says that it exists.
+describe('autoDraftReply — the answer of the user waits in the Outbox', () => {
+  const pressedSend = (over: object = {}) => account.storage.savePendingSend(
+    { to: ['someone@sender.test'], subject: 'Re: S', body: 'My answer', inReplyTo: '<e1@test.example>', kind: 'reply', ...over }, T0 + 3600);
+  beforeEach(async () => { await replyWorthy(account, 'e1', T0); });
+
+  // Breaks: the person gets both answers, the AI's first.
+  it('drops an answer that was being written when the user pressed Send', async () => {
+    h.onLlmCall = async (call) => { if (call === 2) await pressedSend(); };
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(2);
+    expect(h.saves).toEqual([]);
+    expect(sendEmailFromMain).not.toHaveBeenCalled();
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'rejected', feedback: USER_HAS_DRAFT_FEEDBACK });
+  });
+
+  // Breaks: passing a mail on to a colleague, or any mail in the Outbox, stops the drafts.
+  it('goes on beside a forward of the mail and an answer to another one', async () => {
+    await pressedSend({ kind: 'forward' });
+    await pressedSend({ inReplyTo: '<elsewhere@test>' });
+    await autoDraftReply('e1', account.storage);
+    expect(h.saves).toHaveLength(1);
+  });
+
+  // Breaks: an Outbox that cannot be read is taken for an empty one.
+  it('writes nothing, and settles nothing, while the Outbox cannot be read', async () => {
+    account.run("INSERT INTO pending_sends (payload) VALUES ('{cut')");
+    await autoDraftReply('e1', account.storage);
+    expect(h.llmCalls).toBe(0);
+    expect(decisionRow(account, 'dec-e1')).toMatchObject({ status: 'pending', feedback: null });
   });
 });

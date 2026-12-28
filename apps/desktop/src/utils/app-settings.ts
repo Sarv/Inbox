@@ -9,8 +9,13 @@
  *
  * One safe reader, one place to look for who consumes a setting.
  */
+import { failureCause } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
+
 import { defaultSettings, type AppSettings } from '../components/settings/types';
 import { SETTINGS_KEY } from '../config/inbox-types';
+
+const log = createLogger('AppSettings');
 
 /**
  * The stored settings merged over the defaults. Never throws: a corrupt or
@@ -23,10 +28,21 @@ export function readAppSettings(): AppSettings {
     if (!raw) return defaultSettings;
     const parsed = JSON.parse(raw) as Partial<AppSettings> | null;
     if (!parsed || typeof parsed !== 'object') return defaultSettings;
-    return { ...defaultSettings, ...parsed };
+    return { ...defaultSettings, ...parsed, markReadOnOpen: markReadOnOpenOf(parsed) };
   } catch {
     return defaultSettings;
   }
+}
+
+/**
+ * Whether opening a message marks it read. Older versions stored a number of
+ * seconds nobody read (`markAsReadDelay`: 0, 1, 3, 5): every mail was marked at
+ * once whatever it said, so those all mean on. The one choice among them that
+ * asked for something else was "Never" (-1), which now means what it said. Pure.
+ */
+export function markReadOnOpenOf(settings: unknown): boolean {
+  const { markReadOnOpen, markAsReadDelay } = (settings ?? {}) as { markReadOnOpen?: unknown; markAsReadDelay?: unknown };
+  return typeof markReadOnOpen === 'boolean' ? markReadOnOpen : markAsReadDelay !== -1;
 }
 
 /**
@@ -37,8 +53,9 @@ export function readAppSettings(): AppSettings {
  *
  *  - `remoteImageMode`: Security → Remote images (`saveRemoteImageMode`).
  *  - `reputation`: Security → Blocklists (read by core's `readBlocklistPrefs`).
+ *  - `categoryLabels`: Settings → General (`saveCategoryLabelChoice`).
  */
-export const SETTINGS_OWNED_ELSEWHERE = ['remoteImageMode', 'reputation'] as const satisfies readonly (keyof AppSettings)[];
+export const SETTINGS_OWNED_ELSEWHERE = ['remoteImageMode', 'reputation', 'categoryLabels'] as const satisfies readonly (keyof AppSettings)[];
 
 /**
  * Keys an older version kept in the blob that no longer belong there. A
@@ -48,8 +65,9 @@ export const SETTINGS_OWNED_ELSEWHERE = ['remoteImageMode', 'reputation'] as con
  *  - `crashReports`: the main process owns the crash-report answer (CASA L-8;
  *    services/crash-report-choice). A copy here is stale by definition, and it
  *    is exactly what used to overwrite main's answer on every launch.
+ *  - `markAsReadDelay`: became `markReadOnOpen` (see `markReadOnOpenOf`).
  */
-export const RETIRED_SETTINGS = ['crashReports'] as const;
+export const RETIRED_SETTINGS = ['crashReports', 'markAsReadDelay'] as const;
 
 /**
  * The blob a settings screen's Save writes: its working copy, with every
@@ -86,8 +104,82 @@ export function saveSettingsFromScreen(screen: AppSettings): void {
   } catch {
     stored = null;
   }
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settingsForSave(screen, stored)));
+  // Never saved without a mirroring choice: the next launch would take a blob
+  // that has none for an older version's, where that meant on.
+  const { categoryLabels } = screen;
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify({ categoryLabels, ...settingsForSave(screen, stored) }));
 }
+
+/** The stored settings as they are: empty when there are none, null when they cannot be read. */
+function storedSettings(): Record<string, unknown> | null {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    const stored: unknown = raw ? JSON.parse(raw) : {};
+    return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the stored settings can be read. {@link readAppSettings} answers the defaults either way. */
+export const canReadSettings = (): boolean => storedSettings() !== null;
+
+/**
+ * Put the default settings in the place of ones that cannot be read. Only when
+ * the user asked for it: what was stored is gone afterwards. Settings that can
+ * be read by now stay as they are. False when nothing could be written.
+ */
+export function replaceUnreadableSettings(): boolean {
+  if (canReadSettings()) return true;
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(defaultSettings));
+    return true;
+  } catch (error) {
+    log.warn(`Could not store the default settings: ${failureCause(error)}`);
+    return false;
+  }
+}
+
+/**
+ * Store the settings the user just chose, and only those: every other setting
+ * stays as it is stored NOW, whoever wrote it last, and one that another
+ * surface owns is not written from here at all. False, with nothing written,
+ * when the stored settings cannot be read or written: writing fresh ones over
+ * them would lose every other setting, so the caller says that the choice was
+ * not kept.
+ */
+export function saveSettingsPatch(patch: Partial<AppSettings>): boolean {
+  const chosen = { ...patch };
+  for (const key of SETTINGS_OWNED_ELSEWHERE) delete chosen[key];
+  const stored = storedSettings();
+  if (!stored) {
+    log.warn('Could not store a setting: the stored settings cannot be read');
+    return false;
+  }
+  try {
+    // Never saved without a mirroring choice (see saveSettingsFromScreen).
+    const next: Record<string, unknown> = {
+      categoryLabels: defaultSettings.categoryLabels,
+      markReadOnOpen: markReadOnOpenOf(stored),
+      ...stored,
+      ...chosen,
+    };
+    for (const key of RETIRED_SETTINGS) delete next[key];
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+    return true;
+  } catch (error) {
+    log.warn(`Could not store a setting: ${failureCause(error)}`);
+    return false;
+  }
+}
+
+/**
+ * Whether r and Shift+R answer everyone (Settings → General → "Default reply
+ * behavior"). Only a stored "Reply all" says so. Anything else, settings that
+ * cannot be read too, means the sender alone: an answer to one person too few
+ * is noticed, one to everybody cannot be taken back.
+ */
+export const repliesToAllByDefault = (): boolean => readAppSettings().defaultReplyBehavior === 'replyAll';
 
 /** Widest undo window we honour, in seconds (5 minutes). The UI offers 5s-5m.
  *  A long window costs nothing in risk: the mail is persisted in the outbox

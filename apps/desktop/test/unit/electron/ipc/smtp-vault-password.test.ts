@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   /** False: main's account registry cannot be read. */
   registryReadable: true,
   connect: vi.fn(async (_cfg: Record<string, unknown>) => {}),
+  disconnect: vi.fn(async () => {}),
   smtpClient: null as unknown,
   /** The account whose sending slot smtp:connect fills (main's active account). */
   current: 'acct-a',
@@ -36,6 +37,7 @@ vi.mock('@sarvinbox/core', async (orig) => ({
   ...(await orig<typeof import('@sarvinbox/core')>()),
   SMTPClient: class {
     connect = h.connect;
+    disconnect = h.disconnect;
     isConnected = () => false;
   },
   createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
@@ -414,6 +416,14 @@ describe('connectSavedSendingAccount — the outbox connects another account\'s 
     vi.mocked(getSmtpClientFor).mockReturnValueOnce({ isConnected: () => true } as never);
     expect(await connectSavedSendingAccount('acct-b')).toBe(true);
     expect(h.connect).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a new password saved in Settings while the outbox still tried the old one is replaced by the old one again.
+  it('steps back for a connection the user made meanwhile', async () => {
+    h.connect.mockImplementationOnce(async () => { vi.mocked(getSmtpClientFor).mockReturnValueOnce({ isConnected: () => true } as never); });
+    expect(await connectSavedSendingAccount('acct-b')).toBe(true);
+    expect(setSmtpClientFor).not.toHaveBeenCalled();
+    expect(h.disconnect).toHaveBeenCalledTimes(1);
   });
 
   // Transient: the server is unreachable. Thrown (the outbox waits and tries

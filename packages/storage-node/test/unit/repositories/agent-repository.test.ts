@@ -445,6 +445,17 @@ describe('AgentRepository — getActionStats', () => {
     expect(stats.mostActiveHour).toBe(localHour(db, base));
   });
 
+  // Breaks: the user heads their own "Most interaction" list.
+  it('leaves the user out of the top senders, in every account and spelling', async () => {
+    await logActions(db, repo, [
+      action({ id: 'o1', senderAddress: 'Me@X.example' }), action({ id: 'o2', senderAddress: 'me@x.example' }),
+      action({ id: 'o3', senderAddress: 'other-me@y.example' }), action({ id: 'o4', senderAddress: 'friend@x.example' }),
+    ]);
+    const stats = await repo.getActionStats(FIXED_NOW_SEC - DAY, new Set(['me@x.example', 'Other-Me@y.example']));
+    expect(stats.topSenders).toEqual([{ email: 'friend@x.example', actionCount: 1 }]);
+    expect(stats.totalActions).toBe(4);
+  });
+
   // With a `since` window the totals, the per-type counts AND the top-sender
   // list must all shrink together; an unfiltered sub-query here would report
   // "top sender" rows that are not in the reported total.
@@ -592,8 +603,10 @@ describe('AgentRepository — agent decisions', () => {
 
   // Accuracy drives whether the agent is allowed to act autonomously. Counting
   // an unresolved (pending) or expired proposal as a rejection would freeze
-  // autonomy forever, so the denominator must exclude both.
-  it('computes accuracy from resolved decisions only, agreeing with the seeded rows', async () => {
+  // autonomy forever, so the denominator must exclude both. Nor is a draft nobody has
+  // looked at a decision of the user ('auto'; it used to count as agreement), nor a
+  // proposal the app closed by itself: the dashboard said "0% of 7 reviewed" before any review.
+  it('computes accuracy from what the user decided only', async () => {
     const statuses: Array<AgentDecision['status']> = [
       'approved', 'auto', 'auto', 'rejected', 'overridden', 'pending', 'expired',
     ];
@@ -601,16 +614,35 @@ describe('AgentRepository — agent decisions', () => {
       await saveDecision(db, repo, decision({ id: `acc${index}`, status, proposedAt: FIXED_NOW_SEC - 10 }));
     }
 
-    const resolved = statuses.filter((s) => s !== 'pending' && s !== 'expired');
-    const approved = resolved.filter((s) => s === 'approved' || s === 'auto').length;
-    const rejected = resolved.filter((s) => s === 'rejected' || s === 'overridden').length;
+    await saveDecision(db, repo, decision({ id: 'closed-by-app', status: 'rejected', userFeedback: 'superseded-by-newer-email', proposedAt: FIXED_NOW_SEC - 10 }));
 
-    expect(await repo.getDecisionAccuracy()).toEqual({
-      total: resolved.length,
-      approved,
-      rejected,
-      accuracy: approved / resolved.length,
-    });
+    expect(await repo.getDecisionAccuracy(undefined, ['superseded-by-newer-email'])).toEqual({ total: 3, approved: 1, rejected: 2, accuracy: 1 / 3 });
+    expect(await repo.getDecisionAccuracy(FIXED_NOW_SEC, ['superseded-by-newer-email'])).toMatchObject({ total: 0 });
+  });
+
+  // Breaks: "Drafts ready" counts replies that were sent, deleted or rewritten long ago, or
+  // stops at the eight it shows.
+  it('finds the drafts that still wait, by the draft itself', async () => {
+    const write = (id: string, thread: string, messageId: string, tags: string) => {
+      seedEmail(db, id);
+      db.prepare('INSERT OR IGNORE INTO threads (id, subject, first_message_id, last_message_id, last_message_date) VALUES (?, ?, ?, ?, 1)').run(thread, 's', '<a>', '<a>');
+      db.prepare('UPDATE emails SET thread_id = ?, message_id = ?, tags = ? WHERE id = ?').run(thread, messageId, tags, id);
+    };
+    db.prepare("INSERT INTO folders (id, name, path, special_use) VALUES ('f-ent', 'Entwürfe', 'INBOX.Entwürfe', '\\Drafts')").run();
+    const drafted = async (id: string, tags: string | null, over: Partial<AgentDecision> = {}) => {
+      await saveDecision(db, repo, decision({ id, emailId: `asked-${id}`, threadId: `t-${id}`, proposedAction: 'reply', status: 'auto', resolvedAt: FIXED_NOW_SEC, ...over }));
+      write(`asked-${id}`, `t-${id}`, `<asked-${id}@x>`, '|INBOX|');
+      if (tags) write(`copy-${id}`, `t-${id}`, `<Draft-${id}@X.example>`, tags);
+      repo.recordDecisionDraftMessageId(id, `<Draft-${id}@X.example>`);
+    };
+    await drafted('older', '|draft|Drafts|', { resolvedAt: FIXED_NOW_SEC - 60 });
+    await drafted('newest', '|INBOX.Entwürfe|');
+    await drafted('sent', '|Sent|');
+    await drafted('deleted', '|draft|Trash|');
+    await drafted('gone', null);
+    await drafted('answered', '|draft|Drafts|', { status: 'approved' });
+    expect(repo.getWaitingDrafts(8)).toMatchObject({ total: 2, drafts: [{ id: 'newest' }, { id: 'older' }] });
+    expect(repo.getWaitingDrafts(1)).toMatchObject({ total: 2, drafts: [{ id: 'newest' }] });
   });
 
   it('returns zeroed accuracy (no division by zero) when nothing is resolved', async () => {

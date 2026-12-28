@@ -1,11 +1,11 @@
-import { parseSpamReasons, spamVerdict } from '@sarv-in/mailguard/verdict';
+import { spamVerdict } from '@sarv-in/mailguard/verdict';
 import { describeImageAllowEntry, type ImageAllowEntry } from '@sarvinbox/core/image-allowlist';
-import { ShieldCheck, Shield, ShieldQuestion, ShieldAlert, ShieldX, Trash2, Link2, AtSign, Globe, Plus, Info, Loader2, BadgeCheck, RefreshCw, Ban, Check } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { ShieldCheck, Shield, ShieldQuestion, ShieldAlert, ShieldX, Trash2, Link2, AtSign, Globe, Plus, Info, AlertTriangle, Loader2, BadgeCheck, RefreshCw, Ban, Check } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 
+import { useSettingsTab } from '../../hooks/useUnsavedText';
 import { useEmailStore } from '../../store/email-store';
-import { accountDisplayLabel } from '../../store/helpers';
-import type { AttachmentScannerSummary } from '../../utils/attachment-scan-failures';
+import { dateAndTime } from '../../utils/clock';
 import { LEVEL_COPY, type SecurityLevel } from '../../utils/email-security';
 import {
   forgetImagesAllowed,
@@ -17,18 +17,22 @@ import {
   type RemoteImageSources,
 } from '../../utils/remote-images';
 import { removeLinkRule, useLinkRules, type LinkRule } from '../../utils/security-rules';
+import { storedSpamReasons } from '../../utils/spam-reasons';
 import { reloadTrustedSenders } from '../../utils/trusted-senders';
+import { useScannerExtensionOn } from '../antivirus/useScannerExtensionOn';
+import { Avatar } from '../Avatar';
 import { useConfirm } from '../ConfirmDialog';
+import { OpenAccountLabel } from '../OpenAccountLabel';
 import { BlockedSendersPanel } from '../settings/BlockedSendersPanel';
 import { Tooltip } from '../Tooltip';
 
-import { AttachmentScanningTab } from './AttachmentScanningTab';
+import { AntivirusTab } from './AntivirusTab';
 import { BlocklistsTab } from './BlocklistsTab';
 import { CredentialStorageStatus } from './CredentialStorageStatus';
 import { RememberedLinkSites } from './RememberedLinkSites';
 import { TrustedSendersPanel } from './TrustedSendersPanel';
 
-type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam' | 'scanning';
+type SecurityTab = 'overview' | 'links' | 'senders' | 'images' | 'identity' | 'blocklists' | 'spam' | 'antivirus';
 
 const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
@@ -38,27 +42,10 @@ const tabs: { id: SecurityTab; label: string }[] = [
   { id: 'identity', label: 'Sender identity' },
   { id: 'blocklists', label: 'Blocklists' },
   { id: 'spam', label: 'Spam' },
-  // Listed only while a scanner extension is turned on.
-  { id: 'scanning', label: 'Attachment scanning' },
 ];
 
-/**
- * The scanner extensions that are turned on, as main reports them. `null`
- * until the first answer, so a tab asked for by name is not dropped before
- * main has said whether it exists.
- */
-function useEnabledScanners(): { scanners: AttachmentScannerSummary[] | null; reload: () => void } {
-  const [scanners, setScanners] = useState<AttachmentScannerSummary[] | null>(null);
-  const reload = useCallback(() => {
-    const api = window.electronAPI?.antivirus;
-    if (!api?.listScanners) { setScanners([]); return; }
-    api.listScanners()
-      .then((r) => setScanners(r?.success && Array.isArray(r.data) ? r.data : []))
-      .catch(() => setScanners([]));
-  }, []);
-  useEffect(() => { reload(); }, [reload]);
-  return { scanners, reload };
-}
+/** Shown only while the Sarv scanner extension is on: its setup lives here and nowhere else. */
+const ANTIVIRUS_TAB: { id: SecurityTab; label: string } = { id: 'antivirus', label: 'Antivirus' };
 
 const LEVEL_ICON: Record<SecurityLevel, typeof Shield> = {
   verified: ShieldCheck, authenticated: Shield, unverified: ShieldQuestion, caution: ShieldAlert, danger: ShieldX,
@@ -77,15 +64,20 @@ const LEVEL_ORDER: SecurityLevel[] = ['verified', 'authenticated', 'unverified',
  * trusted, and every allowance the user has granted. The shield beside each
  * sender is the per-message view; this is the whole picture.
  */
-export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
-  const [activeTab, setActiveTab] = useState<SecurityTab>(initialTab ?? 'overview');
-  const { scanners, reload: reloadScanners } = useEnabledScanners();
-  const hasScanner = (scanners?.length ?? 0) > 0;
-  const visibleTabs = hasScanner ? tabs : tabs.filter((tab) => tab.id !== 'scanning');
-  // A scanner turned off elsewhere takes its tab with it.
-  useEffect(() => {
-    if (scanners !== null && !hasScanner && activeTab === 'scanning') setActiveTab('overview');
-  }, [scanners, hasScanner, activeTab]);
+export function Security({ initialTab, tabRequestId }: { initialTab?: SecurityTab; tabRequestId?: number } = {}) {
+  const [activeTab, setActiveTab] = useSettingsTab<SecurityTab>(initialTab ?? 'overview');
+  const antivirusOn = useScannerExtensionOn();
+  const accountId = useEmailStore((s) => s.activeAccountId);
+  // A new request for a tab (Security opened again from a "Set up antivirus"
+  // button) switches to it even when Security is already on screen.
+  useEffect(() => { setActiveTab(initialTab ?? 'overview'); }, [initialTab, tabRequestId, setActiveTab]);
+  const shownTabs = antivirusOn ? [...tabs, ANTIVIRUS_TAB] : tabs;
+  // The Antivirus tab, or a link to it, while the extension is off falls back to Overview.
+  const shownTab: SecurityTab = activeTab === 'antivirus' && antivirusOn === false ? 'overview' : activeTab;
+
+  // The bar scrolls in a narrow window, and a link opens a tab from elsewhere.
+  const selected = useRef<HTMLButtonElement>(null);
+  useEffect(() => { selected.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); }, [shownTab, antivirusOn]);
 
   return (
     <div className="flex flex-col min-w-0 w-full h-full bg-background">
@@ -98,12 +90,14 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
 
       <div className="px-6 border-b border-border">
         <nav className="flex gap-1 -mb-px overflow-x-auto" aria-label="Security sections">
-          {visibleTabs.map((tab) => (
+          {shownTabs.map((tab) => (
             <button
               key={tab.id}
+              ref={shownTab === tab.id ? selected : undefined}
+              aria-current={shownTab === tab.id ? 'page' : undefined}
               onClick={() => setActiveTab(tab.id)}
               className={`px-4 py-3 text-sm font-medium whitespace-nowrap border-b-2 transition-colors ${
-                activeTab === tab.id
+                shownTab === tab.id
                   ? 'border-primary text-primary'
                   : 'border-transparent text-muted-foreground hover:text-foreground hover:border-border'
               }`}
@@ -114,17 +108,19 @@ export function Security({ initialTab }: { initialTab?: SecurityTab } = {}) {
         </nav>
       </div>
 
-      <div className="flex-1 min-w-0 overflow-y-auto">
-        {activeTab === 'overview' && <OverviewTab />}
-        {activeTab === 'links' && <LinksTab />}
-        {activeTab === 'senders' && (
+      {/* A box of its own for each tab: a long one scrolled down would open the next one half way. */}
+      <div key={shownTab} className="flex-1 min-w-0 overflow-y-auto">
+        {shownTab === 'overview' && <OverviewTab />}
+        {shownTab === 'links' && <LinksTab />}
+        {shownTab === 'senders' && (
           <div className="w-full p-6"><BlockedSendersPanel /></div>
         )}
-        {activeTab === 'images' && <ImagesTab />}
-        {activeTab === 'identity' && <IdentityTab />}
-        {activeTab === 'blocklists' && <BlocklistsTab />}
-        {activeTab === 'spam' && <SpamTab />}
-        {activeTab === 'scanning' && hasScanner && <AttachmentScanningTab scanners={scanners ?? []} onChanged={reloadScanners} />}
+        {shownTab === 'images' && <ImagesTab />}
+        {shownTab === 'identity' && <IdentityTab />}
+        {shownTab === 'blocklists' && <BlocklistsTab />}
+        {/* A new account is a new list: nothing of the last one stays under its name. */}
+        {shownTab === 'spam' && <SpamTab key={accountId} />}
+        {shownTab === 'antivirus' && antivirusOn && <AntivirusTab />}
       </div>
     </div>
   );
@@ -138,10 +134,21 @@ const PROTECTIONS: Array<{ title: string; detail: string }> = [
   { title: 'Sender authentication', detail: 'SPF, DKIM and DMARC verdicts are read from the receiving server’s Authentication-Results header and shown on the shield beside each sender.' },
   { title: 'Impersonation checks', detail: 'A display name that names one domain while the message came from another, and links whose text says one domain while pointing to another, are flagged.' },
   { title: 'Brand verification (BIMI)', detail: 'A sender domain’s published logo is shown only on mail that passed DMARC, and the blue verified tick only when its Verified Mark Certificate chains to a pinned Mark Verifying Authority for that exact logo and domain. Details per domain under Sender identity.' },
-  { title: 'Sender reputation', detail: 'As a message arrives, its sending server’s address and its sender domains are checked against spam blocklists through this computer’s DNS, and a listing adds to the spam score before the message is filed. The domains a message links to can be checked too, and how recently its domains were registered. All of it under Security → Blocklists.' },
   { title: 'Spam filter', detail: 'Every arriving message is scored from its headers before the AI sees it — failed authentication, a spoofed sender name, a forged reply, missing or mis-dated headers, bulk mail with no unsubscribe, your mail server’s own spam verdict, and senders you have reported. A message over the line is filed as spam with its reasons shown on the shield.' },
   { title: 'Verified TLS to your mail server', detail: 'Certificates are always verified and TLS 1.2 is the floor. A server with its own certificate is trusted only for the exact certificate you approve when you add or reconnect the account (Sarv Inbox never asks on its own), and every other certificate is refused.' },
 ];
+
+/** The reputation checks that are on, as one protection, or null when none is: they can be switched off, unlike the others. */
+function reputationProtection(state: ReputationState | null): { title: string; detail: string } | null {
+  if (!state) return null;
+  const who = state.blocklists ? PROVIDER_LABEL[state.blocklists] ?? state.blocklists : null;
+  const checks = [
+    who && `As a message arrives, its sending server’s address and its sender domains are checked against spam blocklists through ${who}, and a listing adds to the spam score before the message is filed.`,
+    state.linkProvider && 'The domains a message links to are checked too.',
+    state.domainAge && 'How recently its domains were registered is looked up.',
+  ].filter(Boolean);
+  return checks.length > 0 ? { title: 'Sender reputation', detail: `${checks.join(' ')} All of it under Security → Blocklists.` } : null;
+}
 
 function HeaderBackfillStatus() {
   const [state, setState] = useState<{ remaining: number; done: number; running: boolean; drained: boolean } | null>(null);
@@ -153,7 +160,7 @@ function HeaderBackfillStatus() {
   }, []);
   if (!state) return null;
   const total = state.remaining + state.done;
-  if (state.drained && state.done === 0) return null; // nothing ever needed doing
+  if (total === 0) return null; // nothing to do, or not known yet: the first look is a while after the start
   return (
     <div className="rounded-lg border border-border bg-card p-3 flex items-center gap-3 text-sm">
       {state.drained
@@ -171,7 +178,13 @@ function HeaderBackfillStatus() {
       </div>
       {!state.drained && !state.running && (
         <button
-          onClick={() => { void window.electronAPI.security.kickHeaderBackfill?.(); }}
+          onClick={() => {
+            // Shown as running at once; main's next word replaces it, or a refusal takes it back.
+            setState({ ...state, running: true });
+            window.electronAPI.security.kickHeaderBackfill?.()
+              .then((r) => { if (!r?.success) setState(state); })
+              .catch(() => setState(state));
+          }}
           className="shrink-0 px-2.5 py-1 rounded-md border border-border text-xs hover:bg-muted/60 transition-colors"
         >
           Run now
@@ -187,6 +200,32 @@ const PROVIDER_LABEL: Record<string, string> = {
   sarv: 'the Sarv reputation service',
 };
 
+/** What the reputation card says while the blocklists are not asked. "Off" is a choice; the others are not what was chosen. */
+const BLOCKLISTS_NOT_ASKED: Record<string, string> = {
+  off: 'Blocklists are off.',
+  'no-service': 'Blocklists are set to Sarv’s reputation service, which is not available yet or has an address that is not Sarv’s, so they are not asked.',
+  'bad-servers': 'Blocklists are not asked: the DNS servers entered for them cannot be used.',
+  unreadable: 'Blocklists are not asked: your settings could not be read. This is tried again by itself.',
+};
+
+type ReputationState = {
+  pending: number; judged: number; filed: number; linkPending?: number; linkJudged?: number;
+  blocklists?: string | null; blocklistStatus?: string; linkProvider?: string | null; domainAge?: boolean; ageChecked?: number;
+  notes: string[]; running: boolean; lastRun: number | null; passes?: number; failed?: boolean;
+};
+
+/** The state of the reputation checks, as main tells it. Null until it has. */
+function useReputationState(): ReputationState | null {
+  const [state, setState] = useState<ReputationState | null>(null);
+  useEffect(() => {
+    const api = window.electronAPI.spam;
+    api?.getReputationState?.().then((r) => { if (r?.success && r.data) setState(r.data); }).catch(() => { /* best-effort */ });
+    const off = api?.onReputationProgress?.((s) => setState(s));
+    return () => { off?.(); };
+  }, []);
+  return state;
+}
+
 /**
  * Where the spam filter's reputation checks stand: who the blocklists are
  * asked through as mail arrives, what the background pass (link domains,
@@ -194,27 +233,37 @@ const PROVIDER_LABEL: Record<string, string> = {
  * provider said it could not answer — a Spamhaus refusal through a public
  * resolver, no Sarv sign-in.
  */
-function ReputationStatus() {
-  const [state, setState] = useState<{
-    pending: number; judged: number; filed: number; linkPending?: number; linkJudged?: number;
-    blocklists?: string | null; linkProvider?: string | null; domainAge?: boolean; ageChecked?: number;
-    notes: string[]; running: boolean; lastRun: number | null;
-  } | null>(null);
+function ReputationStatus({ state }: { state: ReputationState | null }) {
+  /** "Run now": where the counts stood when it was pressed, until that pass has finished. */
+  const [asked, setAsked] = useState<{ passes: number; judged: number; filed: number } | null>(null);
+  const [answer, setAnswer] = useState<string | null>(null);
   useEffect(() => {
-    const api = window.electronAPI.spam;
-    api?.getReputationState?.().then((r) => { if (r?.success && r.data) setState(r.data); }).catch(() => { /* best-effort */ });
-    const off = api?.onReputationProgress?.((s) => setState(s));
-    return () => { off?.(); };
-  }, []);
+    if (!asked || !state || (state.passes ?? 0) <= asked.passes) return;
+    setAnswer(passResult(judgedBy(state) - asked.judged, state.filed - asked.filed, waitingFor(state), !!state.failed));
+    setAsked(null);
+  }, [asked, state]);
   if (!state) return null;
+  const runNow = async () => {
+    setAnswer(null);
+    setAsked({ passes: state.passes ?? 0, judged: judgedBy(state), filed: state.filed });
+    const result = await window.electronAPI.spam?.kickReputation?.().catch(() => null);
+    if (result?.success) return;
+    setAsked(null);
+    setAnswer(result?.error ?? 'Could not start the spam check.');
+  };
+  const checking = asked !== null || state.running;
   const who = state.blocklists ? PROVIDER_LABEL[state.blocklists] ?? state.blocklists : null;
+  const status = who ? 'on' : state.blocklistStatus ?? 'off';
   const background = !!state.domainAge || !!state.linkProvider;
-  const judged = state.judged + (state.linkJudged ?? 0);
-  const waiting = state.pending + (state.linkPending ?? 0);
+  const judged = judgedBy(state);
+  const waiting = waitingFor(state);
   const ageLine = (state.ageChecked ?? 0) > 0 ? ` ${(state.ageChecked ?? 0).toLocaleString()} domain registration date${state.ageChecked === 1 ? '' : 's'} looked up.` : '';
   return (
     <div className="rounded-lg border border-border bg-card p-3 flex items-start gap-3 text-sm">
-      {state.running ? <Loader2 className="h-4 w-4 mt-0.5 animate-spin text-primary flex-shrink-0" /> : <ShieldCheck className="h-4 w-4 mt-0.5 text-green-600 dark:text-green-400 flex-shrink-0" />}
+      {checking ? <Loader2 className="h-4 w-4 mt-0.5 animate-spin text-primary flex-shrink-0" />
+        : status === 'on' ? <ShieldCheck className="h-4 w-4 mt-0.5 text-green-600 dark:text-green-400 flex-shrink-0" />
+        : status === 'off' ? <Info className="h-4 w-4 mt-0.5 text-muted-foreground flex-shrink-0" />
+        : <AlertTriangle className="h-4 w-4 mt-0.5 text-amber-600 dark:text-amber-400 flex-shrink-0" />}
       <div className="min-w-0 flex-1 space-y-1">
         {who ? (
           <p>
@@ -222,7 +271,7 @@ function ReputationStatus() {
             {state.linkProvider ? ', and about the domains a message links to once its body is downloaded' : ''}.
           </p>
         ) : (
-          <p>Blocklists are off, or set to Sarv&rsquo;s reputation service, which is not available yet or has an address that is not Sarv&rsquo;s — senders are judged from their headers alone. Change this under Security → Blocklists.</p>
+          <p>{BLOCKLISTS_NOT_ASKED[status] ?? BLOCKLISTS_NOT_ASKED.off} Senders are judged from their headers alone. Change this under Security → Blocklists.</p>
         )}
         {background && (
           <p className="text-muted-foreground">
@@ -235,24 +284,42 @@ function ReputationStatus() {
             {state.notes.map((n) => <li key={n}>{n}</li>)}
           </ul>
         )}
+        <p role="status" className="text-xs text-muted-foreground empty:hidden">{answer}</p>
       </div>
       {background && (
         <button
-          onClick={() => { void window.electronAPI.spam?.kickReputation?.(); }}
-          className="shrink-0 px-2.5 py-1 rounded-md border border-border text-xs hover:bg-muted/60 transition-colors"
+          onClick={() => void runNow()}
+          disabled={checking}
+          className="shrink-0 px-2.5 py-1 rounded-md border border-border text-xs hover:bg-muted/60 disabled:opacity-60 transition-colors"
         >
-          Run now
+          {checking ? 'Checking…' : 'Run now'}
         </button>
       )}
     </div>
   );
 }
 
+/** Messages the background checks have judged this session, both kinds of check together. */
+const judgedBy = (state: { judged: number; linkJudged?: number }): number => state.judged + (state.linkJudged ?? 0);
+
+const waitingFor = (state: { pending: number; linkPending?: number }): number => state.pending + (state.linkPending ?? 0);
+
+/** What the pass that "Run now" asked for came to. */
+function passResult(judged: number, filed: number, waiting: number, failed: boolean): string {
+  if (failed) return 'The check did not finish. It is tried again in a few minutes.';
+  if (judged === 0 && filed === 0) {
+    return waiting === 0 ? 'Checked just now: nothing was waiting.' : `Checked just now: no answer yet for ${waiting.toLocaleString()} message${waiting === 1 ? '' : 's'}. They are tried again.`;
+  }
+  return `Checked just now: ${judged.toLocaleString()} message${judged === 1 ? '' : 's'} judged, ${filed.toLocaleString()} filed as spam.`;
+}
+
 function OverviewTab() {
+  const reputation = useReputationState();
+  const reputationOn = reputationProtection(reputation);
   return (
     <div className="w-full p-6 space-y-8">
       <HeaderBackfillStatus />
-      <ReputationStatus />
+      <ReputationStatus state={reputation} />
       <CredentialStorageStatus />
       <section>
         <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-3">Security levels</h2>
@@ -278,7 +345,7 @@ function OverviewTab() {
       <section>
         <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-3">What is always on</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-          {PROTECTIONS.map((p) => {
+          {[...PROTECTIONS, ...(reputationOn ? [reputationOn] : [])].map((p) => {
             return (
               <div key={p.title} data-protection={p.title} className="rounded-lg border border-border bg-card p-3">
                 <div className="flex items-center gap-2 font-medium">
@@ -563,7 +630,6 @@ function ImagesTab() {
   // heading) — a "Load images" click on another account's mail in All Inboxes
   // is saved to that account and appears under it.
   const accountId = useEmailStore((s) => s.activeAccountId) ?? undefined;
-  const accountLabel = useEmailStore((s) => accountDisplayLabel(s.accounts, s.activeAccountId ?? undefined));
 
   const load = async () => {
     try {
@@ -616,16 +682,14 @@ function ImagesTab() {
       <section>
         <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-3">
           Allowed to load images <span className="text-muted-foreground/70 font-normal">({entries.length})</span>
-          {accountLabel && (
-            <span className="ml-2 normal-case tracking-normal font-normal text-muted-foreground/70">— {accountLabel}</span>
-          )}
+          <OpenAccountLabel />
         </h2>
 
         <div className="bg-muted/30 rounded-lg p-4 mb-4">
           <h3 className="text-sm font-medium mb-1">Always load images from…</h3>
           <p className="text-xs text-muted-foreground mb-3">
             A sender address (<code>boss@example.com</code>) or a whole domain (<code>example.com</code>, which also
-            covers <code>news.example.com</code>). An allowance here overrides the policy above.
+            covers <code>news.example.com</code>). An allowance here overrides the policy above, except for mail in Spam and mail that failed its sender check.
           </p>
           <div className="flex gap-3">
             <input
@@ -652,7 +716,7 @@ function ImagesTab() {
 
         {entries.length === 0 ? (
           <div className="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
-            No allowances yet. Add one above, or click “Load images” on a message to add its sender.
+            No allowances yet. Add one above, or choose “Always from this sender” on a message.
           </div>
         ) : (
           <div className="rounded-lg border border-border divide-y divide-border">
@@ -717,7 +781,7 @@ const BIMI_PILL: Record<NonNullable<IdentityRow['bimiStatus']>, { label: string;
   error: { label: 'Lookup failed', tone: 'bg-red-500/15 text-red-700 dark:text-red-300' },
 };
 
-const when = (sec: number | null) => (sec ? new Date(sec * 1000).toLocaleString() : 'never');
+const when = (sec: number | null) => (sec ? dateAndTime(sec * 1000) : 'never');
 
 /**
  * The BIMI answer in full, as term/value pairs for the info tooltip.
@@ -831,11 +895,7 @@ function IdentityTab() {
                         domain down the page. */}
                     <td className="px-3 py-2 min-w-[12rem]">
                       <div className="flex items-center gap-2">
-                        {(r.bimiLogo || r.favicon) ? (
-                          <img src={r.bimiLogo ?? r.favicon ?? undefined} alt="" className="h-7 w-7 shrink-0 rounded-full bg-white object-contain p-0.5 border border-border" />
-                        ) : (
-                          <span className="h-7 w-7 shrink-0 rounded-full bg-muted inline-block" />
-                        )}
+                        <Avatar email={r.domain} size={28} photoUrl={r.bimiLogo ?? r.favicon} fit="contain" />
                         <span className="font-medium break-words">{r.domain}</span>
                       </div>
                     </td>
@@ -905,18 +965,24 @@ interface JudgedRow {
   spamScore: number | null;
   spamReasons: string | null;
   spamUserVerdict: 'spam' | 'ham' | null;
+  /** Where it is. The tag does not say: it stays on mail that was deleted or archived. */
+  place: 'spam' | 'inbox' | 'elsewhere';
 }
 
+/** The filter (or the user) says it is spam. Where it is, is another matter: see `place`. */
+const isMarkedSpam = (row: JudgedRow): boolean => row.tags.includes('|spam|') && row.spamUserVerdict !== 'ham';
+
 /**
- * Everything the spam filter had an opinion on — filed, merely suspicious, or
- * overruled by you — with the score and every reason, so a verdict is never a
- * bare adjective. "Not spam" un-files the message and stores your word, which
+ * Everything the spam filter had an opinion on — filed, marked but still in the
+ * Inbox, merely suspicious, or overruled by you — with the score and every
+ * reason, so a verdict is never a bare adjective. "Not spam" un-files the message and stores your word, which
  * the filter respects from then on; "Spam" files it and adds the sender to
  * your blocked list. Both go through the same action as the message menu.
  */
 function SpamTab() {
   const [rows, setRows] = useState<JudgedRow[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
   const load = useCallback(async () => {
     try {
       const r = await window.electronAPI.spam?.listJudged?.(200);
@@ -931,29 +997,45 @@ function SpamTab() {
 
   const decide = async (id: string, verdict: 'spam' | 'ham') => {
     setBusy(id);
+    setProblem(null);
     try {
-      const res = await window.electronAPI.spam?.setUserVerdict?.(id, verdict);
+      const res = await window.electronAPI.spam?.setUserVerdict?.(id, verdict).catch(() => null);
+      if (!res?.success) setProblem(res?.error ?? 'Could not save your spam verdict for this email.');
       // Reporting a sender withdraws their trust in main: re-read the list so
       // their other mail stops counting as trusted (shield, remote images).
       if (verdict === 'spam' && res?.success) void reloadTrustedSenders();
     } finally { setBusy(null); await load(); }
   };
 
-  const filed = rows.filter((r) => r.tags.includes('|spam|') && r.spamUserVerdict !== 'ham').length;
+  const marked = rows.filter(isMarkedSpam);
+  const markedIn = (place: JudgedRow['place']) => marked.filter((r) => r.place === place).length;
+  const [filed, inInbox, elsewhere] = [markedIn('spam'), markedIn('inbox'), markedIn('elsewhere')];
   const overruled = rows.filter((r) => r.spamUserVerdict === 'ham').length;
 
   return (
     <div className="w-full p-6 space-y-4">
+      <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+        Spam filter <OpenAccountLabel />
+      </h2>
       <p className="text-sm text-muted-foreground">
         Messages the spam filter scored as suspicious or spam, and the ones you have ruled on. Scores come from the headers
         (authentication, a spoofed name, a forged reply…), then from sender and link reputation once the network has been asked.
         Your verdict outranks any score: a message you mark <b>Not spam</b> is never filed again.
+        A message that only its text gives away is marked as spam when the text arrives, and moved a moment later.
+        One you have opened, starred or snoozed by then, or put into the Inbox yourself, stays where it is until you move it.
       </p>
       <div className="flex flex-wrap gap-4 text-sm">
         <span className="rounded-lg border border-border bg-card px-3 py-2"><b>{filed}</b> filed as spam</span>
-        <span className="rounded-lg border border-border bg-card px-3 py-2"><b>{rows.length - filed - overruled}</b> suspicious, left in place</span>
+        {inInbox > 0 && (
+          <span className="rounded-lg border border-border bg-card px-3 py-2"><b>{inInbox}</b> marked as spam, not moved</span>
+        )}
+        {elsewhere > 0 && (
+          <span className="rounded-lg border border-border bg-card px-3 py-2"><b>{elsewhere}</b> marked as spam, in Trash or another folder</span>
+        )}
+        <span className="rounded-lg border border-border bg-card px-3 py-2"><b>{rows.length - marked.length - overruled}</b> suspicious, left in place</span>
         <span className="rounded-lg border border-border bg-card px-3 py-2"><b>{overruled}</b> overruled by you</span>
       </div>
+      {problem && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{problem}</p>}
       {rows.length === 0 ? (
         <div className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground flex items-center gap-2">
           <Info className="h-4 w-4" /> Nothing yet — the filter has had no reason to doubt any message it has seen.
@@ -972,8 +1054,9 @@ function SpamTab() {
             <tbody>
               {rows.map((r) => {
                 const verdict = spamVerdict(r.spamScore);
-                const reasons = parseSpamReasons(r.spamReasons);
-                const isFiled = r.tags.includes('|spam|') && r.spamUserVerdict !== 'ham';
+                const reasons = storedSpamReasons(r.spamReasons);
+                const isMarked = isMarkedSpam(r);
+                const toMove = isMarked && r.place === 'inbox';
                 const scoreTone = r.spamUserVerdict === 'ham' ? 'bg-muted text-muted-foreground'
                   : verdict === 'spam' || r.spamUserVerdict === 'spam' ? 'bg-red-500/15 text-red-700 dark:text-red-300'
                   : 'bg-amber-500/15 text-amber-700 dark:text-amber-300';
@@ -982,15 +1065,15 @@ function SpamTab() {
                     <td className="px-3 py-2 min-w-0">
                       <div className="font-medium truncate max-w-[22rem]">{r.subject || '(no subject)'}</div>
                       <div className="text-xs text-muted-foreground truncate max-w-[22rem]">{r.fromName ? `${r.fromName} <${r.fromAddress}>` : r.fromAddress}</div>
-                      <div className="text-xs text-muted-foreground">{new Date(r.date * 1000).toLocaleString()} · {r.folderPath}</div>
+                      <div className="text-xs text-muted-foreground">{dateAndTime(r.date * 1000)} · {r.folderPath}{toMove && ' · marked as spam, not moved'}</div>
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       <span className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium ${scoreTone}`}>
-                        {r.spamUserVerdict === 'ham' ? 'Not spam (you)' : r.spamUserVerdict === 'spam' ? 'Spam (you)' : isFiled ? `Spam · ${r.spamScore ?? '–'}` : `Suspicious · ${r.spamScore ?? '–'}`}
+                        {r.spamUserVerdict === 'ham' ? 'Not spam (you)' : r.spamUserVerdict === 'spam' ? 'Spam (you)' : isMarked ? `Spam · ${r.spamScore ?? '–'}` : `Suspicious · ${r.spamScore ?? '–'}`}
                       </span>
                     </td>
                     <td className="px-3 py-2 text-xs text-muted-foreground">
-                      {reasons.length === 0 ? <span>No stored reasons{r.tags.includes('|spam|') ? ' — tagged by the AI categoriser' : ''}</span> : (
+                      {reasons.length === 0 ? <span>{r.spamUserVerdict === 'spam' ? 'You marked it as spam' : `No stored reasons${r.tags.includes('|spam|') ? ' — tagged by the AI categoriser' : ''}`}</span> : (
                         <ul className="space-y-0.5">
                           {reasons.slice(0, 4).map((x, i) => <li key={`${x.id}-${i}`}><span className="font-medium text-foreground/80">+{x.points}</span> {x.detail}</li>)}
                           {reasons.length > 4 && <li>+{reasons.length - 4} more</li>}
@@ -1007,11 +1090,11 @@ function SpamTab() {
                             </button>
                           </Tooltip>
                         )}
-                        {r.spamUserVerdict !== 'spam' && !isFiled && (
-                          <Tooltip content="Spam: file it and block the sender" delayMs={40}>
-                            <button onClick={() => void decide(r.id, 'spam')} disabled={busy !== null} aria-label="Spam"
+                        {(toMove || (r.spamUserVerdict !== 'spam' && !isMarked)) && (
+                          <Tooltip content={toMove ? 'Move it to Spam and block the sender' : 'Spam: file it and block the sender'} delayMs={40}>
+                            <button onClick={() => void decide(r.id, 'spam')} disabled={busy !== null} aria-label={toMove ? 'Move to Spam' : 'Spam'}
                               className="inline-flex items-center gap-1 rounded-md border border-red-500/40 px-2 py-1 text-xs text-red-700 dark:text-red-300 hover:bg-red-500/10 disabled:opacity-50 transition-colors">
-                              <Ban className="h-3.5 w-3.5" /> Spam
+                              <Ban className="h-3.5 w-3.5" /> {toMove ? 'Move to Spam' : 'Spam'}
                             </button>
                           </Tooltip>
                         )}

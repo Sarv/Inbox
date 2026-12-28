@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { automaticCategorizationDeferred, existingCategoryClassification, independentImportance, providerCategorySelection, parseCategorySelection } from '../../../src/utils/category-authority';
+import { automaticCategorizationDeferred, existingCategoryClassification, independentImportance, partialServerCategoryChange, providerCategorySelection, parseCategorySelection, withServerImportance } from '../../../src/utils/category-authority';
 
 describe('category authority', () => {
   // Regression: Gmail native tabs/Important no longer own categorization; custom labels and manual choices still do.
@@ -50,5 +50,24 @@ describe('category authority', () => {
     expect(parseCategorySelection('[]')).toEqual([]);
     expect(parseCategorySelection(['important'])).toEqual(['important']);
     for (const raw of [null, undefined, '{', 'null', '{}', '"important"', '[1,"important"]']) expect(parseCategorySelection(raw)).toBeNull();
+  });
+  // Breaks: an ordinary server's "Important", or its silence, replaces every category of a mail.
+  it('takes a server that keeps no categories for what changed there, never for the whole selection', () => {
+    expect(partialServerCategoryChange([], ['important'])).toEqual({ added: ['important'], removed: [] });
+    expect(partialServerCategoryChange(['important'], [])).toEqual({ added: [], removed: ['important'] });
+    expect(partialServerCategoryChange(null, [])).toEqual({ added: [], removed: [] });
+    // One that keeps them named (or stopped naming) a category: that is the whole selection.
+    for (const [before, now] of [[[], ['finance']], [['finance'], []], [['important'], ['important', 'finance']]] as const) {
+      expect(partialServerCategoryChange(before, now)).toBeNull();
+      expect(partialServerCategoryChange(before, now, { serverKeepsCategories: false })).not.toBeNull();
+    }
+    expect(partialServerCategoryChange(['finance', 'updates'], [], { serverKeepsCategories: false, held: ['finance', 'important'] })).toEqual({ added: [], removed: ['updates'] });
+    expect(partialServerCategoryChange(['important'], [], { serverKeepsCategories: false, held: ['important'] })).toEqual({ added: [], removed: ['important'] });
+  });
+  // Breaks: the choice made by hand loses its other categories, or does not follow the mark.
+  it('lets a choice made by hand follow only the Important mark', () => {
+    expect(withServerImportance(['finance'], { added: ['important', 'updates'], removed: [] })).toEqual(['finance', 'important']);
+    expect(withServerImportance(['finance', 'important'], { added: ['important'], removed: [] })).toEqual(['finance', 'important']);
+    expect(withServerImportance(['finance', 'important'], { added: [], removed: ['important', 'finance'] })).toEqual(['finance']);
   });
 });

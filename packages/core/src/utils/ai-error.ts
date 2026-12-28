@@ -10,6 +10,11 @@ import {
   isRateLimited,
   isUpstreamError,
 } from '../imap/imap-errors';
+import { isSignInRequiredError, oauthTokenErrorOf } from '../oauth/oauth-errors';
+
+import { isBearerUnavailableError } from './bearer-retry';
+import { failureCause, isChromiumNetError } from './error-diagnostic';
+import { providerErrorCode } from './sarv-api-error';
 
 export type AIErrorKind =
   | 'auth' // bad / expired API key or token
@@ -88,8 +93,11 @@ export function classifyAIError(err: unknown): AIErrorInfo {
   const m = textOf(err);
 
   // --- Sarv CAI-specific terminal conditions: surface the provider's own,
-  //     actionable guidance instead of a generic "auth failed". ---
-  if (m.includes('cai_account_required') || m.includes('not linked to a cai')) {
+  //     actionable guidance instead of a generic "auth failed". Not for an error
+  //     that names another provider: `insufficient_scope` is any server's word. ---
+  const named = (err as { provider?: unknown } | null)?.provider;
+  const mayBeSarv = typeof named !== 'string' || named === 'sarv';
+  if (mayBeSarv && (m.includes('cai_account_required') || m.includes('not linked to a cai'))) {
     return {
       kind: 'auth',
       terminal: true,
@@ -97,7 +105,7 @@ export function classifyAIError(err: unknown): AIErrorInfo {
       reason: "Your Sarv account isn't linked to a CAI organization yet. Sign in to CAI once to set it up, then re-test the provider.",
     };
   }
-  if (m.includes('insufficient_scope') || m.includes('insufficient_role')) {
+  if (mayBeSarv && (m.includes('insufficient_scope') || m.includes('insufficient_role'))) {
     return {
       kind: 'auth',
       terminal: true,
@@ -116,7 +124,10 @@ export function classifyAIError(err: unknown): AIErrorInfo {
         'AI provider is out of credits (or billing needs attention). Add credits / update billing, then re-test the provider.',
     };
   }
-  if (isAuthError(err) || status === 401 || status === 403) {
+  // A provider used through a sign-in (Sarv) can fail before anything is sent, while
+  // its token is renewed. Only the token layer's own verdict says who must act.
+  const signInFailure = oauthTokenErrorOf(err);
+  if (isAuthError(err) || status === 401 || status === 403 || (signInFailure !== undefined && isSignInRequiredError(signInFailure))) {
     return {
       kind: 'auth',
       terminal: true,
@@ -127,6 +138,11 @@ export function classifyAIError(err: unknown): AIErrorInfo {
   }
 
   // --- Transient: will likely recover; keep retrying automatically. ---
+  // The renewal could not be done now (offline, asleep, the sign-in server down or
+  // slow). It says nothing about the credentials, the request or the mail in it.
+  if (signInFailure !== undefined || isBearerUnavailableError(err)) {
+    return { kind: 'network', terminal: false, status, reason: 'Could not renew the sign-in for the AI provider (network issue).' };
+  }
   if (isRateLimited(err) || status === 429) {
     return { kind: 'rate_limit', terminal: false, status, reason: 'The AI provider is rate-limiting requests.' };
   }
@@ -141,6 +157,20 @@ export function classifyAIError(err: unknown): AIErrorInfo {
   // Before the connection check, whose wording also matches "timed out".
   if ((err as { code?: unknown } | null)?.code === AI_REQUEST_TIMEOUT_CODE) {
     return { kind: 'timeout', terminal: false, status, reason: 'The AI provider timed out.' };
+  }
+  // Main's provider calls go through Electron's `net.fetch`, which names a failure
+  // `net::ERR_…`: offline, blocked, asleep, a refused certificate (a Wi-Fi sign-in
+  // page, a security program that opens TLS). None of them reached the provider.
+  if (isChromiumNetError(err)) {
+    const untrusted = /^net::ERR_(?:CERT|SSL)_/.test(failureCause(err));
+    return {
+      kind: 'network',
+      terminal: false,
+      status,
+      reason: untrusted
+        ? 'Could not connect to the AI provider securely, so nothing was sent. A Wi-Fi sign-in page or a security program on this network can cause this.'
+        : 'Could not reach the AI provider (network issue).',
+    };
   }
   if (isConnectionError(err)) {
     return { kind: 'network', terminal: false, status, reason: 'Could not reach the AI provider (network issue).' };
@@ -169,4 +199,30 @@ export function classifyAIError(err: unknown): AIErrorInfo {
     status,
     reason: status ? `The AI provider request failed (HTTP ${status}).` : 'The AI provider request failed.',
   };
+}
+
+/** The window's sentence for an AI request that never got an answer (offline, DNS, refused). */
+export const AI_PROXY_NETWORK_MESSAGE = 'Could not reach the AI provider. Check your connection and try again.';
+
+/** Response bodies longer than this are not read for a code: one is never that long. */
+const MAX_ERROR_BODY_SCAN = 64 * 1024;
+
+/**
+ * What the window gets in place of a provider's error body: a known error code
+ * the body named (`providerErrorCode`: Sarv CAI's `insufficient_balance`,
+ * OpenAI's `insufficient_quota`, …) and the AI classifier's fixed sentence for
+ * the failure, as `{ error, error_description }` — the shape the window's
+ * parser already reads. Nothing else of the body: it is the provider's text.
+ * With `codeOnly` the sentence comes from the status and that code alone: a
+ * reply that quotes the request is no proof of anything, and a draft that
+ * mentions "billing" is not an empty wallet. `provider` is who was asked (an
+ * `AIProviderType`): only Sarv's refusal is worded as Sarv's.
+ */
+export function providerErrorBody(status: number, raw: string, codeOnly = false, provider?: string): string {
+  const scanned = raw.length > MAX_ERROR_BODY_SCAN ? raw.slice(0, MAX_ERROR_BODY_SCAN) : raw;
+  const code = providerErrorCode(scanned);
+  // Classified on the body's text, so a credit or CAI verdict the provider
+  // spelled out keeps its own sentence.
+  const { reason } = classifyAIError(Object.assign(new Error(codeOnly ? code : scanned), { status, provider }));
+  return JSON.stringify({ ...(code ? { error: code } : {}), error_description: reason });
 }

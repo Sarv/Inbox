@@ -136,6 +136,42 @@ export function synthesizedMessageId(identity: {
   return `${SYNTHESIZED_MESSAGE_ID_PREFIX}${generateContentHash(key).substring(0, 32)}@sarvinbox.local>`;
 }
 
+/** ...and as one we gave to a mail because another mail here has the one it came with. */
+export const SHARED_MESSAGE_ID_PREFIX = `${SYNTHESIZED_MESSAGE_ID_PREFIX}shared-`;
+const SHARED_MESSAGE_ID = new RegExp(`^${SHARED_MESSAGE_ID_PREFIX}[0-9a-f]{32}-([^>]+)>$`);
+
+/**
+ * The id of a mail whose own Message-ID belongs to another mail here: made from
+ * the mail itself, as {@link synthesizedMessageId} does, with the Message-ID it
+ * came with inside, for the answers to it (see {@link originalMessageId}).
+ */
+export function sharedMessageId(identity: Parameters<typeof synthesizedMessageId>[0], messageId: string): string {
+  const own = synthesizedMessageId(identity).slice(SYNTHESIZED_MESSAGE_ID_PREFIX.length).split('@')[0];
+  return `${SHARED_MESSAGE_ID_PREFIX}${own}-${messageId.replace(/[<>]/g, '').trim()}>`;
+}
+
+/**
+ * The Message-ID a stored mail came with, which is what everybody else knows it
+ * by. Null when it had none.
+ */
+export function originalMessageId(messageId: string | null | undefined): string | null {
+  if (!messageId?.startsWith(SYNTHESIZED_MESSAGE_ID_PREFIX)) return messageId || null;
+  const shared = SHARED_MESSAGE_ID.exec(messageId);
+  return shared ? `<${shared[1]}>` : null;
+}
+
+/**
+ * The In-Reply-To and References of an answer, as the recipient's mail program
+ * can follow them. An id this app made up names nothing outside of it: such a
+ * mail is named by the Message-ID it came with, or not at all.
+ */
+export function replyHeaders(inReplyTo: string | null | undefined, references: string[]): { inReplyTo?: string; references?: string } {
+  const parent = originalMessageId(inReplyTo);
+  const known = references.flatMap((id) => originalMessageId(id) ?? []);
+  const chain = known.length > 0 ? known.join(' ') : parent;
+  return { ...(parent ? { inReplyTo: parent } : {}), ...(chain ? { references: chain } : {}) };
+}
+
 /**
  * Prefix on a `content_hash` that NO body backed.
  *
@@ -208,16 +244,23 @@ export function emailContentHash(email: {
   return bodyContentHash(email) ?? noBodyContentHash(email.messageId);
 }
 
+const folderIdOf = (text: string): string => `folder-${createHash('sha256').update(text).digest('hex').substring(0, 16)}`;
+
 /**
  * Generate a folder ID from path
  */
 export function generateFolderId(path: string): string {
-  const hash = createHash('sha256')
-    .update(path.toLowerCase())
-    .digest('hex')
-    .substring(0, 16);
+  return folderIdOf(path.toLowerCase());
+}
 
-  return `folder-${hash}`;
+/**
+ * The id for a folder whose {@link generateFolderId | usual one} belongs to
+ * another folder already: a mail server tells "Projects" and "projects" apart,
+ * the usual id does not. Never one that a path could have as its usual id (a
+ * folder name cannot hold a NUL).
+ */
+export function generateExactFolderId(path: string): string {
+  return folderIdOf(`\0${path}`);
 }
 
 /**

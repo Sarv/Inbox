@@ -188,6 +188,34 @@ describe('contactNameForAddress', () => {
       .toBe('google.com');
   });
 
+  // Breaks: "Shop News <news@shop.test>" is listed as "shop.test".
+  it.each([
+    ['news@shop.test', 'Shop News'],
+    ['news@else.test', 'Weekly News'],
+    ['no-reply@accounts.google.com', 'Google'],
+    ['alerts@hdfcbank.net', 'HDFC Bank InstaAlerts'],
+    ['no-reply@hp.com', 'HP Store'],
+    ['mailer@kfin.test', 'Karvy Fintech Pvt. Ltd.'],
+    ['newsletter@economictimesnews.com', 'The Economic Times'],
+    ['newsletter@bbc.co.uk', 'BBC Weekly'],
+    ['invoices@client.test', ' Client Billing Team '],
+  ])('keeps the service\u2019s own display name on %s', (address, name) => {
+    expect(contactNameForAddress(address, name)).toBe(name.trim());
+  });
+
+  // Breaks: a colleague's name goes back on a robot's address, because it
+  // happens to hold letters of the domain or names the service after them.
+  it.each([
+    ['notifications@atlassian.net', 'Ian Lassi'],
+    ['notifications@samsung.com', 'Sam Jones'],
+    ['notifications@hp.com', 'Philip Hpone'],
+    ['comments-noreply@docs.google.com', 'Bhupesh Chugh (Google Docs)'],
+    ['messages-noreply@linkedin.com', 'Rohit Sharma via LinkedIn'],
+    ['notifications@marketo.com', 'Mark'],
+  ])('still names %s for the domain when a person is named', (address, name) => {
+    expect(contactNameForAddress(address, name)).toBe(address.split('@')[1]);
+  });
+
   // A real person's display name must survive untouched — this helper sits on
   // the path EVERY contact is created through.
   it('leaves a real person’s name alone', () => {
@@ -204,6 +232,23 @@ describe('contactNameForAddress', () => {
     expect(contactNameForAddress('noreply@', 'Someone')).toBeNull();
     // An absent address is not a machine mailbox, so the name stands.
     expect(contactNameForAddress(null, 'Someone')).toBe('Someone');
+  });
+
+  // Breaks: what stands in brackets decides whose name it is ("Bhupesh Chugh (Shop)"),
+  // or a bracket nobody closed swallows the name.
+  it.each([
+    ['Priya Rao (Shop)', 'shop.test'],
+    ['Shop (Priya) News (daily)', 'Shop (Priya) News (daily)'],
+    ['Shop News (daily', 'Shop News (daily'],
+    ['Priya) Shop (', 'Priya) Shop ('],
+  ])('reads the brackets in "%s"', (name, shown) => {
+    expect(contactNameForAddress('news@shop.test', name)).toBe(shown);
+  });
+
+  // Breaks (ReDoS): a sender's display name freezes the app. 32,000 opening brackets
+  // took 0.4 s, and each doubling four times as long.
+  it('reads a name of a million opening brackets in linear time', () => {
+    expect(contactNameForAddress('noreply@shop.test', `${'('.repeat(1_000_000)}Shop`)).toContain('Shop');
   });
 
   it('drops a www. prefix so the service reads as one name', () => {

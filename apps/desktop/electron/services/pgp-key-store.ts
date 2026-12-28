@@ -174,26 +174,42 @@ export class PgpKeyStore {
   /**
    * Record a sighting of a key. A new (address, fingerprint) is inserted; a known
    * one keeps its first sighting and takes the newer key material, last-seen and
-   * preference. A MANUAL import is never demoted by a later automatic sighting:
-   * the user vouched for that key, a header on some message did not.
+   * preference. Its source only ever gets better: a key the user, a directory or
+   * a proven mail vouched for is not demoted by a later sighting. And a mail
+   * NOBODY vouched for ('autocrypt') changes nothing at all about such a key:
+   * anyone can send an old copy of it again under the sender's name.
+   * Returns whether anything was written.
    */
-  upsertContactKey(row: Omit<ContactKeyRow, 'firstSeen'> & { firstSeen?: string }): void {
-    this.db
+  upsertContactKey(row: Omit<ContactKeyRow, 'firstSeen'> & { firstSeen?: string }): boolean {
+    return this.db
       .prepare(
         `INSERT INTO pgp_contact_keys (email, fingerprint, public_key, source, prefer_encrypt, first_seen, last_seen)
          VALUES (@email, @fingerprint, @publicKey, @source, @preferEncrypt, @firstSeen, @lastSeen)
          ON CONFLICT(email, fingerprint) DO UPDATE SET
            public_key     = excluded.public_key,
-           source         = CASE WHEN pgp_contact_keys.source = 'manual' THEN 'manual' ELSE excluded.source END,
+           source         = CASE WHEN pgp_contact_keys.source = 'manual' THEN 'manual'
+                                 WHEN excluded.source = 'autocrypt-verified' AND pgp_contact_keys.source IN ('wkd', 'keyserver')
+                                   THEN pgp_contact_keys.source
+                                 ELSE excluded.source END,
            prefer_encrypt = COALESCE(excluded.prefer_encrypt, pgp_contact_keys.prefer_encrypt),
-           last_seen      = MAX(pgp_contact_keys.last_seen, excluded.last_seen)`,
+           last_seen      = MAX(pgp_contact_keys.last_seen, excluded.last_seen)
+         WHERE excluded.source <> 'autocrypt' OR pgp_contact_keys.source = 'autocrypt'`,
       )
       .run({
         ...row,
         email: normalizeEmail(row.email),
         preferEncrypt: row.preferEncrypt ?? null,
         firstSeen: row.firstSeen ?? row.lastSeen,
-      });
+      }).changes > 0;
+  }
+
+  /** The user compared this key with its owner: from now on it is theirs to answer for. False when it is not here. */
+  confirmContactKey(email: string, fingerprint: string): boolean {
+    return (
+      this.db
+        .prepare("UPDATE pgp_contact_keys SET source = 'manual' WHERE email = ? AND fingerprint = ?")
+        .run(normalizeEmail(email), fingerprint).changes > 0
+    );
   }
 
   deleteContactKey(email: string, fingerprint: string): boolean {

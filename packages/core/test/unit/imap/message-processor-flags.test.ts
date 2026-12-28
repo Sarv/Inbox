@@ -508,7 +508,7 @@ describe('syncFlags — Phase 2: addition reconcile (mid-range holes)', () => {
     // Archive but tagged INBOX → no-ops here. 1..100 are genuinely missing.
     for (let i = 1; i <= 300; i++) ctx.server.addMessage(INBOX, { uid: i, messageId: `<m${i}@t>` });
     for (let i = 101; i <= 300; i++) {
-      ctx.db.seedEmail({ folderId: ctx.db.folderId('Archive'), uid: i, tags: `|Archive|${INBOX}|`, messageId: `<m${i}@t>` });
+      ctx.db.seedEmail({ folderId: ctx.db.folderId('Archive'), uid: i, tags: `|Archive|${INBOX}|`, messageId: `<m${i}@t>`, subject: `Message ${i}`, date: Date.UTC(2026, 0, 1) / 1000 });
     }
     await ctx.storage.updateFolder!(ctx.folder().id, { lastSyncUid: 300 });
     await ctx.server.selectFolder(INBOX);
@@ -1197,6 +1197,22 @@ describe('syncFlags — Phase 2b: stale tag-only memberships', () => {
     expect(ctx.db.callCount('unlinkOrDeleteEmailsFromFolder')).toBe(1);
   });
 
+  // Breaks (WEBMAIL-LABEL-WIPED-BY-SYNC): a label with "Show in webmail" is a folder too, and the next
+  // look at that folder takes the label off all mail the user put it on; also when the labels cannot be read.
+  it.each([
+    ['has the tag of a label', async () => [{ name: INBOX }]],
+    ['may have one: the labels cannot be read', async () => { throw new Error('database is locked'); }],
+  ])('leaves a member alone that %s', async (_what, getLabels) => {
+    const ctx = setup();
+    seedSynced(ctx);
+    const labelled = seedTagOnlyMember(ctx, '<labelled@test.local>', false);
+    Object.assign(ctx.storage, { getLabels });
+    await ctx.server.selectFolder(INBOX);
+    expect((await ctx.mp.syncFlags(ctx.server, ctx.folder(), ctx.storage)).deleted).toBe(0);
+    expect(ctx.db.tagsOf(labelled).sort()).toEqual([INBOX, 'Trash']);
+    expect(ctx.server.callCount('search')).toBe(0);
+  });
+
   it('keeps a member the server DOES hold here, and never re-searches it', async () => {
     // A reply that genuinely lives in both folders must survive every sweep and
     // cost one HEADER search per session, not one per sync. The clock step in
@@ -1597,6 +1613,25 @@ describe('syncFlags — provider classification before AI', () => {
     await ctx.mp.syncFlags(ctx.server, ctx.folder(), ctx.storage);
     expect(tagsAt(ctx, uid)).toContain('promotions');
     expect(row.serverCategories).toEqual(['promotions']);
+  });
+
+  // Breaks: Important set in another mail app takes a mail's Finance away and gives it to the AI again.
+  it('changes only Important when Important is all that changed on the server', async () => {
+    const ctx = setup();
+    const chosen = seedSynced(ctx, ['Important'], ['finance']);
+    const row = ctx.db.rowsPrimaryIn(INBOX)[0];
+    row.manualCategories = ['finance'];
+    const changed = vi.fn();
+    await ctx.server.selectFolder(INBOX);
+    await ctx.mp.syncFlags(ctx.server, ctx.folder(), ctx.storage, changed);
+    expect(tagsAt(ctx, chosen)).toEqual(expect.arrayContaining(['finance', 'important']));
+    expect(row.manualCategories).toEqual(['finance', 'important']);
+    expect(changed).toHaveBeenCalledWith(row.id, chosen, expect.anything()); // the open list is told
+    ctx.server.setFlagsOnServer(INBOX, chosen, []);
+    await ctx.mp.syncFlags(ctx.server, ctx.folder(), ctx.storage);
+    expect(tagsAt(ctx, chosen)).toContain('finance');
+    expect(tagsAt(ctx, chosen)).not.toContain('important');
+    expect(row.manualCategories).toEqual(['finance']);
   });
 
   // Reused UID numbers across accounts must never import another mailbox's importance.

@@ -1,4 +1,4 @@
-import { ArrowRight, Check, CheckCircle2, Loader2, Mail, ShieldCheck, Sparkles } from 'lucide-react';
+import { ArrowRight, Check, CheckCircle2, Loader2, Mail, Minus, ShieldCheck, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
 import { EMAIL_PROVIDERS } from '../../config/email-providers';
@@ -53,6 +53,10 @@ export function Onboarding({ onComplete }: { onComplete: () => void }) {
         : aiActive ? (combined ? 1 : labels.indexOf('AI'))
           : phase === 'email-connect' && !combined ? 1 : 0;
 
+  /** A step the user left out on purpose: a tick there said it had been set up. */
+  const isSkipped = (label: string) =>
+    ((label === 'AI' || label === 'Model') && ai?.enabled === false) || (label === 'Antivirus' && av?.enabled === false);
+
   useEffect(() => {
     try { beginOnboarding(); } catch { setError('Setup progress could not be saved. Free some device storage and try again.'); }
     suspendOnboardingAI();
@@ -99,14 +103,18 @@ export function Onboarding({ onComplete }: { onComplete: () => void }) {
           <span className="text-xl font-semibold tracking-tight">Inbox</span>
         </div>
         <ol aria-label="Setup progress" className="mb-6 flex justify-center gap-2 sm:gap-4">
-          {labels.map((label, step) => (
-            <li key={label} aria-current={step === index ? 'step' : undefined} className="flex min-w-0 flex-col items-center gap-1.5 text-center">
-              <span className={`flex h-7 w-7 items-center justify-center rounded-full text-xs font-semibold ${step <= index ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
-                {step < index ? <Check aria-hidden="true" className="h-3.5 w-3.5" /> : step + 1}
-              </span>
-              <span className={`text-[10px] sm:text-xs ${step === index ? 'font-medium text-foreground' : 'text-muted-foreground'}`}>{label}</span>
-            </li>
-          ))}
+          {labels.map((label, step) => {
+            const done = step < index;
+            const skipped = done && isSkipped(label);
+            return (
+              <li key={label} aria-current={step === index ? 'step' : undefined} className="flex min-w-0 flex-col items-center gap-1.5 text-center">
+                <span className={`flex h-7 w-7 items-center justify-center rounded-full text-xs font-semibold ${step <= index && !skipped ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
+                  {skipped ? <Minus aria-hidden="true" className="h-3.5 w-3.5" /> : done ? <Check aria-hidden="true" className="h-3.5 w-3.5" /> : step + 1}
+                </span>
+                <span className={`text-[10px] sm:text-xs ${step === index ? 'font-medium text-foreground' : 'text-muted-foreground'}`}>{label}{skipped && <span className="block">skipped</span>}</span>
+              </li>
+            );
+          })}
         </ol>
         <div ref={card} className="max-h-[calc(100dvh-200px)] overflow-y-auto rounded-2xl border border-border bg-card p-5 shadow-xl sm:p-8 [&_h1:focus]:outline-none [&_h2:focus]:outline-none">
           {error && <p role="alert" className="mb-4 text-sm text-destructive">{error}</p>}

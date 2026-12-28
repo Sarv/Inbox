@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { FolderRepository } from '../../../src/repositories/folder-repository';
-import { openTestDb } from '../../../src/test-support/test-db';
+import { addMailRow, newMailboxDb } from '../../../src/test-support/test-db';
 
 // Proves a webmail move (e.g. Trash -> Inbox) never erases a message from BOTH
 // folders. The destination sync relinks the row (linkEmail adds the folder tag),
@@ -10,24 +10,10 @@ import { openTestDb } from '../../../src/test-support/test-db';
 // message still belongs elsewhere (unlinkOrDeleteFromFolder). Also covers the
 // primary-uid refresh linkEmail now performs and the true-delete last-folder case.
 
-function newDb(): Database.Database {
-  const db = openTestDb();
-  db.exec(`
-    CREATE TABLE folders (id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL);
-    CREATE TABLE emails (
-      id TEXT PRIMARY KEY,
-      folder_id TEXT NOT NULL,
-      uid INTEGER,
-      tags TEXT NOT NULL DEFAULT '||'
-    );
-    INSERT INTO folders (id, path) VALUES
-      ('f-inbox','INBOX'), ('f-trash','Trash'), ('f-label','Sarv Inbox/Work');
-  `);
-  return db;
-}
+const newDb = (): Database.Database => newMailboxDb([['f-inbox', 'INBOX'], ['f-trash', 'Trash'], ['f-label', 'Sarv Inbox/Work']]);
 
 function add(db: Database.Database, id: string, folderId: string, uid: number | null, tags: string): void {
-  db.prepare('INSERT INTO emails (id, folder_id, uid, tags) VALUES (?,?,?,?)').run(id, folderId, uid, `|${tags}|`);
+  addMailRow(db, id, folderId, uid, `|${tags}|`);
 }
 
 const row = (db: Database.Database, id: string) =>

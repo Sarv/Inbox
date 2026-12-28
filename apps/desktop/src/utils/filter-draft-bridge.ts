@@ -15,14 +15,18 @@ export interface PendingFilterDraft {
    * new filter). Omitted: the editor's usual first action row.
    */
   actions?: FilterAction[];
+  /** Whose filter it becomes: the account of the mail it was made from. Omitted: the active one. */
+  accountId?: string;
 }
 
 /**
  * The draft "Filter messages like this" opens: mail from this sender, with
  * only "Skip AI checks" chosen, so saving as is keeps the AI away from it and
- * any other action is the user's own pick. Null when there is no address.
+ * any other action is the user's own pick. It is a filter of the account the
+ * mail is in, which in All Inboxes is not always the active one. Null when
+ * there is no address.
  */
-export function filterDraftFromSender(address: string | null | undefined): PendingFilterDraft | null {
+export function filterDraftFromSender(address: string | null | undefined, accountId?: string): PendingFilterDraft | null {
   const sender = typeof address === 'string' ? address.trim() : '';
   if (!sender) return null;
   return {
@@ -30,6 +34,7 @@ export function filterDraftFromSender(address: string | null | undefined): Pendi
     matchType: 'all',
     conditions: [{ field: 'from', operator: 'contains', value: sender }],
     actions: [],
+    accountId,
   };
 }
 

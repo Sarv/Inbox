@@ -25,6 +25,7 @@ vi.mock('../../../../electron/shared', () => ({
 }));
 vi.mock('../../../../electron/services/contact-classification-service', () => ({
   refreshContactClassifications: vi.fn(() => 0),
+  refreshOwnContactNames: vi.fn(),
 }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
@@ -86,7 +87,9 @@ describe('contacts:* — a failure answers a fixed sentence, never the error tex
   it('logs a skipped mailbox without the error text', async () => {
     h.runtimes = [['acct-jane-sentinel-example-org--imap-example-org', { storage: brokenStorage }]];
     h.storage = { getContactsCount: async () => 0 };
-    await invoke('contacts:scan');
+    const answer = await invoke('contacts:scan');
+    // And the window is told, or it says that there was nobody new in that mail.
+    expect(answer).toMatchObject({ success: true, data: { newContacts: 0, unreadMailboxes: 1 } });
     expect(logs.containing('Scan skipped mailbox acct#')).toHaveLength(1);
     expect(logs.containing('sentinel')).toEqual([]);
   });

@@ -12,7 +12,9 @@ import { EventBus, createEventBus } from '../pipeline/event-bus';
 import type { WorkflowResult } from '../pipeline/types';
 import type { EmailRecord } from '../types/models';
 import { writePrivateFileAtomicSync } from '../utils/atomic-file';
+import { errorDiagnostic } from '../utils/error-diagnostic';
 import { logger } from '../utils/logger';
+import { UserFacingError } from '../utils/user-facing-error';
 
 import type {
   ExtensionStorageBackend,
@@ -80,7 +82,7 @@ export const STORAGE_MAX_KEY_LENGTH = 1_024;
 const inMegabytes = (bytes: number): string => `${Math.ceil(bytes / (1024 * 1024))} MB`;
 
 /** A write refused for its size, which the extension has to hear about. */
-class StorageLimitError extends Error {}
+class StorageLimitError extends UserFacingError {}
 
 /**
  * An extension's storage file, or null when it has none yet. Read straight away rather
@@ -248,6 +250,7 @@ export class ExtensionManager {
    */
   private createDefaultStorageBackend(): ExtensionStorageBackend {
     const storageDir = this.storageDir;
+    // Failures are logged by `errorDiagnostic`: a JSON error quotes the store, which can hold mail.
 
     return {
       async get<T>(extensionId: string, key: string): Promise<T | undefined> {
@@ -256,7 +259,7 @@ export class ExtensionManager {
           const text = readStoreText(filePath);
           if (text !== null) return JSON.parse(text)[key];
         } catch (error) {
-          logger.error(`Extension storage get error [${extensionId}]:`, error);
+          logger.error(`Extension storage get error [${extensionId}]:`, errorDiagnostic(error));
         }
         return undefined;
       },
@@ -265,14 +268,14 @@ export class ExtensionManager {
         const extDir = path.join(storageDir, extensionId);
         const filePath = path.join(extDir, 'storage.json');
         if (typeof key !== 'string' || key.length > STORAGE_MAX_KEY_LENGTH) {
-          throw new Error(`storage.set: a key may be at most ${STORAGE_MAX_KEY_LENGTH} characters`);
+          throw new UserFacingError(`storage.set: a key may be at most ${STORAGE_MAX_KEY_LENGTH} characters`);
         }
         // Measured before stringifying, because stringifying is the danger: see MAX_MESSAGE_BYTES.
         const measured = messageBytes(value);
         const valueBytes =
           measured > MAX_MESSAGE_BYTES ? measured : Buffer.byteLength(JSON.stringify(value) ?? '');
         if (valueBytes > STORAGE_MAX_VALUE_BYTES) {
-          throw new Error(
+          throw new UserFacingError(
             `storage.set: a value may be at most ${inMegabytes(STORAGE_MAX_VALUE_BYTES)}, and this one is ` +
               `${inMegabytes(valueBytes)}. Nothing was written.`
           );
@@ -301,7 +304,7 @@ export class ExtensionManager {
           writePrivateFileAtomicSync(filePath, next);
         } catch (error) {
           if (error instanceof StorageLimitError) throw error;
-          logger.error(`Extension storage set error [${extensionId}]:`, error);
+          logger.error(`Extension storage set error [${extensionId}]:`, errorDiagnostic(error));
         }
       },
 
@@ -315,7 +318,7 @@ export class ExtensionManager {
             writePrivateFileAtomicSync(filePath, JSON.stringify(data, null, 2));
           }
         } catch (error) {
-          logger.error(`Extension storage delete error [${extensionId}]:`, error);
+          logger.error(`Extension storage delete error [${extensionId}]:`, errorDiagnostic(error));
         }
       },
 
@@ -325,7 +328,7 @@ export class ExtensionManager {
           const text = readStoreText(filePath);
           if (text !== null) return Object.keys(JSON.parse(text));
         } catch (error) {
-          logger.error(`Extension storage keys error [${extensionId}]:`, error);
+          logger.error(`Extension storage keys error [${extensionId}]:`, errorDiagnostic(error));
         }
         return [];
       },
@@ -335,7 +338,7 @@ export class ExtensionManager {
         try {
           if (readStoreText(filePath) !== null) writePrivateFileAtomicSync(filePath, '{}');
         } catch (error) {
-          logger.error(`Extension storage clear error [${extensionId}]:`, error);
+          logger.error(`Extension storage clear error [${extensionId}]:`, errorDiagnostic(error));
         }
       },
     };
@@ -357,7 +360,7 @@ export class ExtensionManager {
         }
       }
     } catch (error) {
-      logger.error('Failed to load extension settings:', error);
+      logger.error('Failed to load extension settings:', errorDiagnostic(error));
     }
 
     const saveSettings = () => {
@@ -368,7 +371,7 @@ export class ExtensionManager {
         }
         fs.writeFileSync(stateFile, JSON.stringify(data, null, 2), 'utf-8');
       } catch (error) {
-        logger.error('Failed to save extension settings:', error);
+        logger.error('Failed to save extension settings:', errorDiagnostic(error));
       }
     };
 
@@ -481,19 +484,52 @@ export class ExtensionManager {
 
   /**
    * Install an extension from a path
+   *
+   * @param options.undoIfItCannotStart for one that was not installed before: when its own
+   *   code fails to start, take it away again, so a failed install leaves nothing behind
+   *   (what it had stored stays, as after any uninstall). One this computer could not start
+   *   stays, since nothing is wrong with it: its panel and what the app does for it work,
+   *   and it is tried again at the next launch.
    */
-  async installExtension(extensionPath: string): Promise<InstalledExtension> {
+  async installExtension(
+    extensionPath: string,
+    options: { undoIfItCannotStart?: boolean } = {}
+  ): Promise<InstalledExtension> {
     const installed = await this.registry.install(extensionPath);
 
     // Automatically activate if enabled
     if (installed.enabled) {
       const loaded = this.registry.getLoaded(installed.id);
       if (loaded) {
-        await this.host.activate(loaded, installed.grantedPermissions);
+        const undo = options.undoIfItCannotStart === true;
+        try {
+          await this.host.activate(loaded, installed.grantedPermissions, { installing: undo });
+        } catch (error) {
+          if (!undo || !this.host.failedInItsOwnCode(installed.id)) throw error;
+          throw await this.undoInstall(installed.id, error);
+        }
       }
     }
 
     return installed;
+  }
+
+  /**
+   * Take an extension that could not start away again, and answer with the error for
+   * whoever asked for it: what the Extensions page would have said about it, which is
+   * worded for the user, since there is no longer a row to say it on.
+   */
+  private async undoInstall(extensionId: string, error: unknown): Promise<unknown> {
+    const reason = this.registry.getRuntimeInfo(extensionId)?.error;
+    try {
+      await this.uninstallExtension(extensionId);
+    } catch (undoError) {
+      // Still listed then, with what is wrong with it: the way to remove it by hand.
+      logger.warn(`Could not take ${extensionId} away again after it failed to start:`, errorDiagnostic(undoError));
+      return error;
+    }
+    if (!reason) return error;
+    return new UserFacingError(`${reason}${/[.!?]$/.test(reason) ? '' : '.'} It was not installed.`);
   }
 
   /**

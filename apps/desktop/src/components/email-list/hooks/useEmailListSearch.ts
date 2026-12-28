@@ -1,33 +1,35 @@
 import { useState, useCallback, useEffect } from 'react';
 
 import { useEmailStore } from '../../../store/email-store';
+import type { SearchRangeChoice } from '../../../store/search-range';
+import { withoutPlaces } from '../../../utils/search-query';
 
 export function useEmailListSearch() {
   const {
     search,
     clearSearch,
     searchQuery,
-    activeInboxFilter,
     viewingAICategory,
     aiBoxActiveTab,
     selectedFolderId,
     searchSuggestions,
     fetchSearchSuggestions,
+    searchRange,
+    chooseSearchRange,
   } = useEmailStore();
 
-  const [localSearchQuery, setLocalSearchQuery] = useState('');
+  // The box names the search on screen: also after a visit to another page, for a
+  // search started elsewhere (a contact's mail), and once a folder switch ends it.
+  const [localSearchQuery, setLocalSearchQuery] = useState(searchQuery);
+  useEffect(() => { setLocalSearchQuery(searchQuery); }, [searchQuery]);
 
-  // Sync local input with store (e.g. when folder switch clears the search)
-  useEffect(() => {
-    if (!searchQuery) setLocalSearchQuery('');
-  }, [searchQuery]);
-
-  // A quick-filter chip (is:unread / is:unlabelled …) narrows the sectioned
-  // inbox instead of text-searching — so the raw "is:unread" the chip fired must
-  // not linger in the box; the highlighted "Filtered: X" chip shows it instead.
-  useEffect(() => {
-    if (activeInboxFilter) setLocalSearchQuery('');
-  }, [activeInboxFilter]);
+  /** Start a search. A quick filter (is:unread) narrows the inbox instead of
+   *  searching: its own chip says so, and its text must not stay in the box. */
+  const runSearch: typeof search = (query, context) => {
+    const running = search(query, context);
+    setLocalSearchQuery(useEmailStore.getState().searchQuery);
+    return running;
+  };
 
   // Debounced search suggestions
   useEffect(() => {
@@ -67,13 +69,24 @@ export function useEmailListSearch() {
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
     if (localSearchQuery.trim()) {
-      search(localSearchQuery, getSearchContext());
+      runSearch(localSearchQuery, getSearchContext());
     }
   };
 
   const handleClearSearch = () => {
     setLocalSearchQuery('');
     clearSearch();
+  };
+
+  /** Look somewhere else: from the next search on, and at once for the one on screen. */
+  const changeSearchRange = (range: SearchRangeChoice['range']) => {
+    chooseSearchRange(range);
+    if (!searchQuery) return;
+    // A folder named in the query would win over the choice, so it goes.
+    const words = withoutPlaces(localSearchQuery.trim() || searchQuery, searchRange?.named ?? []);
+    const query = words || (range === 'all' ? 'in:all' : '');
+    if (!query) { handleClearSearch(); return; }
+    runSearch(query, getSearchContext());
   };
 
   return {
@@ -86,7 +99,8 @@ export function useEmailListSearch() {
     getSearchContext,
     handleSearch,
     handleClearSearch,
-    search,
+    changeSearchRange,
+    search: runSearch,
     searchQuery,
     searchSuggestions,
   };

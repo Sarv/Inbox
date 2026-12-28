@@ -38,13 +38,13 @@ vi.mock('../../../../src/store/email-store', () => ({
 }));
 vi.mock('../../../../src/services/ai-service', () => ({ getDefaultProvider: () => null }));
 vi.mock('../../../../src/hooks/useDraftAutosave', () => ({
-  useDraftAutosave: () => ({ markDiscarded: stubs.markDiscarded, closeAction: vi.fn() }),
+  useDraftAutosave: () => ({ markDiscarded: stubs.markDiscarded, markSent: stubs.markDiscarded, closeAction: vi.fn() }),
 }));
 vi.mock('../../../../src/hooks/useCloseComposePrompt', () => ({
   useCloseComposePrompt: () => ({ requestClose: vi.fn(), isAsking: () => false, closePromptDialog: null }),
 }));
 vi.mock('../../../../src/hooks/usePgpCompose', () => ({
-  usePgpCompose: () => ({ state: { available: false, encrypt: false, request: undefined } }),
+  usePgpCompose: () => ({ state: { available: false, encrypt: false, request: undefined }, settled: async () => true }),
 }));
 vi.mock('../../../../src/utils/attachment-reminder', () => ({
   checkAttachmentBeforeSend: vi.fn(async () => true),
@@ -63,7 +63,7 @@ vi.mock('../../../../src/components/RichTextEditor', () => ({
   }} />,
 }));
 vi.mock('../../../../src/components/PolishModal', () => ({ PolishModal: () => null }));
-vi.mock('../../../../src/components/QuotedOriginalPreview', () => ({ QuotedOriginalPreview: () => null }));
+vi.mock('../../../../src/components/QuotedOriginalPreview', () => ({ QuotedOriginalPreview: () => null, QuotedOriginalToggle: () => null }));
 vi.mock('../../../../src/components/SandboxedEmailBody', () => ({ SandboxedEmailBody: () => null }));
 vi.mock('../../../../src/components/SmtpNotConfiguredBanner', () => ({ SmtpNotConfiguredBanner: () => null }));
 vi.mock('../../../../src/components/FromAccountBar', () => ({ FromAccountBar: () => null }));
@@ -112,8 +112,9 @@ async function send(view: Mounted) {
   fire(sendButton(view), 'click');
   await settle();
 }
-function shortcut() {
-  fire(document.body, 'keydown', { key: 'Enter', ctrlKey: true });
+/** Cmd/Ctrl+Enter with the cursor in the message: a composer hears only its own keys. */
+function shortcut(view: Mounted) {
+  fire(view.byLabel('Compose body'), 'keydown', { key: 'Enter', ctrlKey: true });
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -181,7 +182,7 @@ describe.each<Composer>(['popup', 'inline'])('%s forward attachments', (kind) =>
     expect(sendButton(view)?.disabled).toBe(true);
     if (kind === 'popup') expect((view.byLabel('Send later') as HTMLButtonElement)?.disabled).toBe(true);
     await send(view);
-    shortcut();
+    shortcut(view);
     await settle();
     expect(stubs.sendEmail).not.toHaveBeenCalled();
     expect(stubs.onClose).not.toHaveBeenCalled();
@@ -189,7 +190,7 @@ describe.each<Composer>(['popup', 'inline'])('%s forward attachments', (kind) =>
 
     await act(async () => { pending.resolve({ success: true, base64: BYTES['Annual report.pdf'] }); });
     expect(sendButton(view)?.disabled).toBe(false);
-    shortcut();
+    shortcut(view);
     await settle();
     expect(stubs.sendEmail.mock.calls[0][0].attachments).toEqual([
       expect.objectContaining({ filename: 'Annual report.pdf', content: BYTES['Annual report.pdf'] }),
@@ -211,7 +212,7 @@ describe.each<Composer>(['popup', 'inline'])('%s forward attachments', (kind) =>
     expect(view.container.textContent).toContain('Could not load forwarded attachments');
     expect(sendButton(view)?.disabled).toBe(true);
     await send(view);
-    shortcut();
+    shortcut(view);
     await settle();
     expect(stubs.sendEmail).not.toHaveBeenCalled();
     expect(stubs.onClose).not.toHaveBeenCalled();

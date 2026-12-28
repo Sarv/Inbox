@@ -27,12 +27,17 @@
  * when the timer fires, we skip — the existing run will continue.
  */
 
-import { getEventBus, fetchBodyQueued, createLogger, isTimeoutError, isAuthError, isQuotaError } from '@sarvinbox/core';
+import { accountLogLabel, bodyFieldsOf, getEventBus, fetchBodyQueued, createLogger, failureCause, isTimeoutError, isAuthError, isQuotaError } from '@sarvinbox/core';
 
 import { getStorage, getSyncEngine, getMainWindow, getAllAccountRuntimes } from '../shared';
 
-import { isConnectionRecentlyUnstable } from './connection-health';
+import { createChurnWait } from './connection-health';
 const logger = createLogger('body-prefetch-scheduler');
+const mustWaitFor = createChurnWait(logger, 'BodyPrefetch');
+
+const ACTIVE_LABEL = 'active';
+/** What a log line calls an account's label: an account id spells out its owner's address. */
+const logLabelOf = (label: string): string => (label === ACTIVE_LABEL ? label : accountLogLabel(label));
 
 // Per-body deadline lives in `fetchBodyQueued` (core): a queue-wait window, then
 // a tight run window once the engine actually starts the FETCH. A flat timeout
@@ -131,12 +136,9 @@ export function classifyBodyFetchFailure(error: unknown): string {
   }
   if (isAuthError(error)) return 'auth';
   if (isQuotaError(error)) return 'rate-limit';
-  const raw = error instanceof Error ? (error.message || error.name) : String(error ?? '');
-  // Digits are the only high-cardinality part of these messages ("No message
-  // found for UID 27290", "connection 4 closed"). One bucket per UID would make
-  // the summary as long as the batch it is supposed to summarise, so normalise
-  // them away — that is what keeps this an aggregate.
-  return raw.replace(/\d+/g, 'N').replace(/\s+/g, ' ').trim().slice(0, 60) || 'unknown';
+  // Never the message: a server's reply names the folder, which the user typed.
+  // The code is also what keeps this an aggregate: one bucket, not one per UID.
+  return failureCause(error);
 }
 
 /**
@@ -285,7 +287,7 @@ export function startBodyPrefetchScheduler(): void {
       kickBodyPrefetchScheduler();
     });
   } catch (err) {
-    logger.warn('[BodyPrefetch] Could not subscribe to email:synced:', err);
+    logger.warn('[BodyPrefetch] Could not subscribe to email:synced:', failureCause(err));
   }
 }
 
@@ -489,7 +491,7 @@ function clearUnfetchableMarkersFor(store: any): void {
       logger.info(`[BodyPrefetch] cleared ${cleared} stale "un-fetchable" marker(s) — those bodies will be retried`);
     }
   } catch (e) {
-    logger.warn('[BodyPrefetch] could not clear un-fetchable markers:', (e as Error).message);
+    logger.warn('[BodyPrefetch] could not clear un-fetchable markers:', failureCause(e));
   }
 }
 
@@ -556,7 +558,7 @@ async function prefetchAccountBodies(
       // Say what we dropped. A tick that quietly stops halfway reads as
       // "attempted everything, got little" and hides the stall it's reacting to.
       logger.warn(
-        `[BodyPrefetch] ${label ?? 'account'}: tick budget (${TICK_BUDGET_MS / 60000}m) spent after `
+        `[BodyPrefetch] ${label ? logLabelOf(label) : 'account'}: tick budget (${TICK_BUDGET_MS / 60000}m) spent after `
         + `${attempted}/${ids.length} bodies — leaving ${ids.length - attempted} for the next tick`,
       );
       break;
@@ -590,7 +592,7 @@ async function prefetchAccountBodies(
         // permanent `|nobody|` tag, so seeing it dominate a tick means something
         // very different from seeing timeouts dominate one.
         if (!fetchResult) return { id: emailId, status: 'unavailable', reason: 'engine-verdict' };
-        const updated = { ...email, rawBody: fetchResult.rawBody, cleanBody: fetchResult.cleanBody, contentType: fetchResult.contentType };
+        const updated = { ...email, ...bodyFieldsOf(fetchResult), ...fetchResult.files };
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('body:fetched', updated);
         return { id: emailId, status: 'fetched' };
       } catch (error) {
@@ -622,7 +624,7 @@ async function prefetchAccountBodies(
       }
     }
     if (giveUp.length > 0) {
-      try { storage.markBodiesUnfetchable?.(giveUp); } catch (e) { logger.warn('[BodyPrefetch] markBodiesUnfetchable failed:', e); }
+      try { storage.markBodiesUnfetchable?.(giveUp); } catch (e) { logger.warn('[BodyPrefetch] markBodiesUnfetchable failed:', failureCause(e)); }
       logger.warn(`[BodyPrefetch] Gave up on ${giveUp.length} un-fetchable email(s) after ${MAX_BODY_FETCH_ATTEMPTS} attempts (likely expunged server UIDs): ${giveUp.slice(0, 5).join(', ')}${giveUp.length > 5 ? '…' : ''}`);
     }
   }
@@ -639,7 +641,7 @@ async function prefetchAccountBodies(
   // was actually spent.
   const summary = formatFailureSummary(failures);
   logger.info(
-    `[BodyPrefetch] Tick complete${label ? ` [${label}]` : ''}: ${downloaded}/${attempted} bodies fetched`
+    `[BodyPrefetch] Tick complete${label ? ` [${logLabelOf(label)}]` : ''}: ${downloaded}/${attempted} bodies fetched`
     + ` in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
     + `${transient > 0 ? `, ${transient} retry later` : ''}; ${remaining} emails still without body`
     + `${summary ? ` — ${summary}` : ''}`,
@@ -680,13 +682,13 @@ async function runTick(): Promise<void> {
     // only prefetched the active account, those bodies never landed → the mail
     // was never categorised/labelled (the whole "no Gmail label in background"
     // bug). Each account fetches from its OWN engine, so no extra connections.
-    // `label` only ever reaches a log line — it's what tells one account's
-    // backlog from another's in app.log.
+    // `label` tells one account's backlog from another's: the key of its seed
+    // offset and strikes and, through `logLabelOf`, its name in app.log.
     const targets: Array<{ storage: any; engine: any; label: string }> = [];
     const seen = new Set<any>();
     const active = getStorage() as any;
     const activeEngine = getSyncEngine();
-    if (active && (activeEngine as any)?.isConnected?.()) { targets.push({ storage: active, engine: activeEngine, label: 'active' }); seen.add(active); }
+    if (active && (activeEngine as any)?.isConnected?.()) { targets.push({ storage: active, engine: activeEngine, label: ACTIVE_LABEL }); seen.add(active); }
     for (const [accountId, rt] of getAllAccountRuntimes()) {
       if (rt.storage && !seen.has(rt.storage) && (rt.syncEngine as any)?.isConnected?.()) {
         targets.push({ storage: rt.storage, engine: rt.syncEngine, label: accountId });
@@ -703,9 +705,8 @@ async function runTick(): Promise<void> {
         // a pooled connection) and can provoke the next drop. A one-off reconnect
         // isn't churn, so normal fetching is unaffected; the next tick resumes once
         // it settles. Treat as "not drained" so we come back promptly.
-        if (isConnectionRecentlyUnstable(t.engine)) {
+        if (mustWaitFor(t.engine, logLabelOf(t.label))) {
           allDrained = false;
-          logger.info(`[BodyPrefetch] skipping ${t.label} — connection churning, letting it settle`);
           continue;
         }
         // First time we see this account this session, un-retire whatever a
@@ -723,7 +724,7 @@ async function runTick(): Promise<void> {
         if (outcome.remaining > 0) allDrained = false;
       } catch (e) {
         // One account's failure must never stop the others.
-        logger.warn('[BodyPrefetch] account tick failed (isolated):', (e as Error).message);
+        logger.warn('[BodyPrefetch] account tick failed (isolated):', failureCause(e));
         allDrained = false;
       }
     }
@@ -733,7 +734,7 @@ async function runTick(): Promise<void> {
     // per account at the top of the next tick.
     maybeRearmMarkerSweep(drained, Date.now());
   } catch (err) {
-    logger.error('[BodyPrefetch] Tick failed:', err);
+    logger.error('[BodyPrefetch] Tick failed:', failureCause(err));
   } finally {
     inFlight = false;
     // Reschedule — unless stop() ran while this tick was in flight.

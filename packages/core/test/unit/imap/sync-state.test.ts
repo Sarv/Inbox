@@ -158,6 +158,25 @@ describe('SyncStateManager — stale-sync auto-recovery', () => {
     expect(manager.getStatus().startTime).toBeNull();
   });
 
+  // Breaks: a first sync of a large mailbox is called stale after five minutes,
+  // a second one starts beside it, and both work on the same mail.
+  it('leaves a long sync alone that keeps getting mail', () => {
+    const { manager } = makeManager();
+    manager.startSync(['INBOX', 'Sent']);
+    manager.startFolder('INBOX', 1000);
+    for (let done = 100; done <= 400; done += 100) {
+      vi.advanceTimersByTime(STALE_MS - 1000);
+      manager.updateFolderProgress('INBOX', done, 1000);
+    }
+    expect([manager.isSyncing(), manager.isFolderSyncing('INBOX')]).toEqual([true, true]);
+    vi.advanceTimersByTime(STALE_MS - 1000);
+    manager.completeFolder('INBOX');
+    vi.advanceTimersByTime(2000);
+    expect(manager.isSyncing()).toBe(true);
+    vi.advanceTimersByTime(STALE_MS);
+    expect(manager.isSyncing()).toBe(false);
+  });
+
   it('leaves a young sync alone and reports not-syncing when idle', () => {
     const { manager } = makeManager();
     expect(manager.isSyncing()).toBe(false);      // idle

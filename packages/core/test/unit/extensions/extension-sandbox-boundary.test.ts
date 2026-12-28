@@ -37,6 +37,7 @@ import {
   DEFAULT_INVOKE_TIMEOUT_MS,
   ExtensionBridge,
   HOST_CALL_SLICE_MS,
+  HOST_REQUEST_FAILED,
   MAX_DESCRIPTION_LENGTH,
   MAX_EXPORTS_PER_EXTENSION,
   MAX_IDENTIFIER_LENGTH,
@@ -56,7 +57,7 @@ import { createRemoteExports } from '../../../src/extensions/runtime/remote-prox
 import { startExtensionSandbox, type SandboxExtensionModule } from '../../../src/extensions/runtime/sandbox';
 import { UnsupportedNodeApiError } from '../../../src/extensions/runtime/unsupported-node-api';
 import { ExtensionState, type ExtensionContext, type ExtensionInfo, type ExtensionManifest, type ExtensionPermission } from '../../../src/extensions/types';
-import { createEventBus } from '../../../src/pipeline/event-bus';
+import { createEvent, createEventBus } from '../../../src/pipeline/event-bus';
 import type { WorkflowContext } from '../../../src/pipeline/types';
 import { captureLogs } from '../../../src/test-support/log-capture';
 import type { EmailRecord } from '../../../src/types/models';
@@ -246,8 +247,8 @@ describe('a bridge believes nothing about who sent a message', () => {
     try {
       vi.stubEnv('SARV_DEBUG_EXTENSIONS', '');
       far.post({ type: 'log', extensionId: 'mine', level: 'info', message: `summary of ${SENTINEL}` });
-      far.post({ type: 'log', extensionId: 'mine', level: 'warn', message: 'quota low' });
-      await vi.waitFor(() => expect(logs.containing('quota low')).toHaveLength(1));
+      far.post({ type: 'log', extensionId: 'mine', level: 'warn', message: `quota low for ${SENTINEL}` });
+      await vi.waitFor(() => expect(logs.containing('A warning (')).toHaveLength(1));
       expect(logs.containing(SENTINEL)).toEqual([]);
 
       vi.stubEnv('SARV_DEBUG_EXTENSIONS', '1');
@@ -1095,6 +1096,98 @@ describe('an extension using Node', () => {
   });
 });
 
+/**
+ * CASA 6.2.1: a host call that failed used to answer the extension with the
+ * caught error's own message: a mail server's reply, a path, a database table.
+ */
+describe('what a failed host call tells the extension', () => {
+  const move = async (failure: unknown) => {
+    const { channel, far, received } = hostileChannel();
+    const mailBackend = { move: vi.fn(async () => { throw failure; }) };
+    const bridge = bridgeFor('mine', channel, contextFor('mine', ['email:move'], { mailBackend }));
+    far.post({ type: 'host-call', requestId: 'hc', extensionId: 'mine', method: 'mail.move', args: ['e1', 'f1'] });
+    const reply = await replyTo(received, 'hc');
+    await bridge.shutdown();
+    return reply;
+  };
+
+  // Breaks: the error's text goes to a stranger's code again (or into app.log),
+  // or the log no longer says what failed. Run at the level a release runs at, where
+  // the code once hid behind "A warning (29 characters)".
+  it.each(['info', 'trace'] as const)('answers a fixed sentence and the class, and logs only the code, at %s', async (level) => {
+    vi.stubEnv('SARV_DEBUG_EXTENSIONS', '');
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }, { level });
+    try {
+      const reply = await move(Object.assign(new TypeError('NO [ALERT] SENTINEL /Users/jane/mail.db'), { code: 'ENOENT' }));
+      expect(reply).toMatchObject({ ok: false, error: { name: 'TypeError', message: HOST_REQUEST_FAILED } });
+      expect(JSON.stringify([reply, logs.lines])).not.toContain('SENTINEL');
+      expect(logs.containing('[Extension:mine] a host call failed: ENOENT')).toHaveLength(1);
+    } finally { logs.stop(); vi.unstubAllEnvs(); }
+  });
+
+  // Breaks: an extension's handler that fails on a mail puts that mail's words into
+  // a release app.log; or nothing says that it failed; or its author, in a
+  // development run, no longer sees why.
+  it.each([['info', 0], ['debug', 1]] as const)('names a failed event handler, and quotes it at %s %d times', async (level, quoted) => {
+    vi.stubEnv('SARV_DEBUG_EXTENSIONS', '');
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }, { level });
+    try {
+      const { channel, far, received } = hostileChannel();
+      const eventBus = createEventBus();
+      const bridge = bridgeFor('mine', channel, contextFor('mine', ['email:read'], { eventBus }));
+      far.post({ type: 'host-call', requestId: 'on', extensionId: 'mine', method: 'events.subscribe', args: ['email:synced', 's1', false] });
+      await replyTo(received, 'on');
+      eventBus.emit({ type: 'email:synced', email: emailFixture(), folder: 'INBOX', isNew: true, timestamp: 1 });
+      await vi.waitFor(() => expect(received.some((m) => m.type === 'invoke')).toBe(true));
+      const { requestId } = received.find((m) => m.type === 'invoke')!;
+      far.post({ type: 'invoke-reply', requestId, ok: false, error: { name: 'TypeError', message: 'cannot read SENTINEL payslip' } });
+
+      await vi.waitFor(() => expect(logs.containing('[Extension:mine] a handler for email:synced failed: TypeError')).toHaveLength(1));
+      expect(logs.containing('SENTINEL')).toHaveLength(quoted);
+      await bridge.shutdown();
+    } finally { logs.stop(); vi.unstubAllEnvs(); }
+  });
+
+  // Breaks: something that is not an Error at all (a string thrown by a backend)
+  // is passed on word for word, or crashes the answer.
+  it('answers the same for a thrown value that is not an Error', async () => {
+    expect((await move('SENTINEL text')).error).toEqual({ name: 'string', message: HOST_REQUEST_FAILED });
+  });
+
+  // Breaks: a sentence written for the user ("this account has no trash folder")
+  // is replaced by the general one, so the extension cannot say what to do.
+  it('passes on a sentence the app wrote for a person', async () => {
+    expect((await move(new UserFacingError('mail.trash: this account has no trash folder'))).error)
+      .toEqual({ name: 'UserFacingError', message: 'mail.trash: this account has no trash folder' });
+  });
+
+  // Breaks: an author no longer learns which rule their call broke (the limits
+  // docs/EXTENSIONS.md lists, a missing permission, a wrong option): these are
+  // the app's own words, not an error's.
+  it.each([
+    ['settings.update', 'a key may be at most 256 characters', ['k'.repeat(300), 1]],
+    ['settings.update', 'a value may be at most 65536 characters', ['k', 'x'.repeat(70_000)]],
+    ['network.fetch', 'options must be an object', ['https://x.example/', 'GET']],
+    ['network.fetch', 'unsupported method TRACE', ['https://x.example/', { method: 'TRACE' }]],
+    ['network.fetch', 'headers must be an object of strings', ['https://x.example/', { headers: ['a'] }]],
+    ['network.fetch', 'headers must be an object of strings', ['https://x.example/', { headers: { a: 1 } }]],
+    ['network.fetch', 'body must be a string or a Uint8Array', ['https://x.example/', { body: 5 }]],
+    ['network.fetch', 'timeoutMs must be a positive number', ['https://x.example/', { timeoutMs: -1 }]],
+    ['network.fetch', 'Network access is not available here', ['']],
+    ['mail.applyLabels', 'an email id is required', ['', {}]],
+    ['mail.applyLabels', `a label may be at most ${MAX_LABEL_LENGTH} characters`, ['e', { add: ['x'.repeat(MAX_LABEL_LENGTH + 1)] }]],
+    ['ai.complete', "requires 'ai:use' permission", [{}]],
+  ] as const)('keeps the app\'s own words for %s: %s', async (method, words, args) => {
+    const { channel, far, received } = hostileChannel();
+    // The last network case is a build with no way out at all; the rest have one.
+    const networkBackend = words.includes('not available') ? undefined : { fetch: vi.fn() };
+    const bridge = bridgeFor('mine', channel, contextFor('mine', ['settings:write', 'network:fetch', 'email:label'], { mailBackend: { applyLabels: vi.fn() }, networkBackend }));
+    far.post({ type: 'host-call', requestId: 'hc', extensionId: 'mine', method, args: [...args] });
+    expect((await replyTo(received, 'hc')).error?.message).toContain(words);
+    await bridge.shutdown();
+  });
+});
+
 describe('context.network', () => {
   const okResult = { ok: true, status: 200, statusText: 'OK', url: 'https://x.example/', headers: {}, body: new TextEncoder().encode('{"a":1}') };
 
@@ -1281,6 +1374,36 @@ describe('the event bus', () => {
     expect(context.subscriptions).toHaveLength(1);
     off();
     expect(context.subscriptions).toHaveLength(0);
+  });
+
+  // Breaks: an extension that learns whom the user writes to (VIP Senders) counts
+  // nothing sent; or it hears of sent mail after it was switched off.
+  it('hears of quiet copies of sent mail as synced mail, for as long as it listens', () => {
+    const eventBus = createEventBus();
+    const context = contextFor('mine', ['email:read'], { eventBus });
+    const heard: unknown[] = [];
+    const listen = (event: unknown) => { heard.push(event); };
+    const sentCopy = (folder: string) =>
+      eventBus.emit(createEvent.emailSentCopy({ id: 'e1', toAddress: 'asha@client.test', rawBody: 'text', cleanBody: 'text' } as EmailRecord, folder));
+
+    context.events.once('email:synced', listen);
+    const off = context.events.on('email:synced', listen);
+    expect(context.subscriptions).toHaveLength(2);
+    sentCopy('Sent Items');
+    expect(heard).toHaveLength(2);
+    expect(heard[0]).toMatchObject({ type: 'email:synced', isNew: true, folder: 'Sent Items', email: { id: 'e1', toAddress: 'asha@client.test', rawBody: '', cleanBody: '' } });
+    // A folder name an extension would not know as Sent.
+    sentCopy('Gesendet');
+    expect(heard.at(-1)).toMatchObject({ folder: 'Sent' });
+    expect(heard).toHaveLength(3); // the `once` is over
+
+    off();
+    sentCopy('Sent');
+    expect(heard).toHaveLength(3);
+    context.events.on('email:synced', listen);
+    context.dispose();
+    sentCopy('Sent');
+    expect(heard).toHaveLength(3);
   });
 
   // dispose() still has to detach what is left.

@@ -10,12 +10,17 @@
 // this to sendEmailFromMain) and an `isConnected` probe, so it stays pure and
 // unit-testable with no Electron/SMTP dependency.
 
-import type { SendEmailOptions, SendResult } from '../types/smtp';
+import type { QueuedSendDetails, SendEmailOptions, SendHooks, SendResult } from '../types/smtp';
 import type { IEmailStorage, PendingSendRecord } from '../types/storage';
 import { failureCause } from '../utils/error-diagnostic';
+import { messageIdForLog } from '../utils/log-text';
 import { logger } from '../utils/logger';
 
-export type SendFn = (payload: SendEmailOptions) => Promise<SendResult>;
+import { HANDED_OVER_STATUS, SEND_MAYBE_SENT_MESSAGE, mayHaveBeenSent } from './send-status';
+import { generateMessageId } from './smtp-client';
+import { gotNoAnswer, neverReachedServer } from './smtp-errors';
+
+export type SendFn = (payload: SendEmailOptions, hooks: SendHooks) => Promise<SendResult>;
 
 /**
  * What an Outbox row says when the send function itself threw (it is not
@@ -42,10 +47,43 @@ export const SEND_NOT_SENT_MESSAGE = 'This message could not be sent.';
 /**
  * What an Outbox row says once the queue has given up on a send that kept
  * failing for a passing reason (the retry cap): nothing retries it now until
- * the user does, so never "will try again". No count either: a manual Retry
- * keeps the row's retry count, so a number here would undercount.
+ * the user does, so never "will try again".
  */
 export const SEND_GAVE_UP_MESSAGE = 'This message could not be sent after repeated attempts.';
+
+/**
+ * What an Outbox row says while the outgoing server cannot be reached at all.
+ * Also how the queue knows such a row again ({@link SendQueue.wakeUnreached}),
+ * so change it only together with that.
+ */
+export const SEND_WAITING_FOR_SERVER_MESSAGE = 'The outgoing mail server could not be reached. This message will be sent when it can be.';
+
+/**
+ * What an Outbox row says while the account has no sending connection at all: it
+ * was not opened yet, was refused, or sending is not set up. Nothing can be tried.
+ */
+export const SEND_NO_CONNECTION_MESSAGE = 'Sarv Inbox is not connected to the outgoing mail server. This message will be sent once it is.';
+
+/** Every text that says a send waits for its server, not for an answer from it. */
+const WAITING_MESSAGES: readonly string[] = [SEND_WAITING_FOR_SERVER_MESSAGE, SEND_NO_CONNECTION_MESSAGE];
+
+/** How long a send may wait for a server that cannot be reached, in seconds: 3 days. */
+export const UNREACHED_LIMIT_SECONDS = 3 * 24 * 60 * 60;
+
+/** What an Outbox row says once a send has waited that long. */
+export const SEND_NO_SERVER_MESSAGE = 'This message was not sent: the outgoing mail server could not be reached for 3 days. Check your connection and the outgoing server settings, then choose Retry.';
+
+/**
+ * What an Outbox row says for the recipients the server refused while it took
+ * the message for the others. The row is for them alone, and so is its Retry.
+ */
+export const SEND_PARTLY_REFUSED_MESSAGE = 'The server did not accept these recipients, so they did not get this message. Everyone else on it has it. Check the addresses; Retry sends it to these only.';
+
+/** What such a row says besides, when it fails for another reason: read alone, that would say nobody got the message. */
+export const SEND_OTHERS_HAVE_IT_MESSAGE = 'Everyone else on this message has it.';
+
+const saidOf = (payload: SendEmailOptions, text: string): string =>
+  (payload.queued?.onlyTo ? `${text} ${SEND_OTHERS_HAVE_IT_MESSAGE}` : text);
 
 /**
  * Uploads a copy of an already-sent message into the IMAP Sent folder and
@@ -82,6 +120,10 @@ export interface SendQueueResult {
   status: SendQueueStatus;
   messageId?: string;
   error?: string;
+  /** On `success`: recipients the server refused. Their Outbox row says so ({@link SEND_PARTLY_REFUSED_MESSAGE}). */
+  refused?: string[];
+  /** On `failed`: the server has the message and did not confirm it, so it may have been delivered ({@link mayHaveBeenSent}). */
+  maybeSent?: true;
 }
 
 /**
@@ -90,7 +132,8 @@ export interface SendQueueResult {
  *                   owed) — whether this commit sent it or an earlier drain of
  *                   this queue did (the hold ran out before the commit came);
  *   * `queued`    — still in the outbox, due: offline, retrying, or being sent now;
- *   * `failed`    — refused for good; it waits in the Outbox as failed;
+ *   * `failed`    — refused for good, or handed over and never confirmed
+ *                   (`maybeSent`); it waits in the Outbox as failed;
  *   * `deferred`  — in the outbox, but releasing the hold failed: the hold runs
  *                   out on its own and the next drain sends it;
  *   * `not-found` — no such send in this outbox, and none this queue sent:
@@ -102,10 +145,28 @@ export interface HeldCommitResult {
   outcome: HeldCommitOutcome;
   /** The stored reason, for `failed`. Shown to the user, never logged: it can quote recipients. */
   error?: string;
+  /** For `failed`: it may have been delivered all the same ({@link mayHaveBeenSent}). */
+  maybeSent?: true;
+  /** For `sent`: the recipients the server refused while it took the message for the others. Never logged. */
+  refused?: string[];
   /** The whole drain this commit ran (every due send, not just this one). */
   sent: number;
   queued: number;
   failed: number;
+}
+
+/**
+ * How often in a row the server could not be reached. In memory only: it says
+ * how long to wait before the next try, and a new run of the app, or a computer
+ * that slept, may well be on another network and starts again with short waits.
+ */
+interface UnreachedRun {
+  /** Tries in a row. */
+  tries: number;
+  /** Tries since the last sign of a working network ({@link SendQueue.wakeUnreached}); sets the wait. */
+  step: number;
+  /** When the last of them failed (ms). */
+  lastAt: number;
 }
 
 export class SendQueue {
@@ -114,6 +175,32 @@ export class SendQueue {
   private sendFn: SendFn | null = null;
   private appendSentFn: AppendSentFn | null = null;
   private isConnected: () => boolean = () => false;
+  private onGivenUp: () => void = () => {};
+  private onPartlyRefused: () => void = () => {};
+  private onMaybeSent: () => void = () => {};
+  private onAttemptStarted: () => void = () => {};
+  private newMessageId: (payload: SendEmailOptions) => string = (payload) => generateMessageId(payload.from ?? '');
+  /**
+   * Sends whose last try got no answer from the server: they wait for a
+   * connection, not for the server to change its mind. `turn`: made due before
+   * it ({@link wake}), the unix second it really comes. `again`: such an early
+   * try got no answer either, so other mail going out says nothing about this
+   * one; only a connection opened again makes it due early once more.
+   */
+  private readonly unanswered = new Map<number, { again: boolean; turn?: number }>();
+  /** Held for Undo, and the window that sent them has not been told yet what became of them. */
+  private readonly watched = new Set<number>();
+  /**
+   * Sends no window waits for any more: it was told that they go out by
+   * themselves, it was closed, or they are from an earlier run of the app. What
+   * becomes of them is announced.
+   */
+  private readonly unwatched = new Set<number>();
+  /** What the server refused of the sends in {@link sentIds}, for {@link commitHeld}. */
+  private readonly refusedOf = new Map<number, string[]>();
+  private unreached: UnreachedRun = { tries: 0, step: 0, lastAt: 0 };
+  /** When this run of the app first, and last, looked for due sends without a sending connection (ms). */
+  private unconnected = { since: 0, lastAt: 0 };
   /** This queue's drain lock: one drain of its outbox at a time. */
   private processing = false;
   /** Sends this queue is attempting right now (claimed, not yet settled). */
@@ -154,6 +241,19 @@ export class SendQueue {
     /** Optional Sent-folder APPEND (durable Sent copy). When omitted, sends are
      *  submitted as before with no Sent APPEND. */
     appendSentFn?: AppendSentFn;
+    /** Called when a drain gives up on a send that had been waiting (scheduled,
+     *  retried, or said to go out by itself): nobody is looking at it, so the
+     *  user must be told. */
+    onGivenUp?: () => void;
+    /** The same for such a send that reached some of its recipients only. */
+    onPartlyRefused?: () => void;
+    /** The same for such a send that may have been delivered: the server never
+     *  confirmed it, or the app ended before it could. */
+    onMaybeSent?: () => void;
+    /** Called when a send starts to be transmitted: from here it can no longer be discarded. */
+    onAttemptStarted?: () => void;
+    /** Names a message put in the Outbox (its Message-ID). By default from the address it is sent as. */
+    newMessageId?: (payload: SendEmailOptions) => string;
   }): void {
     if (this.storage && this.storage !== deps.storage) {
       throw new Error('A send queue belongs to one outbox; it cannot be re-pointed at another');
@@ -162,6 +262,21 @@ export class SendQueue {
     this.sendFn = deps.sendFn;
     this.appendSentFn = deps.appendSentFn ?? null;
     this.isConnected = deps.isConnected;
+    this.onGivenUp = deps.onGivenUp ?? (() => {});
+    this.onPartlyRefused = deps.onPartlyRefused ?? (() => {});
+    this.onMaybeSent = deps.onMaybeSent ?? (() => {});
+    this.onAttemptStarted = deps.onAttemptStarted ?? (() => {});
+    if (deps.newMessageId) this.newMessageId = deps.newMessageId;
+  }
+
+  /**
+   * A message as the Outbox keeps it: with the Message-ID every attempt at it
+   * carries. One was made up for each attempt, so a message that had gone out
+   * just before the app ended arrived a second time as a different one. Never
+   * the caller's own value: it comes from the window.
+   */
+  private named(payload: SendEmailOptions): SendEmailOptions & { queued: QueuedSendDetails } {
+    return { ...payload, queued: { messageId: this.newMessageId(payload), at: Math.floor(Date.now() / 1000) } };
   }
 
   /**
@@ -180,14 +295,16 @@ export class SendQueue {
    * - if offline, left pending (due now) to drain on reconnect → 'queued'
    * - otherwise sent immediately → 'success' | 'queued' (retry) | 'failed'
    */
-  async enqueueAndSend(payload: SendEmailOptions): Promise<SendQueueResult> {
+  async enqueueAndSend(message: SendEmailOptions): Promise<SendQueueResult> {
     if (!this.storage || !this.sendFn) {
       throw new Error('SendQueue not initialized');
     }
+    const payload = this.named(message);
 
     const id = await this.storage.savePendingSend(payload);
 
     if (!this.isConnected()) {
+      this.unwatched.add(id);
       logger.info(`[Outbox] Offline — send ${id} queued`);
       return { status: 'queued' };
     }
@@ -200,10 +317,12 @@ export class SendQueue {
    * mail is durable in the outbox immediately — a crash during the hold can only
    * DELAY delivery (the next drain after `holdMs` sends it), never lose it. This
    * replaces the old renderer-memory-only 5s delay where a quit/crash lost the
-   * whole email. Returns the persisted rowid so the caller can commit or cancel.
+   * whole email. Returns the persisted rowid so the caller can commit or cancel,
+   * and the Message-ID it will go out with, so a reply to it can name it already.
    */
-  async enqueueHeld(payload: SendEmailOptions, holdMs: number): Promise<{ id: number }> {
+  async enqueueHeld(message: SendEmailOptions, holdMs: number): Promise<{ id: number; messageId: string }> {
     if (!this.storage) throw new Error('SendQueue not initialized');
+    const payload = this.named(message);
     // The second the hold ENDS, rounded up: never before now + holdMs. Rounding
     // the start down instead (floor(now) + ceil(hold)) ended the hold up to a
     // second early, so the drain sent the mail while Undo was still on screen.
@@ -211,8 +330,9 @@ export class SendQueue {
     const endsAtMs = Date.now() + holdMs;
     const nextRetryAt = holdMs > 0 ? Math.ceil(endsAtMs / 1000) : Math.floor(endsAtMs / 1000);
     const id = await this.storage.savePendingSend(payload, nextRetryAt);
+    this.watched.add(id);
     logger.info(`[Outbox] Send ${id} persisted, held ${holdMs}ms for undo`);
-    return { id };
+    return { id, messageId: payload.queued.messageId };
   }
 
   /**
@@ -233,7 +353,7 @@ export class SendQueue {
     if (!(await this.findSend(id))) {
       if (this.sentIds.has(id)) {
         logger.info(`[Outbox] Commit of send ${id}: already sent by an earlier drain`);
-        return { outcome: 'sent', ...counts };
+        return { ...this.sentOutcome(id), ...counts };
       }
       logger.warn(`[Outbox] Commit of send ${id} ignored: no such send`);
       return { outcome: 'not-found', ...counts };
@@ -242,25 +362,42 @@ export class SendQueue {
     try {
       await this.storage.clearSendHold(id);
       Object.assign(counts, await this.processQueue());
+      // Before the row is read: another drain may be sending it at this moment,
+      // and whatever it comes to after the reading has to be announced.
+      this.unwatched.add(id);
       after = await this.findSend(id);
     } catch (error) {
       // The send is in the outbox, and its hold runs out on its own: the next
       // drain sends it. The kind of failure only — never its message.
+      this.unwatched.add(id);
       logger.warn(`[Outbox] Commit of send ${id} deferred (${failureCause(error)})`);
       return { outcome: 'deferred', ...counts };
     }
-    if (!after || after.smtpAccepted || after.status === 'append_pending') return { outcome: 'sent', ...counts };
-    if (after.status === 'failed') return { outcome: 'failed', error: after.lastError ?? undefined, ...counts };
-    return { outcome: 'queued', ...counts };
+    const sent = !after || after.smtpAccepted || after.status === 'append_pending';
+    if (!sent && after?.status !== 'failed') return { outcome: 'queued', ...counts };
+    this.forget(id);
+    if (sent) return { ...this.sentOutcome(id), ...counts };
+    return { outcome: 'failed', error: after?.lastError ?? undefined, ...(after && mayHaveBeenSent(after) ? { maybeSent: true as const } : {}), ...counts };
   }
 
   /** Remember that SMTP accepted send `id` (see {@link sentIds}); the oldest is forgotten past the cap. */
-  private noteSent(id: number): void {
+  private noteSent(id: number, refused?: string[]): void {
     this.sentIds.add(id);
+    if (refused?.length) this.refusedOf.set(id, refused);
+    this.unanswered.delete(id);
     if (this.sentIds.size > SENT_IDS_KEPT) {
       const oldest = this.sentIds.values().next().value;
-      if (oldest !== undefined) this.sentIds.delete(oldest);
+      if (oldest !== undefined) {
+        this.sentIds.delete(oldest);
+        this.refusedOf.delete(oldest);
+      }
     }
+  }
+
+  /** That send `id` went out, and whom the server refused. */
+  private sentOutcome(id: number): Pick<HeldCommitResult, 'outcome' | 'refused'> {
+    const refused = this.refusedOf.get(id);
+    return refused ? { outcome: 'sent', refused } : { outcome: 'sent' };
   }
 
   /** One send of this outbox by id, or undefined. Throws when the outbox cannot be read. */
@@ -276,8 +413,36 @@ export class SendQueue {
   async cancelHeld(id: number): Promise<boolean> {
     if (!this.storage) throw new Error('SendQueue not initialized');
     const cancelled = await this.storage.cancelHeldSend(id);
+    if (cancelled) this.forget(id);
     logger.info(`[Outbox] Undo send ${id}: ${cancelled ? 'cancelled (was held)' : 'too late (already committed)'}`);
     return cancelled;
+  }
+
+  /** The window was closed: nobody is told any more what becomes of the messages it was sending. */
+  windowGone(): void {
+    for (const id of this.watched) this.unwatched.add(id);
+    this.watched.clear();
+  }
+
+  private forget(id: number): void {
+    this.watched.delete(id);
+    this.unwatched.delete(id);
+    this.unanswered.delete(id);
+  }
+
+  /**
+   * The user throws a message out of the Outbox. False when it is being
+   * transmitted at this moment: it can no longer be held back, and answering
+   * that it will not be sent would be untrue. One statement decides, so a send
+   * that starts in between is either discarded or on its way, never both.
+   */
+  async discard(id: number): Promise<boolean> {
+    if (!this.storage) throw new Error('SendQueue not initialized');
+    if (this.inFlight.has(id)) return false;
+    const discarded = await this.storage.discardPendingSend(id);
+    if (discarded) this.forget(id);
+    logger.info(`[Outbox] Discard of send ${id}: ${discarded ? 'done' : 'too late, it is being sent'}`);
+    return discarded;
   }
 
   /**
@@ -290,9 +455,9 @@ export class SendQueue {
    * error: the drain picks it up on the next pass and the mail goes now, which
    * is what "send it at 9am" means when it is already 10am.
    */
-  async scheduleSend(payload: SendEmailOptions, sendAt: number): Promise<{ id: number }> {
+  async scheduleSend(message: SendEmailOptions, sendAt: number): Promise<{ id: number }> {
     if (!this.storage) throw new Error('SendQueue not initialized');
-    const id = await this.storage.scheduleSend(payload, Math.floor(sendAt));
+    const id = await this.storage.scheduleSend(this.named(message), Math.floor(sendAt));
     logger.info(`[Outbox] Send ${id} scheduled for ${new Date(sendAt * 1000).toISOString()}`);
     return { id };
   }
@@ -352,6 +517,7 @@ export class SendQueue {
         logger.info(`[Outbox] Send ${id} not attempted: it is no longer waiting (another attempt has it, or it was cancelled or moved)`);
         return { status: 'queued' };
       }
+      this.onAttemptStarted();
       return await this.attemptClaimed(id, payload, attemptsMade);
     } finally {
       this.inFlight.delete(id);
@@ -360,12 +526,22 @@ export class SendQueue {
 
   /** One attempt of a send this queue has claimed ('executing'). */
   private async attemptClaimed(id: number, payload: SendEmailOptions, attemptsMade: number): Promise<SendQueueResult> {
+    let handedOver = false;
+    let sent: SendQueueResult | undefined;
     try {
-      const result = await this.sendFn!(payload);
+      const result = await this.sendFn!(payload, {
+        onHandedOver: () => {
+          handedOver = true;
+          this.noteHandedOver(id);
+        },
+      });
 
       if (result.success) {
         // SMTP has it, whatever happens to the row from here.
-        this.noteSent(id);
+        const refused = result.refused?.length ? result.refused : undefined;
+        sent = { status: 'success', messageId: result.messageId, ...(refused ? { refused } : {}) };
+        this.noteSent(id, refused);
+        this.unreached = { tries: 0, step: 0, lastAt: 0 };
         // Durable Sent-folder APPEND. SMTP has accepted the message, so we must
         // NOT re-send it — only upload the Sent copy. Persist the raw MIME + a
         // marker BEFORE deleting the row: a crash between here and the APPEND
@@ -375,6 +551,7 @@ export class SendQueue {
         if (this.appendSentFn && result.needsSentAppend && result.rawMessage) {
           const messageId = result.messageId ?? '';
           await this.storage!.markSendAppendPending(id, result.rawMessage, messageId);
+          if (refused) await this.keepForRefused(payload, messageId, refused);
           try {
             await this.appendSentFn(result.rawMessage, messageId, payload);
             await this.storage!.deletePendingSend(id);
@@ -384,20 +561,84 @@ export class SendQueue {
             // backoff as every other deferred append.
             await this.deferAppend(id, 0, appendErr);
           }
-          logger.info(`[Outbox] Send ${id} succeeded (messageId=${messageId || 'n/a'})`);
-          return { status: 'success', messageId: result.messageId };
+          logger.info(`[Outbox] Send ${id} succeeded (messageId=${messageIdForLog(messageId)})`);
+          return sent;
         }
 
         await this.storage!.deletePendingSend(id);
-        logger.info(`[Outbox] Send ${id} succeeded (messageId=${result.messageId ?? 'n/a'})`);
-        return { status: 'success', messageId: result.messageId };
+        if (refused) await this.keepForRefused(payload, result.messageId ?? '', refused);
+        logger.info(`[Outbox] Send ${id} succeeded (messageId=${messageIdForLog(result.messageId)})`);
+        return sent;
       }
 
-      return this.handleFailure(id, attemptsMade, result.error ?? 'Unknown send error', result.transient ?? false, result.failure);
+      if (result.maybeSent) return this.keepAsMaybeSent(id, payload, result.failure);
+      if (result.transient && neverReachedServer(result.failure)) return this.waitForServer(id, payload, attemptsMade);
+      this.unreached = { tries: 0, step: 0, lastAt: 0 };
+      const refusedAgain = !result.transient && payload.queued?.onlyTo && result.refused?.length;
+      return this.handleFailure(id, payload, attemptsMade, refusedAgain ? SEND_PARTLY_REFUSED_MESSAGE : saidOf(payload, result.error ?? 'Unknown send error'), result.transient ?? false, result.failure);
     } catch (error) {
+      if (sent) {
+        // Only the row could not be brought up to date. It says that the message
+        // was handed over, so not even the next start sends it again.
+        logger.error(`[Outbox] Send ${id} succeeded, but its Outbox row could not be updated (${failureCause(error)})`);
+        return sent;
+      }
+      // Whatever broke, the server had the whole message by then.
+      if (handedOver) return this.keepAsMaybeSent(id, payload, failureCause(error));
       // sendFn is not expected to throw, but if it does treat it as transient so
       // the send is retried rather than lost. The row says so in fixed words.
-      return this.handleFailure(id, attemptsMade, SEND_ATTEMPT_FAILED_MESSAGE, true, failureCause(error));
+      return this.handleFailure(id, payload, attemptsMade, saidOf(payload, SEND_ATTEMPT_FAILED_MESSAGE), true, failureCause(error));
+    }
+  }
+
+  /**
+   * The server has the whole message: say so on the row in this very moment, for
+   * the start that follows if the app ends before the answer. Never throws; a
+   * row that could not be marked is sent again after a crash, as one stopped
+   * any earlier is.
+   */
+  private noteHandedOver(id: number): void {
+    const failed = (error: unknown) => logger.warn(`[Outbox] Could not note that send ${id} was handed over (${failureCause(error)})`);
+    try {
+      this.storage!.updatePendingSendStatus(id, HANDED_OVER_STATUS).catch(failed);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  /**
+   * The server has the message and never said whether it took it. Sending it
+   * again by itself could deliver it twice, so it waits in the Outbox, says that,
+   * and the user decides: Retry sends it once more, Discard takes it out.
+   */
+  private async keepAsMaybeSent(id: number, payload: SendEmailOptions, failure = 'unknown'): Promise<SendQueueResult> {
+    this.unanswered.delete(id);
+    this.unreached = { tries: 0, step: 0, lastAt: 0 };
+    const said = saidOf(payload, SEND_MAYBE_SENT_MESSAGE);
+    await this.storage!.markPendingSendFailed(id, said);
+    logger.warn(`[Outbox] Send ${id} was handed over but not confirmed (${failure}); it waits for the user`);
+    return { status: 'failed', error: said, maybeSent: true };
+  }
+
+  /**
+   * The message once more in the Outbox, for the recipients the server refused:
+   * they did not get it, and once the send is over nothing else says so. It
+   * waits there as failed, so nothing is sent by itself, and its Retry goes to
+   * them alone. Only after the send itself is marked as done: an app that ends
+   * in between must not send it to everyone again. Never throws: the message is
+   * out, and the caller still names them.
+   */
+  private async keepForRefused(payload: SendEmailOptions, messageId: string, refused: string[]): Promise<void> {
+    const nowMs = Date.now();
+    const at = payload.queued?.at ?? Math.floor(nowMs / 1000);
+    try {
+      const queued: QueuedSendDetails = { messageId, at, dateMs: payload.queued?.dateMs ?? nowMs, onlyTo: refused };
+      // Held until it is marked as failed, so no drain in between takes it.
+      const id = await this.storage!.savePendingSend({ ...payload, queued }, Math.floor(nowMs / 1000) + 3600);
+      await this.storage!.markPendingSendFailed(id, SEND_PARTLY_REFUSED_MESSAGE);
+      logger.warn(`[Outbox] Send ${id} kept for ${refused.length} recipient(s) the server refused`);
+    } catch (error) {
+      logger.error(`[Outbox] Could not keep the message for ${refused.length} refused recipient(s) (${failureCause(error)})`);
     }
   }
 
@@ -412,7 +653,19 @@ export class SendQueue {
    * the answer) say SEND_GAVE_UP_MESSAGE instead: the last attempt's words
    * can promise a retry that will not come (SEND_ATTEMPT_FAILED_MESSAGE).
    */
-  private async handleFailure(id: number, attemptsMade: number, error: string, transient: boolean, failure = 'unknown'): Promise<SendQueueResult> {
+  private async handleFailure(id: number, payload: SendEmailOptions, attemptsMade: number, error: string, transient: boolean, failure = 'unknown'): Promise<SendQueueResult> {
+    const before = this.unanswered.get(id);
+    const turn = before?.turn;
+    if (transient && gotNoAnswer(failure)) this.unanswered.set(id, { again: turn !== undefined || !!before?.again });
+    else this.unanswered.delete(id);
+    // Tried before its turn, and silence again: the try does not count, and the
+    // turn stays. Every small message that went out used up one of the tries of
+    // a large one that kept timing out.
+    if (this.unanswered.has(id) && turn !== undefined && attemptsMade > 0 && turn > Date.now() / 1000) {
+      await this.storage!.updatePendingSendAttempt(id, attemptsMade, error, turn);
+      logger.info(`[Outbox] Send ${id} got no answer when tried early (${failure}); it waits for its turn as before`);
+      return { status: 'queued', error };
+    }
     if (!transient) {
       await this.storage!.markPendingSendFailed(id, error);
       logger.warn(`[Outbox] Send ${id} permanently failed (${failure})`);
@@ -421,9 +674,10 @@ export class SendQueue {
 
     const nextAttempt = attemptsMade + 1;
     if (nextAttempt > this.config.maxRetries) {
-      await this.storage!.markPendingSendFailed(id, SEND_GAVE_UP_MESSAGE);
+      const said = saidOf(payload, SEND_GAVE_UP_MESSAGE);
+      await this.storage!.markPendingSendFailed(id, said);
       logger.warn(`[Outbox] Send ${id} dead-lettered after ${this.config.maxRetries} retries (${failure})`);
-      return { status: 'failed', error: SEND_GAVE_UP_MESSAGE };
+      return { status: 'failed', error: said };
     }
 
     const nextRetryAt = Math.floor(Date.now() / 1000) + Math.floor(this.backoffMs(attemptsMade) / 1000);
@@ -433,38 +687,187 @@ export class SendQueue {
   }
 
   /**
+   * After a try that never reached the server: nothing was sent, so it does not
+   * use up a retry. The send waits, 15 minutes at most, for the next try, and is
+   * given up only once it has waited {@link UNREACHED_LIMIT_SECONDS}.
+   */
+  private async waitForServer(id: number, payload: SendEmailOptions, attemptsMade: number): Promise<SendQueueResult> {
+    const nowMs = Date.now();
+    // Tries are never this far apart unless the computer slept: a fresh start.
+    const fresh = nowMs - this.unreached.lastAt > 2 * this.config.maxRetryDelayMs;
+    const { tries, step } = fresh ? { tries: 0, step: 0 } : this.unreached;
+    this.unreached = { tries: tries + 1, step: step + 1, lastAt: nowMs };
+
+    const now = Math.floor(nowMs / 1000);
+    // Enough tries of its own as well, so a message written before a long
+    // weekend is not given up on the first try after the lid is opened.
+    if (tries >= this.config.maxRetries && now - await this.waitingSince(id, now) >= UNREACHED_LIMIT_SECONDS) {
+      const said = saidOf(payload, SEND_NO_SERVER_MESSAGE);
+      await this.storage!.markPendingSendFailed(id, said);
+      logger.warn(`[Outbox] Send ${id} given up: the server could not be reached for 3 days`);
+      return { status: 'failed', error: said };
+    }
+
+    const waitSeconds = Math.floor(this.backoffMs(step) / 1000);
+    await this.storage!.updatePendingSendAttempt(id, attemptsMade, SEND_WAITING_FOR_SERVER_MESSAGE, now + waitSeconds);
+    logger.info(`[Outbox] Send ${id} waits ${waitSeconds}s: the server could not be reached`);
+    return { status: 'queued', error: SEND_WAITING_FOR_SERVER_MESSAGE };
+  }
+
+  /**
+   * A drain with no sending connection at all. Nothing can be tried, but no send
+   * may wait in silence for ever: each due one says what it waits for, and one
+   * that has waited {@link UNREACHED_LIMIT_SECONDS} is given up like any other.
+   *
+   * Not at once: the window opens the connection some seconds after the app has
+   * started, and later still when the computer wakes. So the rows are left alone
+   * for the first moments, and nothing is given up before the connection has been
+   * missing for 15 minutes in a row with the app running.
+   */
+  private async noteNoConnection(result: { queued: number; failed: number }): Promise<void> {
+    const nowMs = Date.now();
+    // Looks are a minute apart unless the computer slept: a fresh start.
+    const slept = nowMs - this.unconnected.lastAt > 2 * this.config.maxRetryDelayMs;
+    this.unconnected = { since: slept ? nowMs : this.unconnected.since, lastAt: nowMs };
+    const missingMs = nowMs - this.unconnected.since;
+    if (missingMs < this.config.baseRetryDelayMs) return;
+
+    const now = Math.floor(nowMs / 1000);
+    for (const send of await this.storage!.getDueSends(now)) {
+      const waited = now - Math.max(send.createdAt, send.scheduledAt ?? 0);
+      const giveUp = missingMs >= this.config.maxRetryDelayMs && waited >= UNREACHED_LIMIT_SECONDS;
+      // Written once, not at every look.
+      if (!giveUp && send.lastError === SEND_NO_CONNECTION_MESSAGE) continue;
+      // Claimed first: never the row of a send being transmitted, or cancelled meanwhile.
+      if (!(await this.claim(send.id))) continue;
+      try {
+        // Still due when it is not given up, so it leaves with the first drain that has a connection.
+        if (giveUp) await this.storage!.markPendingSendFailed(send.id, saidOf(send.payload as SendEmailOptions, SEND_NO_SERVER_MESSAGE));
+        else await this.storage!.updatePendingSendAttempt(send.id, send.retryCount, SEND_NO_CONNECTION_MESSAGE, now);
+      } catch (error) {
+        // Left claimed, it would be taken for one being sent until the next start.
+        await this.storage!.updatePendingSendStatus(send.id, 'pending');
+        throw error;
+      }
+      if (giveUp) result.failed++;
+      else result.queued++;
+      logger.info(`[Outbox] Send ${send.id} ${giveUp ? 'given up: no connection to the server for 3 days' : 'waits: there is no sending connection'}`);
+    }
+    if (result.failed > 0) this.onGivenUp();
+  }
+
+  /** When this send was first meant to leave (unix seconds); `now` when that cannot be read. */
+  private async waitingSince(id: number, now: number): Promise<number> {
+    try {
+      const send = await this.findSend(id);
+      return send ? Math.max(send.createdAt, send.scheduledAt ?? 0) : now;
+    } catch (error) {
+      logger.warn(`[Outbox] Could not read how long send ${id} has waited (${failureCause(error)}); it keeps waiting`);
+      return now;
+    }
+  }
+
+  /**
+   * The network, or the account's server, is back: every send that waits only
+   * because the server could not be reached, or fell silent, is due now, for the
+   * drain that follows. A send waiting for its chosen time, for Undo or after
+   * an answer from the server is left alone. Never throws: those sends come due anyway.
+   */
+  async wakeUnreached(): Promise<void> {
+    await this.wake();
+  }
+
+  /**
+   * {@link wakeUnreached}; or, with `tried`, what follows a message that went
+   * out in a drain: not for the sends tried in it, which keep their wait, nor
+   * for one that has been silent in an early try already.
+   */
+  private async wake(tried?: ReadonlySet<number>): Promise<void> {
+    if (!this.storage) return;
+    this.unreached.step = 0;
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const silent = (id: number) => (tried ? this.unanswered.get(id)?.again === false : this.unanswered.has(id));
+      const waiting = (await this.storage.getAllSends()).filter((send) =>
+        !tried?.has(send.id) && send.status === 'pending' && (send.nextRetryAt ?? 0) > now && (send.scheduledAt ?? 0) <= now &&
+        (send.lastError === SEND_WAITING_FOR_SERVER_MESSAGE || silent(send.id)));
+      for (const { id, nextRetryAt } of waiting) {
+        // Changes only a row still waiting, so a send being transmitted is never put back.
+        await this.storage.clearSendHold(id);
+        const unanswered = this.unanswered.get(id);
+        if (unanswered) unanswered.turn = nextRetryAt ?? undefined;
+      }
+    } catch (error) {
+      logger.warn(`[Outbox] Could not wake the waiting sends (${failureCause(error)}); they stay due at their next try`);
+    }
+  }
+
+  /**
    * Drain all sends that are due now. Called on (re)connect and on a periodic
-   * timer. Guarded so overlapping calls don't double-send.
+   * timer. Guarded so overlapping calls don't double-send. With no sending
+   * connection nothing is sent; see {@link noteNoConnection}.
    */
   async processQueue(): Promise<{ sent: number; queued: number; failed: number }> {
     const result = { sent: 0, queued: 0, failed: 0 };
-    if (this.processing || !this.storage || !this.sendFn || !this.isConnected()) {
-      return result;
-    }
+    if (this.processing || !this.storage || !this.sendFn) return result;
 
     this.processing = true;
     try {
+      if (!this.isConnected()) {
+        await this.noteNoConnection(result);
+        return result;
+      }
+      this.unconnected = { since: 0, lastAt: 0 };
+
       // First, finish any Sent-folder APPENDs left pending by a crash between
       // SMTP-accept and the upload. These already reached the server — they are
       // ONLY appended here, never re-sent.
       await this.drainAppendPending();
 
-      const now = Math.floor(Date.now() / 1000);
-      const due = await this.storage.getDueSends(now);
+      let givenUp = false;
+      let partlyRefused = false;
+      let maybeSent = false;
+      let reached = true;
+      let serverIsThere = false;
+      const tried = new Set<number>();
+      const nextDue = async () => (await this.storage!.getDueSends(Math.floor(Date.now() / 1000))).filter((send) => !tried.has(send.id));
+      let due = await nextDue();
       if (due.length === 0) return result;
 
       logger.info(`[Outbox] Draining ${due.length} due send(s)`);
-      for (const send of due) {
+      for (let i = 0; i < due.length; i++) {
+        const send = due[i]!;
+        tried.add(send.id);
         // Connection can drop mid-drain — stop attempting and leave the rest due.
-        if (!this.isConnected()) {
+        // So can the network: the others would only wait out the same failure.
+        if (!reached || !this.isConnected()) {
           result.queued++;
           continue;
         }
         const r = await this.attempt(send.id, send.payload as SendEmailOptions, send.retryCount);
-        if (r.status === 'success') result.sent++;
-        else if (r.status === 'failed') result.failed++;
-        else result.queued++;
+        reached = r.error !== SEND_WAITING_FOR_SERVER_MESSAGE;
+        // (A manual Retry starts at no tries, and its outcome is on screen.)
+        const hadWaited = this.unwatched.has(send.id) || send.scheduledAt != null || send.retryCount > 0 || WAITING_MESSAGES.includes(send.lastError ?? '');
+        if (r.status !== 'queued') this.forget(send.id);
+        if (r.status === 'success') {
+          result.sent++;
+          partlyRefused ||= hadWaited && !!r.refused;
+          serverIsThere = true;
+        } else if (r.status === 'failed') {
+          result.failed++;
+          givenUp ||= hadWaited && !r.maybeSent;
+          maybeSent ||= hadWaited && !!r.maybeSent;
+        } else result.queued++;
+        // One went through, so the server is there: what only waited for it goes in this same drain.
+        if (i === due.length - 1 && serverIsThere && reached) {
+          serverIsThere = false;
+          await this.wake(tried);
+          due = [...due, ...await nextDue()];
+        }
       }
+      if (givenUp) this.onGivenUp();
+      if (partlyRefused) this.onPartlyRefused();
+      if (maybeSent) this.onMaybeSent();
       logger.info(`[Outbox] Drain complete: ${result.sent} sent, ${result.queued} queued, ${result.failed} failed`);
     } finally {
       this.processing = false;
@@ -542,10 +945,10 @@ export class SendQueue {
 
   /**
    * On startup, reset any send stuck in 'executing' (crashed mid-send) back to
-   * 'pending' so it is retried. NOTE: this is at-least-once — a send that
-   * actually reached the server just before a crash could be re-sent. Matches
-   * the IMAP OperationQueue's crash-recovery choice (losing a send is worse than
-   * a rare duplicate).
+   * 'pending' so it is retried: the server did not have the whole message, so
+   * nobody got it. One that was handed over before the crash
+   * ({@link HANDED_OVER_STATUS}) may have been delivered: it waits in the Outbox
+   * and says so, and the user is told ({@link keepAsMaybeSent}).
    *
    * The reset runs ONCE per queue, i.e. once per outbox per process: only then
    * is an 'executing' row a crash. Later calls (an account switch back, every
@@ -558,9 +961,19 @@ export class SendQueue {
     try {
       const all = await this.storage.getAllSends();
       let reset = 0;
+      let maybeSent = 0;
       if (!this.recovered) {
         for (const s of all) {
-          if (s.status === 'executing' && !this.inFlight.has(s.id)) {
+          if (this.inFlight.has(s.id)) continue;
+          if (s.status === HANDED_OVER_STATUS) {
+            await this.keepAsMaybeSent(s.id, s.payload as SendEmailOptions, 'the app ended');
+            s.status = 'failed';
+            maybeSent++;
+          }
+          if (s.status !== 'pending' && s.status !== 'executing') continue;
+          // From an earlier run of the app: its window is gone.
+          if (!this.watched.has(s.id)) this.unwatched.add(s.id);
+          if (s.status === 'executing') {
             await this.storage.updatePendingSendStatus(s.id, 'pending');
             reset++;
           }
@@ -568,6 +981,7 @@ export class SendQueue {
         // Only once every leftover is back: a pass that failed half-way is
         // tried again by the next load (the in-flight check keeps it safe).
         this.recovered = true;
+        if (maybeSent > 0) this.onMaybeSent();
       }
       const pending = all.filter(s => s.status !== 'failed').length;
       if (pending > 0) {

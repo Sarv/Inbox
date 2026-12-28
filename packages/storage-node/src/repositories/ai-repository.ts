@@ -2,8 +2,11 @@
 // All category queries use instr(tags, '|slug|') — zero JOINs, no junction tables
 
 import type { EmailRecord } from '@sarvinbox/core';
-import { automaticCategorizationDeferred, categoryLogLabel, GMAIL_NON_AUTHORITATIVE_CATEGORY_SLUGS, createLogger, existingCategoryClassification, independentImportance, isSpamProtectedEmail, parseCategorySelection } from '@sarvinbox/core';
+import { automaticCategorizationDeferred, categoryLogLabel, categorySlug, generatedCategorySlug, createLogger, existingCategoryClassification, getLogLevel, independentImportance, isSpamProtectedEmail, parseCategorySelection, RESERVED_TAG_NAMES, setLogLevel } from '@sarvinbox/core';
+import Database from 'better-sqlite3';
 
+import { createMigrationManager } from '../migrations';
+import { attachSharedContacts } from '../shared-contacts';
 import type {
   EmailAICategory,
   AICategoryCounts,
@@ -13,10 +16,11 @@ import type {
   DynamicCategoryCounts,
 } from '../sqlite-storage';
 
-import { hasBodyClause, notExcludedByTagsClause, notInExcludedFolderClause } from './agent-eligibility';
+import { automaticCategoryClause, bulkEligibleClause, hasBodyClause, notInExcludedFolderClause } from './agent-eligibility';
 import { BaseRepository, type DatabaseAccessor } from './base-repository';
 import { addTag, removeTag, parseTags, hasTag } from './email-repository';
-import { conversationFoldersIn, threadMetaSharedSql } from './thread-sql';
+import { hasTagClause } from './tag-membership';
+import { conversationFoldersIn, listDateSql, notSnoozedSql, ownFoldersExclusion, threadMetaSharedSql } from './thread-sql';
 const logger = createLogger('ai-repository');
 
 type SpamFolderRecord = { id: string; path: string; specialUse: string | null };
@@ -35,13 +39,6 @@ function categoryWriteIsBlocked(row: { tags?: string | null; folder_id?: string;
   return !!existingCategoryClassification(email) || automaticCategorizationDeferred(email);
 }
 
-// Same policy as the write-time helper, including cached pre-upgrade Gmail metadata.
-const automaticCategoryEligibilitySql = `manual_categories IS NULL AND gmail_categories_pending = 0
-  AND (server_categories IS NULL OR server_categories = '[]' OR (gmail_important IS NOT NULL AND NOT EXISTS (
-    SELECT 1 FROM json_each(CASE WHEN json_valid(server_categories) THEN server_categories ELSE '[]' END)
-    WHERE value NOT IN (${GMAIL_NON_AUTHORITATIVE_CATEGORY_SLUGS.map((slug) => `'${slug}'`).join(',')})
-  )))`;
-
 /**
  * Whether the AI's spam call may tag the row. Not when the user has said
  * "Not spam" — or trusts the sender, which stores the same verdict at ingest:
@@ -51,6 +48,31 @@ const automaticCategoryEligibilitySql = `manual_categories IS NULL AND gmail_cat
 export function aiMayTagSpam(isSpam: boolean, userVerdict: string | null | undefined): boolean {
   return isSpam && userVerdict !== 'ham';
 }
+
+/**
+ * The categories of a new, empty mailbox. Read from one built for the purpose: their
+ * texts live in schema.sql and in the migrations that changed them since, and a third
+ * copy of them here would fall behind.
+ */
+function originalCategoryDefinitions(read: (row: any) => CategoryDefinition): CategoryDefinition[] {
+  const db = new Database(':memory:');
+  // Building it runs every migration there is, each of which reports itself: some two hundred
+  // lines about a mailbox that does not exist. Nothing else runs until the level is back.
+  const level = getLogLevel();
+  if (level !== 'error') setLogLevel('warn');
+  try {
+    attachSharedContacts(db, '');
+    createMigrationManager(db).migrate();
+    return db.prepare('SELECT * FROM ai_category_definitions').all().map(read);
+  } finally {
+    setLogLevel(level);
+    db.close();
+  }
+}
+
+/** Mail that has any one of these tags. */
+const memberOf = (tags: readonly string[]): { sql: string; params: readonly string[] } =>
+  ({ sql: `(${tags.map(() => "instr(tags, '|' || ? || '|') > 0").join(' OR ')})`, params: tags });
 
 /**
  * Repository for AI-related operations — tags-based
@@ -72,9 +94,14 @@ export class AIRepository extends BaseRepository {
    * selector decides what the AI SPENDS A CALL ON. When the two lists drifted,
    * the AI categorised drafts and sent mail that these queries then filtered
    * straight back out — work paid for and never seen.
+   *
+   * What is shown also leaves out the account's own Trash, Spam and Drafts
+   * folders by their role, and mail that is snoozed: the lists and their counts
+   * take both from here.
    */
   private get excludeSpecialFolders(): string {
-    return `AND ${notInExcludedFolderClause().split(' AND ').join('\n      AND ')}`;
+    return `AND ${notInExcludedFolderClause().split(' AND ').join('\n      AND ')}
+      ${ownFoldersExclusion('tags', conversationFoldersIn(this.db))} AND ${notSnoozedSql()}`;
   }
 
   /** Small role snapshot per transaction, never an extra folder query per email in a batch. */
@@ -159,9 +186,12 @@ export class AIRepository extends BaseRepository {
       // connected account. Bulk + propagation categorization flow through here and
       // previously never set it, so those mails were only ever labeled if they
       // happened to fall in the legacy INBOX+recent NULL window — the coverage gap.
+      // Failure counts back to 0: a count on a finished email means it was closed without
+      // a verdict, and requeueGivenUpForAgent would send it to the AI again.
       const updateStmt = this.db.prepare(`
         UPDATE emails SET tags = ?, ai_reasoning = ?, ai_confidence = ?, ai_processed_at = ?,
-          agent_status = 'done', agent_at = ?, label_status = 'pending' WHERE id = ?
+          agent_status = 'done', agent_at = ?, label_status = 'pending',
+          ai_agent_failure_count = 0, ai_parse_failure_count = 0 WHERE id = ?
       `);
 
       const spamFolders = this.spamFolders();
@@ -341,7 +371,7 @@ export class AIRepository extends BaseRepository {
       .prepare(`
         SELECT ${this.emailSelect()} FROM emails
         WHERE ai_processed_at IS NULL
-          AND ${automaticCategoryEligibilitySql}
+          AND ${automaticCategoryClause()}
           AND ${hasBodyClause('', this.bodyLengthsReady())}
         ORDER BY date DESC LIMIT ?
       `)
@@ -422,11 +452,80 @@ export class AIRepository extends BaseRepository {
     );
   }
 
+  /**
+   * Add a category of the user's own. Never touches one that exists: with a name that is
+   * taken, or reads the same ("Needs response!"), it adds nothing and answers whose it is.
+   * An added one gets the last place and a tag that nothing else uses.
+   */
+  createCategoryDefinition(input: Pick<CategoryDefinition, 'name' | 'prompt'> & Partial<Pick<CategoryDefinition, 'description' | 'icon' | 'color'>>):
+    { created: CategoryDefinition } | { takenBy: string } {
+    return this.db.transaction(() => {
+      const name = input.name.normalize('NFC').trim();
+      const wanted = categorySlug(name);
+      const same = (text: string) => text.normalize('NFC').trim().toLowerCase();
+      const existing = this.getCategoryDefinitions();
+      const taken = existing.find((def) => same(def.name) === same(name) || (wanted !== '' && def.slug === wanted));
+      if (taken) return { takenBy: taken.name };
+      const slug = wanted && !this.tagIsUsed(wanted) ? wanted : generatedCategorySlug(name);
+      this.upsertCategoryDefinition({ ...input, slug, name, isSystem: false, isEnabled: true,
+        sortOrder: Math.max(0, ...existing.map((def) => def.sortOrder)) + 1 });
+      return { created: this.getCategoryDefinitions().find((def) => def.slug === slug)! };
+    })();
+  }
+
+  /** Whether a tag of this name says something else on a message: a flag, a folder, a label. */
+  private tagIsTheApps(tag: string): boolean {
+    return RESERVED_TAG_NAMES.includes(tag) || tag === 'uncategorized'
+      || !!this.db.prepare('SELECT 1 FROM folders WHERE path = ? UNION ALL SELECT 1 FROM labels WHERE name = ?').get(tag, tag);
+  }
+
+  /** The above, or mail that carries it (a deleted category of an older version left its tag behind). */
+  private tagIsUsed(tag: string): boolean {
+    return this.tagIsTheApps(tag) || this.mailCarries(tag);
+  }
+
+  private mailCarries(tag: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM email_tags WHERE tag = ? LIMIT 1').get(tag);
+  }
+
+  /** Delete a category of the user's own and take it off all mail; a built-in one stays. */
   deleteCategoryDefinition(slug: string): boolean {
-    const result = this.db.prepare(
-      'DELETE FROM ai_category_definitions WHERE slug = ? AND is_system = 0'
-    ).run(slug);
-    return result.changes > 0;
+    return this.db.transaction(() => {
+      const deleted = this.db.prepare('DELETE FROM ai_category_definitions WHERE slug = ? AND is_system = 0').run(slug).changes > 0;
+      // An older version let a category be called "Read" or like a folder: that tag is not
+      // the category's to take away.
+      if (deleted && !this.tagIsTheApps(slug) && this.mailCarries(slug)) this.removeCategoryFromMail(slug);
+      return deleted;
+    })();
+  }
+
+  private removeCategoryFromMail(slug: string): void {
+    const tag = `|${slug}|`;
+    // `|a|x|b|` becomes `|a|b|`; a string that held nothing else becomes the empty `||`.
+    const without = (column: string) => `CASE WHEN ${column} = @tag THEN '||' ELSE replace(${column}, @tag, '|') END`;
+    this.db.prepare(`
+      UPDATE emails SET
+        tags = ${without('tags')},
+        ai_categories = ${without('ai_categories')},
+        manual_categories = CASE WHEN json_valid(manual_categories)
+          THEN (SELECT json_group_array(value) FROM json_each(manual_categories) WHERE value <> @slug)
+          ELSE manual_categories END
+      WHERE ${hasTagClause().replace('?', '@slug')}
+    `).run({ slug, tag });
+  }
+
+  /**
+   * Put a built-in category's name, description, instructions and look back as this
+   * version ships them. Whether it is switched on is the user's choice and stays. Null for
+   * a category that is not built in.
+   */
+  restoreCategoryDefinition(slug: string): CategoryDefinition | null {
+    const current = this.getCategoryDefinitions().find((def) => def.slug === slug);
+    if (!current?.isSystem) return null;
+    const original = originalCategoryDefinitions((row) => this.rowToCategoryDefinition(row)).find((def) => def.slug === slug);
+    if (!original) return null;
+    this.upsertCategoryDefinition({ ...original, isEnabled: current.isEnabled });
+    return { ...original, isEnabled: current.isEnabled };
   }
 
   toggleCategoryDefinition(slug: string, enabled: boolean): void {
@@ -438,10 +537,11 @@ export class AIRepository extends BaseRepository {
   /**
    * Get category mail with LIMIT/OFFSET measured in conversations. Only matching
    * members are hydrated, so other folders or categories cannot leak into a tab.
+   * `orTags`: mail with one of these is a member too (a label's folders on the server).
    */
   async getEmailsByDynamicCategory(
     categorySlug: string,
-    options: { limit?: number; offset?: number; folderId?: string } = {}
+    options: { limit?: number; offset?: number; folderId?: string; orTags?: readonly string[] } = {}
   ): Promise<EmailRecord[]> {
     const limit = options.limit || 50;
     const offset = options.offset || 0;
@@ -472,7 +572,8 @@ export class AIRepository extends BaseRepository {
           ${folderCondition}`, params, limit, offset);
     }
 
-    const params: any[] = [categorySlug];
+    const member = memberOf([categorySlug, ...(options.orTags ?? [])]);
+    const params: any[] = [...member.params];
     let folderCondition = '';
 
     if (options.folderId) {
@@ -482,7 +583,7 @@ export class AIRepository extends BaseRepository {
       params.push(folder.path);
     }
 
-    return this.pageCategoryThreads(`instr(tags, '|' || ? || '|') > 0
+    return this.pageCategoryThreads(`${member.sql}
         ${this.excludeSpecialFolders}
         ${folderCondition}`, params, limit, offset);
   }
@@ -499,7 +600,7 @@ export class AIRepository extends BaseRepository {
     const threadMeta = threadMetaSharedSql(conversationFoldersIn(this.db));
     const rows = this.db.prepare(`
       WITH matching AS (
-        SELECT id, COALESCE(NULLIF(thread_id, ''), id) AS conversation_id, date
+        SELECT id, COALESCE(NULLIF(thread_id, ''), id) AS conversation_id, ${listDateSql('emails')} AS date
         FROM emails WHERE ${where}
       ), page AS (
         SELECT conversation_id, MAX(date) AS latest_date
@@ -515,6 +616,16 @@ export class AIRepository extends BaseRepository {
     return rows.map(row => this.rowToEmailRecord(row));
   }
 
+  /** How many conversations {@link getEmailsByDynamicCategory} pages through for a label or a category: the same mail, counted. */
+  countEmailsByDynamicCategory(slug: string, orTags: readonly string[] = []): number {
+    const member = memberOf([slug, ...orTags]);
+    const row = this.db.prepare(`
+      SELECT COUNT(DISTINCT COALESCE(NULLIF(thread_id, ''), id)) AS count
+      FROM emails WHERE ${member.sql} ${this.excludeSpecialFolders}
+    `).get(...member.params) as { count: number };
+    return row.count;
+  }
+
   /**
    * Per-category conversation counts. TWO deliberately
    * different numbers share this one query, selected by `mode`:
@@ -528,52 +639,47 @@ export class AIRepository extends BaseRepository {
    * INTENTIONALLY distinct — do not "reconcile" them.
    */
   getDynamicCategoryCounts(folderId?: string, mode: 'unread' | 'total' = 'unread'): DynamicCategoryCounts {
-    const allCats = this.db.prepare('SELECT slug FROM ai_category_definitions WHERE is_enabled = 1').all() as { slug: string }[];
-    const counts: DynamicCategoryCounts = {};
-    const unreadClause = mode === 'unread' ? "AND instr(tags, '|read|') = 0" : '';
+    const definitions = this.db.prepare('SELECT slug, is_enabled FROM ai_category_definitions').all() as { slug: string; is_enabled: number }[];
+    const counts: DynamicCategoryCounts = { uncategorized: 0 };
+    for (const { slug, is_enabled } of definitions) if (is_enabled === 1) counts[slug] = 0;
 
+    const params: Record<string, string> = {};
     let folderCondition = '';
-    const folderParams: any[] = [];
     if (folderId) {
-      const folder = this.db.prepare('SELECT path FROM folders WHERE id = ?').get(folderId) as any;
-      if (!folder) return Object.fromEntries([...allCats.map(cat => [cat.slug, 0]), ['uncategorized', 0]]);
-      folderCondition = `AND instr(tags, '|' || ? || '|') > 0`;
-      folderParams.push(folder.path);
+      const folder = this.db.prepare('SELECT path FROM folders WHERE id = ?').get(folderId) as { path: string } | undefined;
+      if (!folder) return counts;
+      folderCondition = 'AND instr(tags, @folder) > 0';
+      params.folder = `|${folder.path}|`;
     }
 
-    // The same conversation key as the page query keeps replies from inflating
-    // either the badge or the pagination denominator. Unthreaded mail stands alone.
-    for (const cat of allCats) {
-      const row = this.db.prepare(`
-        SELECT COUNT(DISTINCT COALESCE(NULLIF(thread_id, ''), id)) as count FROM emails
-        WHERE instr(tags, '|' || ? || '|') > 0
-          ${unreadClause}
-          ${this.excludeSpecialFolders}
-          ${folderCondition}
-      `).get(cat.slug, ...folderParams) as { count: number };
-      counts[cat.slug] = row.count;
-    }
-
-    // Uncategorized — exclude EVERY defined category slug (enabled or not), matching
+    // ONE pass over the mailbox for all pills: a pass per category, every 30
+    // seconds, was a visible hitch on a large mailbox. The same conversation key
+    // as the page query keeps replies from inflating either the badge or the
+    // pagination denominator. Unthreaded mail stands alone.
+    const conversation = "COALESCE(NULLIF(thread_id, ''), id)";
+    const inCategory = (index: number) => `instr(tags, @slug${index}) > 0`;
+    const columns: string[] = [];
+    definitions.forEach(({ slug, is_enabled }, index) => {
+      params[`slug${index}`] = `|${slug}|`;
+      if (is_enabled === 1) columns.push(`COUNT(DISTINCT CASE WHEN ${inCategory(index)} THEN ${conversation} END) AS c${index}`);
+    });
+    // Uncategorized excludes EVERY defined category slug (enabled or not), matching
     // getEmailsByDynamicCategory's uncategorized list exactly (it queries all
     // definitions). Using only enabled slugs would count a disabled category's mail
     // as uncategorized in the chip but not in the list.
-    const allDefsForExclude = this.db.prepare('SELECT slug FROM ai_category_definitions').all() as { slug: string }[];
-    const excludeConditions = allDefsForExclude
-      .map(() => `AND instr(tags, '|' || ? || '|') = 0`)
-      .join('\n      ');
-    const excludeParams = allDefsForExclude.map(c => c.slug);
+    const categorized = ["instr(tags, '|spam|') > 0", ...definitions.map((_, index) => inCategory(index))].join(' OR ');
+    columns.push(`COUNT(DISTINCT CASE WHEN NOT (${categorized}) THEN ${conversation} END) AS uncategorized`);
 
-    const uncategorized = this.db.prepare(`
-      SELECT COUNT(DISTINCT COALESCE(NULLIF(thread_id, ''), id)) as count FROM emails
-      WHERE instr(tags, '|spam|') = 0
-        ${unreadClause}
+    const row = this.db.prepare(`
+      SELECT ${columns.join(',\n        ')}
+      FROM emails
+      WHERE 1 = 1
+        ${mode === 'unread' ? "AND instr(tags, '|read|') = 0" : ''}
         ${this.excludeSpecialFolders}
-        ${excludeConditions}
         ${folderCondition}
-    `).get(...excludeParams, ...folderParams) as { count: number };
-    counts['uncategorized'] = uncategorized?.count || 0;
-
+    `).get(params) as Record<string, number>;
+    definitions.forEach(({ slug, is_enabled }, index) => { if (is_enabled === 1) counts[slug] = row[`c${index}`]; });
+    counts.uncategorized = row.uncategorized;
     return counts;
   }
 
@@ -771,11 +877,7 @@ export class AIRepository extends BaseRepository {
     const row = this.db
       .prepare(`
         SELECT COUNT(*) as count FROM emails
-        WHERE ai_processed_at IS NULL
-          AND ${automaticCategoryEligibilitySql}
-          -- Cheap tag test first, body test last — see agent-eligibility.ts.
-          AND ${notExcludedByTagsClause()}
-          AND ${hasBodyClause('', this.bodyLengthsReady())}
+        WHERE ${bulkEligibleClause('', { bodyLengthsReady: this.bodyLengthsReady(), folders: conversationFoldersIn(this.db) })}
       `)
       .get() as { count: number };
     return row.count;
@@ -846,7 +948,9 @@ export class AIRepository extends BaseRepository {
   /**
    * Increment the per-email ATTEMPTED-categorization failure counter and return
    * the new value. Counts only passes where the call was actually made and
-   * threw — never a pass that was skipped because AI was off or not ready yet.
+   * threw — never a pass that was skipped because AI was off or not ready yet
+   * (mail closed because there is no provider at all gets one, as the mark that
+   * brings it back once there is: requeueGivenUpForAgent).
    * That distinction is the whole point: a skip is a global state with its own
    * banner and must not burn an individual email's retry budget, whereas a call
    * that keeps throwing on the same message is a defect in that message.
@@ -908,13 +1012,7 @@ export class AIRepository extends BaseRepository {
     // which let legacy code paths sneak read emails through the pipeline.)
     const rows = this.db.prepare(`
       SELECT ${this.emailSelect()} FROM emails
-      WHERE ai_processed_at IS NULL
-        AND ${automaticCategoryEligibilitySql}
-        -- Tag test BEFORE the body test: the tags column is header-only, the
-        -- body test reads the inline body. Term order is a performance
-        -- contract, not style — see agent-eligibility.ts.
-        AND ${notExcludedByTagsClause()}
-        AND ${hasBodyClause('', this.bodyLengthsReady())}
+      WHERE ${bulkEligibleClause('', { bodyLengthsReady: this.bodyLengthsReady(), folders: conversationFoldersIn(this.db) })}
       ORDER BY date DESC LIMIT ?
     `).all(limit) as any[];
     return rows.map(row => this.rowToEmailRecord(row));

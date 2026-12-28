@@ -18,6 +18,9 @@
 //                  and MOVE (leaves Inbox) or COPY (keeps Inbox, but a real
 //                  duplicate) — the user picks the trade-off via a setting.
 //
+// B and C create a category's mailbox with the first mail filed into it, never
+// up front, so nothing of ours appears on a server that has no use for it.
+//
 // So the `Sarv Inbox/` prefix is sent to EVERY host except our own. On a
 // third-party server nobody is going to create our categories for us, and the
 // prefix is what keeps the labels we do create from passing as the user's own
@@ -30,7 +33,7 @@
 // the caller additionally guards re-runs with a local "mirrored" marker.
 import { IMAPError, type IIMAPClient } from '../types/imap';
 import { mapGmailLabels } from '../utils/gmail-labels';
-import { categoryLogLabel, folderLogLabel } from '../utils/log-labels';
+import { folderLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
 import { detectProvider } from '../utils/provider';
 import { trimChars } from '../utils/trim-chars';
@@ -38,6 +41,9 @@ import { trimChars } from '../utils/trim-chars';
 import { withFolderSelected } from './with-folder';
 
 export type FolderLabelMode = 'copy' | 'move';
+
+/** `none`: on a server with folders the category stays in the app. Marks on the message itself (Gmail, our own server) are still set. */
+export type CategoryFiling = FolderLabelMode | 'none';
 
 export interface CategoryLabel {
   /** Keyword-safe identifier, e.g. `finance`, `needs_response`. */
@@ -97,7 +103,7 @@ export function folderPathForCategory(cat: CategoryLabel, delimiter: string): st
  * connection blip — means "leave it alone", never "it was empty". Returns true
  * only when a mailbox was actually deleted.
  */
-async function deleteIfEmpty(client: IIMAPClient, path: string): Promise<boolean> {
+export async function deleteIfEmpty(client: IIMAPClient, path: string): Promise<boolean> {
   if (!client.deleteMailbox) return false;
   try {
     const status = await client.getFolderStatus(path);
@@ -115,6 +121,65 @@ async function deleteIfEmpty(client: IIMAPClient, path: string): Promise<boolean
   }
 }
 
+/**
+ * The label mailboxes this connection is known to have, so filing a message
+ * sends its COPY or MOVE and not two CREATEs before it. Per client: a mailbox
+ * of one account says nothing about another's.
+ */
+const knownMailboxes = new WeakMap<IIMAPClient, Set<string>>();
+
+/** The label mailboxes were removed (or may have been): create them again when next needed. */
+export function forgetLabelMailboxes(client: IIMAPClient): void {
+  knownMailboxes.delete(client);
+}
+
+/** Create a mailbox the first time it is needed. Returns whether a CREATE was sent. */
+async function createOnce(client: IIMAPClient, path: string): Promise<boolean> {
+  const known = knownMailboxes.get(client) ?? new Set<string>();
+  if (known.has(path)) return false;
+  await client.createMailbox(path); // idempotent: "already exists" is success
+  knownMailboxes.set(client, known.add(path));
+  return true;
+}
+
+/**
+ * File messages into a category mailbox, creating it (and the parent it nests
+ * under) only now, when there is mail for it: nothing of ours appears on the
+ * user's server before that. A refused COPY/MOVE into a mailbox we had not just
+ * created may mean the user deleted it meanwhile: when the server's own list
+ * says so, it is created again and the command sent once more. The refusal alone
+ * does not say that nothing was filed. Without the MOVE command a move is a COPY
+ * and then a delete, and where only the delete was refused, a repeat files the
+ * mail twice.
+ */
+async function fileInto(client: IIMAPClient, dest: string, send: () => Promise<unknown>): Promise<void> {
+  const create = async (): Promise<boolean> => {
+    const parent = await createOnce(client, SARV_LABEL_PARENT);
+    return await createOnce(client, dest) || parent;
+  };
+  const justCreated = await create();
+  try {
+    await send();
+  } catch (error) {
+    const refused = error instanceof IMAPError && (error.code === 'COPY_FAILED' || error.code === 'MOVE_FAILED');
+    if (justCreated || !refused || !await isMissing(client, dest)) throw error;
+    forgetLabelMailboxes(client);
+    await create();
+    await send();
+  }
+}
+
+/** True only when the server's list has no such mailbox; a list we cannot get says nothing. */
+async function isMissing(client: IIMAPClient, path: string): Promise<boolean> {
+  try {
+    const listed = await client.listMailboxPaths?.();
+    // `endsWith`: a server that keeps every folder under INBOX lists it with that prefix.
+    return listed !== undefined && !listed.some((name) => name.endsWith(path));
+  } catch {
+    return false;
+  }
+}
+
 export interface LabelStrategy {
   readonly kind: 'keyword' | 'gmail' | 'folder';
   /** Apply the category to the given messages (in `folderPath`). */
@@ -122,15 +187,8 @@ export interface LabelStrategy {
   /** Remove the category from the given messages. Best-effort. */
   remove(folderPath: string, uids: number[], cat: CategoryLabel): Promise<void>;
   /**
-   * Register the label up front, without applying it to any message. For the
-   * folder/Gmail strategies this CREATEs the `Sarv Inbox/<Category>` mailbox.
-   * A no-op for the keyword strategy: there the keyword IS the label, so there
-   * is nothing to create — we flag the mail and the server renders it.
-   */
-  ensure(cat: CategoryLabel): Promise<void>;
-  /**
    * One-time cleanup of a label scheme we no longer use, for THIS category.
-   * Called from the provisioning pass only (never from `apply`), so it may cost
+   * Called from the on-connect pass only (never from `apply`), so it may cost
    * extra round-trips. Optional: a strategy with nothing to migrate omits it.
    */
   migrate?(cat: CategoryLabel): Promise<void>;
@@ -187,15 +245,11 @@ class KeywordStrategy implements LabelStrategy {
     await withFolderSelected(this.client, folderPath, () =>
       this.client.removeFlags(uids, [keywordForCategory(cat)]));
   }
-  async ensure(_cat: CategoryLabel): Promise<void> {
-    // Nothing to provision: the keyword IS the label. Creating a mailbox to
-    // "register" it only adds a folder the user then has to look at.
-  }
   /**
    * Undo the interim nested scheme on our own host: drop `Sarv Inbox/<Category>`
    * and, once the last one is gone, the now-childless `Sarv Inbox` parent.
    *
-   * Runs from the provisioning pass only — NOT from `apply()` — so tagging a
+   * Runs from the on-connect pass only — NOT from `apply()` — so tagging a
    * message stays a single STORE and never pays for a one-time cleanup.
    */
   async migrate(cat: CategoryLabel): Promise<void> {
@@ -263,13 +317,11 @@ class GmailLabelStrategy implements LabelStrategy {
     const existing = await this.labels(folderPath, uids);
     const needed = uids.filter((uid) => !existing.find((row) => row.uid === uid)?.labels?.some((label) => this.matches(label, cat)));
     if (!needed.length) return;
-    // Create the PARENT label first so Gmail nests the children under it
+    // The PARENT label comes first so Gmail nests the children under it
     // (`Sarv Inbox` ▸ `Meetings`) instead of showing flat `Sarv Inbox/Meetings`.
-    await this.client.createMailbox(SARV_LABEL_PARENT);
     const label = await this.path(cat);
-    await this.client.createMailbox(label); // idempotent
-    await withFolderSelected(this.client, folderPath, () =>
-      this.client.copyMessages(needed, label)); // Gmail: adds the label, keeps INBOX, no duplicate
+    await fileInto(this.client, label, () => withFolderSelected(this.client, folderPath, () =>
+      this.client.copyMessages(needed, label))); // Gmail: adds the label, keeps INBOX, no duplicate
     for (const row of existing) if (needed.includes(row.uid)) row.labels = [...(row.labels ?? []), label];
   }
   async remove(folderPath: string, uids: number[], cat: CategoryLabel): Promise<void> {
@@ -288,11 +340,6 @@ class GmailLabelStrategy implements LabelStrategy {
       }
     });
   }
-  async ensure(cat: CategoryLabel): Promise<void> {
-    if (cat.slug === 'important') return;
-    await this.client.createMailbox(SARV_LABEL_PARENT);
-    await this.client.createMailbox(await this.path(cat));
-  }
   async rename(oldCat: CategoryLabel, newCat: CategoryLabel): Promise<void> {
     if (oldCat.slug === 'important' || newCat.slug === 'important') return;
     if (!this.client.renameMailbox) return;
@@ -304,36 +351,26 @@ class GmailLabelStrategy implements LabelStrategy {
 class FolderStrategy implements LabelStrategy {
   readonly kind = 'folder' as const;
   private delimiter?: string;
-  constructor(private client: IIMAPClient, private mode: FolderLabelMode) {}
+  constructor(private client: IIMAPClient, private mode: CategoryFiling) {}
   private async path(cat: CategoryLabel): Promise<string> {
     if (this.delimiter === undefined) this.delimiter = (await this.client.getHierarchyDelimiter?.()) ?? '/';
     return folderPathForCategory(cat, this.delimiter);
   }
   async apply(folderPath: string, uids: number[], cat: CategoryLabel): Promise<void> {
     if (cat.slug === 'important') return applyNativeImportance(this.client, folderPath, uids, true);
-    await this.client.createMailbox(SARV_LABEL_PARENT); // parent so it nests
+    if (this.mode === 'none') return;
     const dest = await this.path(cat);
-    await this.client.createMailbox(dest);
-    await withFolderSelected(this.client, folderPath, async () => {
+    await fileInto(this.client, dest, () => withFolderSelected(this.client, folderPath, async () => {
       if (this.mode === 'move') {
         await this.client.moveMessages(uids, dest); // leaves the inbox, no duplicate
       } else {
         await this.client.copyMessages(uids, dest); // keeps the inbox, but a real duplicate
       }
-    });
+    }));
   }
   async remove(_folderPath: string, _uids: number[], _cat: CategoryLabel): Promise<void> {
     if (_cat.slug === 'important') return applyNativeImportance(this.client, _folderPath, _uids, false);
     logger.debug('[LabelStrategy] folder remove is a no-op in v1');
-  }
-  async ensure(cat: CategoryLabel): Promise<void> {
-    if (cat.slug === 'important') return;
-    const dest = await this.path(cat);
-    // Provisioning path (once per category per account per session) — log the
-    // exact CREATE commands we send so the Sarv/IMAP label setup is visible.
-    logger.info(`[LabelStrategy] Sarv IMAP ensure — CREATE "${SARV_LABEL_PARENT}"; CREATE "${folderLogLabel(dest)}" (category ${categoryLogLabel(cat.slug, false)})`);
-    await this.client.createMailbox(SARV_LABEL_PARENT);
-    await this.client.createMailbox(dest);
   }
   async rename(oldCat: CategoryLabel, newCat: CategoryLabel): Promise<void> {
     if (oldCat.slug === 'important' || newCat.slug === 'important') return;
@@ -357,7 +394,7 @@ class FolderStrategy implements LabelStrategy {
 export async function resolveLabelStrategy(
   client: IIMAPClient,
   host: string,
-  folderMode: FolderLabelMode,
+  folderMode: CategoryFiling,
 ): Promise<LabelStrategy> {
   const provider = detectProvider(host);
   if (provider === 'gmail' || client.supportsGmailLabels?.()) {

@@ -1,45 +1,43 @@
 import type { SendFollowUpRequest } from '@sarvinbox/core';
+import { mailTextPart } from '@sarvinbox/core/html-text';
 import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
-import {
-  MoreHorizontal,
-  X,
-  Minimize2,
-  Forward,
-  Paperclip
-} from 'lucide-react';
-import prettyBytes from 'pretty-bytes';
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { Forward } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
 
+import { useAnswersEncrypted } from '../hooks/useAnswersEncrypted';
 import { useCloseComposePrompt } from '../hooks/useCloseComposePrompt';
+import { useComposerInstance } from '../hooks/useComposerInstance';
+import { useComposerKeys } from '../hooks/useComposerKeys';
 import { useDraftAutosave } from '../hooks/useDraftAutosave';
 import { useForwardAttachments } from '../hooks/useForwardAttachments';
 import { useInlineSendingAccount } from '../hooks/useInlineSendingAccount';
 import { usePgpCompose } from '../hooks/usePgpCompose';
+import { useQuotedOriginal } from '../hooks/useQuotedOriginal';
 import { getDefaultProvider, PolishContext } from '../services/ai-service';
 import { useEmailStore } from '../store/email-store';
-import { checkAttachmentBeforeSend } from '../utils/attachment-reminder';
 import { recheckDraftCalendarAvailability } from '../utils/calendar-draft';
-import { mergeRecipientEmails } from '../utils/compose-recipients';
 import { assembleOutgoingHtml, convertToEmailHtml } from '../utils/email-html';
 import { buildForwardQuoteHtml, composeForwardDraft, forwardSubject, type ForwardSource } from '../utils/forward-quote';
+import { askBeforeSend } from '../utils/send-check';
 import { reportSendFailure } from '../utils/send-failure';
 
 import { CalendarDraftBanner } from './assistant/CalendarDraftBanner';
+import { ComposerAttachments } from './ComposerAttachments';
 import { ComposeToolbar } from './ComposeToolbar';
-import { EmailInput } from './EmailInput';
+import { useDiscardPrompt } from './DiscardConfirm';
 import { ForwardAttachmentStatus } from './ForwardAttachmentStatus';
 import { FromAccountBar } from './FromAccountBar';
+import { InlineComposerFrame } from './InlineComposerFrame';
+import { PgpSendWait, useMinimizedSendWait } from './PgpSendWait';
 import { PgpSendUnlockPrompt } from './PgpUnlockPrompt';
 import { PolishModal } from './PolishModal';
+import { QuotedOriginalNotice } from './QuotedOriginalNotice';
+import { QuotedOriginalToggle } from './QuotedOriginalPreview';
+import { RecipientRow } from './RecipientRow';
 import { RichTextEditor } from './RichTextEditor';
-import { SandboxedEmailBody } from './SandboxedEmailBody';
 import { SelectionPolishMenu } from './SelectionPolishMenu';
+import { SignaturePreview } from './SignaturePreview';
 import { useCompose, AttachmentFile } from './useCompose';
-
-
-function formatFileSize(bytes: number): string {
-  return prettyBytes(bytes);
-}
 
 interface InlineForwardProps {
   forwardEmail: ForwardSource;
@@ -48,7 +46,12 @@ interface InlineForwardProps {
   embedded?: boolean;
 }
 
-export function InlineForward({ forwardEmail, draft, onClose, embedded = false }: InlineForwardProps) {
+/** One instance per message it answers and per draft handed to it (useComposerInstance). */
+export function InlineForward(props: InlineForwardProps) {
+  return <InlineForwardComposer key={useComposerInstance(props.forwardEmail.id, props.draft)} {...props} />;
+}
+
+function InlineForwardComposer({ forwardEmail, draft, onClose, embedded = false }: InlineForwardProps) {
   const {
     to, setTo, pendingTo, setPendingTo,
     htmlBody,
@@ -63,49 +66,71 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
     handleSelectionContextMenu,
     polishSelection,
     handleEditorChange,
+    recipients,
+    sendProblem,
+    showSendProblem,
+    readyToSend,
     handleAttach,
-    focusEditor,
+    attachPictures,
+    attachNotice,
+    removeAttachment,
     getSignature,
     sendEmail
   } = useCompose({
-    initialDraft: draft
+    initialDraft: draft,
+    isForward: true,
   });
 
   // Send (and draft) from the account the mail was received in, not whichever
   // account happens to be active — the All Inboxes forward went out from the
   // wrong mailbox. The From bar says so when that isn't the active account.
-  const { accountId: forwardAccountId, fromAccount, accounts, sendingEmail } = useInlineSendingAccount(forwardEmail);
+  const { accountId: forwardAccountId, fromAccount, accounts, activeAccountId, sendingEmail } = useInlineSendingAccount(forwardEmail);
+  const sendingAccount = accounts.find((account) => account.id === (forwardAccountId ?? activeAccountId));
 
-  const [showQuoted, setShowQuoted] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
 
   const hasAIProvider = !!getDefaultProvider();
 
+  // The message passed on, opened first when it is encrypted: its row holds only a placeholder.
+  const source = useMemo(() => ({ ...forwardEmail, accountId: forwardAccountId }), [forwardEmail, forwardAccountId]);
+  const quoted = useQuotedOriginal(source);
+  const quotedHtml = useMemo(() => (quoted.message ? buildForwardQuoteHtml(quoted.message) : ''), [quoted.message]);
   const forwardAttachments = useForwardAttachments({
-    source: { ...forwardEmail, accountId: forwardAccountId },
+    source,
     restoredDraft: !!draft,
+    opening: quoted.attempt,
     setAttachments,
   });
+  // A forward without the message it passes on says nothing.
+  const blocked = forwardAttachments.blocked || quoted.status !== 'ready';
 
   const subject = forwardSubject(forwardEmail.subject);
 
   // OpenPGP over the same recipient list the send uses. Forwarding encrypted mail stays encrypted by default.
-  const pgp = usePgpCompose(sendingEmail, mergeRecipientEmails(to, pendingTo), forwardEmail.pgpStatus === 'encrypted', draft?.pgpUnlock);
+  const answersEncrypted = useAnswersEncrypted(forwardEmail);
+  const pgp = usePgpCompose(sendingEmail, recipients.to, answersEncrypted || draft?.pgpEncrypted === true, draft?.pgpChoice ?? draft?.pgpUnlock);
+  // The words of an encrypted message, about to go on in the clear without the user having said so.
+  const exposesEncrypted = quoted.encrypted && !pgp.state.encrypt && !pgp.plainChosen;
+  const minimizedSendWait = useMinimizedSendWait(pgp.waiting, () => setIsMinimized(false));
   // Reopened after main refused the send for a locked signing key: ask for the passphrase.
   const [unlockPrompt, setUnlockPrompt] = useState(() => !!draft?.pgpUnlock);
+
+  // Armed by the toolbar bell; recorded by the main process once the send succeeds.
+  const [followUp, setFollowUp] = useState<SendFollowUpRequest | null>(draft?.followUp ?? null);
 
   // Auto-save the forward as a draft. It is a STANDALONE draft (no threadId /
   // inReplyTo): kept in the original's thread, the thread view would reopen it
   // as a reply and send it to the original sender. Its body carries the
   // forwarded message under the note, so reopened from Drafts it is complete.
-  const { markDiscarded, closeAction } = useDraftAutosave({
+  const { composeId, markDiscarded, markSent, closeAction, saveChosen } = useDraftAutosave({
+    composeId: draft?.composeId,
     to,
     subject,
     subjectPrefilled: true,
     body: plainBody,
     htmlBody,
     calendarAvailability: draft?.calendarAvailability,
-    composeForSave: (note) => composeForwardDraft(forwardEmail, note),
+    composeForSave: async (note) => composeForwardDraft(await quoted.whole(), note),
     attachments,
     // A fresh forward's files are the original's, loaded for the user; a
     // restored forward's are the ones they chose to send.
@@ -115,6 +140,9 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
     initialDraftUnsaved: draft?.unsaved,
     accountId: forwardAccountId,
     encrypt: pgp.state.encrypt,
+    // Its draft holds the forwarded text: no readable copy of an encrypted one.
+    meantEncrypted: pgp.state.meantEncrypted || exposesEncrypted,
+    unsent: { mode: 'forward', inline: true, sourceEmailId: forwardEmail.id, pgpChoice: pgp.choice, followUp: followUp ?? undefined, pendingTo },
   });
 
   // Throw the forward away: stop the autosave, drop any draft it wrote from
@@ -125,60 +153,47 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
     onClose();
   };
 
+  const { requestDiscard, closeDiscardPrompt, discardPrompt } = useDiscardPrompt({
+    hasWork: () => closeAction() !== 'discard',
+    onDiscard: handleDiscard,
+  });
+
   // X / Escape: ask whether to keep the forward in Drafts or discard it.
   // Saving is just closing — the autosave's unmount save writes the draft.
   const { requestClose, isAsking, closePromptDialog } = useCloseComposePrompt({
     closeAction,
+    saveChosen,
     onSave: () => { if (!forwardAttachments.blocked) onClose(); },
     onDiscard: handleDiscard,
   });
-
-  // Focus editor on mount
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      focusEditor('#inline-forward-compose');
-    }, 100);
-    return () => clearTimeout(timer);
-  }, []);
 
   // Signature is kept OUT of the TipTap editor (its schema flattens tables/flex)
   // — captured once and appended verbatim on send + shown in the preview below.
   const signatureHtml = useMemo(() => getSignature('reply', forwardAccountId), [forwardAccountId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Armed by the toolbar bell; recorded by the main process once the send succeeds.
-  const [followUp, setFollowUp] = useState<SendFollowUpRequest | null>(null);
-
   const handleSend = async () => {
-    if (sending || forwardAttachments.blocked) return;
+    if (sending || blocked || !readyToSend(focusField)) return;
     // Encryption was asked for but nothing can carry it now (an address with
     // no key, defaults not loaded): never let it go out in the clear.
     if (pgp.state.downgrade) {
-      reportSendFailure(new Error(PGP_FAILURE_MESSAGE));
+      reportSendFailure(new Error(PGP_FAILURE_MESSAGE), composeId);
       return;
     }
-    const finalTo = mergeRecipientEmails(to, pendingTo);
+    const finalTo = recipients.to;
 
-    if (finalTo.length === 0) return;
-
-    const goAhead = await checkAttachmentBeforeSend({
-      subject,
-      body: plainBody,
-      attachmentCount: attachments.length,
-      subjectIsOwn: false,
-    });
+    const goAhead = await askBeforeSend({ subject, body: plainBody, attachments, subjectIsOwn: false, exposesEncrypted });
     if (!goAhead) return;
 
     setSending(true);
     try {
       await recheckDraftCalendarAvailability(draft?.calendarAvailability, plainBody);
-      const quotedHtml = buildForwardQuoteHtml(forwardEmail);
       const emailFriendlyBody = convertToEmailHtml(htmlBody);
       const fullHtml = assembleOutgoingHtml(emailFriendlyBody, signatureHtml, quotedHtml);
 
       // Stop the autosave (and the unmount save) — the mail is being sent, not
       // drafted. Any draft it already wrote is removed once the send commits
       // (draftCleanup), never before, so the mail is never only in memory.
-      const ownedDraftId = markDiscarded() ?? draft?.draftMessageId;
+      const ownedDraftId = markSent() ?? draft?.draftMessageId;
 
       // Close immediately for responsive UX — sendingStatus in store shows feedback
       onClose();
@@ -186,14 +201,15 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
       await sendEmail({
         to: finalTo,
         subject,
-        body: plainBody,
+        body: mailTextPart(fullHtml),
         htmlBody: fullHtml,
         inReplyTo: forwardEmail.id,
+        kind: 'forward',
         followUp: followUp ?? undefined,
         pgp: pgp.state.request,
         attachments: attachments.map((a: AttachmentFile) => ({ ...a, filename: a.filename || 'attachment' })) as any,
         accountId: forwardAccountId,
-        ...(ownedDraftId ? { draftCleanup: { messageId: ownedDraftId, accountId: forwardAccountId } } : {}),
+        draftCleanup: { messageId: ownedDraftId, composeId, accountId: forwardAccountId },
         draft: {
           to: finalTo.join(', '),
           cc: '',
@@ -202,50 +218,38 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
           replyToEmail: forwardEmail,
           mode: 'forward',
           calendarAvailability: draft?.calendarAvailability,
+          pgpChoice: pgp.choice,
+          followUp: followUp ?? undefined,
           isInline: true,
           draftMessageId: ownedDraftId,
+          composeId,
           accountId: forwardAccountId,
           unsaved: true,
         },
       });
     } catch (error) {
-      reportSendFailure(error);
+      reportSendFailure(error, composeId);
     } finally {
       setSending(false);
     }
   };
 
-  // Keyboard shortcuts
-  const handleSendRef = useRef(handleSend);
-  handleSendRef.current = handleSend;
-  const onCloseRef = useRef(requestClose);
-  onCloseRef.current = requestClose;
-  const isAskingRef = useRef(isAsking);
-  isAskingRef.current = isAsking;
+  // The keyboard of THIS composer, only while the cursor is inside it.
+  const { rootRef, send, focusField, focusEditor, focusEditorIfFree } = useComposerKeys({
+    minimized: isMinimized,
+    sending,
+    isAsking,
+    closeOverlay: showPolishModal ? () => setShowPolishModal(false) : closeDiscardPrompt,
+    beforeSend: () => !blocked && readyToSend(focusField) && pgp.settled(),
+    onSend: handleSend,
+    onClose: () => void requestClose(),
+  });
 
+  // The cursor stays in To, where the first thing to write is.
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // The close question owns the keyboard while it is up.
-      if (isAskingRef.current()) return;
-      const isMod = e.metaKey || e.ctrlKey;
-
-      if (isMod && e.key === 'Enter') {
-        e.preventDefault();
-        handleSendRef.current();
-        return;
-      }
-
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        void onCloseRef.current();
-        return;
-      }
-    };
-
-    // Use capture phase to ensure it runs before TipTap might intercept
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => document.removeEventListener('keydown', handleKeyDown, true);
-  }, []);
+    const timer = setTimeout(focusEditorIfFree, 100);
+    return () => clearTimeout(timer);
+  }, [focusEditorIfFree]);
 
   const getPolishContext = (polishType: 'full' | 'selection'): PolishContext => ({
     mode: 'forward',
@@ -253,6 +257,7 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
     subject: subject || undefined,
     recipient: to || undefined,
     fullBody: plainBody || undefined,
+    draftHtml: htmlBody,
     selectedText: polishType === 'selection' ? selectedText : undefined,
     emailTrail: forwardEmail.cleanBody || undefined,
   });
@@ -267,78 +272,32 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
     }
   };
 
-  if (isMinimized) {
-    return (
-      <div className="border border-border rounded-lg bg-card mt-4">
-        {closePromptDialog}
-        <button
-          onClick={() => setIsMinimized(false)}
-          className="w-full p-3 flex items-center justify-between hover:bg-accent/50 transition-colors"
-        >
-          <div className="flex items-center gap-2">
-            <Forward className="h-4 w-4 text-muted-foreground" />
-            <span className="text-sm text-muted-foreground">
-              Forward: {forwardEmail.subject}
-            </span>
-          </div>
-          <X className="h-4 w-4 text-muted-foreground hover:text-foreground" onClick={(e) => { e.stopPropagation(); void requestClose(); }} />
-        </button>
-      </div>
-    );
-  }
-
-  const containerClass = embedded
-    ? "bg-card overflow-hidden"
-    : "border border-border rounded-lg bg-card mt-4 overflow-hidden";
-
   return (
-    <div className={containerClass}>
-      {closePromptDialog}
-      {/* Header */}
-      <div className="flex items-center justify-between p-3 border-b border-border bg-muted/30">
+    <InlineComposerFrame
+      rootRef={rootRef}
+      embedded={embedded}
+      minimized={isMinimized}
+      icon={<Forward className="h-4 w-4" />}
+      barText={minimizedSendWait ?? `Forward: ${forwardEmail.subject}`}
+      title={(
         <div className="flex items-center gap-2 text-sm">
           <Forward className="h-4 w-4" />
           <span className="font-medium">Forward</span>
         </div>
-
-        <div className="flex items-center gap-1">
-          <button
-            onClick={() => setIsMinimized(true)}
-            className="p-1.5 hover:bg-accent rounded transition-colors"
-            title="Minimize"
-          >
-            <Minimize2 className="h-4 w-4 text-muted-foreground" />
-          </button>
-          <button
-            onClick={() => void requestClose()}
-            className="p-1.5 hover:bg-accent rounded transition-colors"
-            title="Close"
-          >
-            <X className="h-4 w-4 text-muted-foreground" />
-          </button>
-        </div>
-      </div>
-
+      )}
+      onMinimize={() => setIsMinimized(true)}
+      onExpand={() => { setIsMinimized(false); requestAnimationFrame(focusEditor); }}
+      onClose={() => void requestClose()}
+      questions={<>{closePromptDialog}{discardPrompt}</>}
+    >
       {/* From: which account this forward is sent AS (All Inboxes, when it
           isn't the active one). */}
-      {fromAccount && <FromAccountBar account={fromAccount} accounts={accounts} />}
+      {sendingAccount && <FromAccountBar account={sendingAccount} accounts={accounts} nameOnly={!fromAccount} />}
       {unlockPrompt && <PgpSendUnlockPrompt fromEmail={sendingEmail} onUnlocked={() => setUnlockPrompt(false)} />}
+      <PgpSendWait pgp={pgp} onKeepWaiting={focusEditor} />
+      <QuotedOriginalNotice quoted={quoted} forward />
 
-      {/* To field - always visible */}
-      <div className="flex items-center border-b border-border">
-        <label className="pl-3 pr-[10px] py-2 text-xs text-muted-foreground w-auto min-h-[44px] flex items-center">To</label>
-        <EmailInput
-          value={to}
-          onChange={setTo}
-          onPendingChange={setPendingTo}
-          placeholder="Recipients"
-          autoFocus
-          onTabOut={() => {
-            const editor = document.querySelector('#inline-forward-compose .ProseMirror, #inline-forward-compose [contenteditable="true"]') as HTMLElement;
-            if (editor) editor.focus();
-          }}
-        />
-      </div>
+      <RecipientRow field="to" value={to} onChange={setTo} onPendingChange={setPendingTo} autoFocus onTabOut={focusEditor} />
 
       <CalendarDraftBanner proposal={draft?.calendarAvailability} body={plainBody} />
       {/* Editor Area */}
@@ -346,81 +305,37 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
         <RichTextEditor
           content={htmlBody}
           onChange={handleEditorChange}
+          onPictures={(files) => { void attachPictures(files); }}
           placeholder="Add a message..."
           className="border-0 rounded-none"
         />
       </div>
 
-      {/* Signature preview — faithful render, not editable, so its layout survives. */}
-      {signatureHtml && (
-        <div className="border-t border-border">
-          <SandboxedEmailBody html={signatureHtml} className="px-3 py-2 text-sm" heightPadding={12} blockRemoteImages={false} />
-        </div>
-      )}
-
-      {/* Show quoted content toggle */}
-      <div className="px-3 py-2 border-t border-border">
-        <button
-          onClick={() => setShowQuoted(!showQuoted)}
-          className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
-        >
-          <MoreHorizontal className="h-4 w-4" />
-        </button>
-        {showQuoted && (
-          <div className="mt-2 p-3 bg-muted/30 rounded text-sm text-muted-foreground max-h-40 overflow-y-auto">
-            <div className="font-medium mb-1">
-              ---------- Forwarded Message ----------
-            </div>
-            <div className="text-xs mb-1">
-              <strong>From:</strong> {forwardEmail.fromName || forwardEmail.fromAddress}<br />
-              <strong>Date:</strong> {new Date(forwardEmail.date * 1000).toLocaleString()}<br />
-              <strong>Subject:</strong> {forwardEmail.subject}<br />
-              <strong>To:</strong> {forwardEmail.toAddress}
-            </div>
-            <div className="whitespace-pre-wrap border-l-2 border-muted pl-3">
-              {forwardEmail.cleanBody || '(no content)'}
-            </div>
-          </div>
-        )}
-      </div>
+      <SignaturePreview html={signatureHtml} />
+      {quoted.message && <QuotedOriginalToggle html={quotedHtml} original={quoted.message} />}
 
       {/* Footer with Send and actions */}
-      <ForwardAttachmentStatus {...forwardAttachments} onRetry={forwardAttachments.retry} />
+      {!quoted.encrypted && <ForwardAttachmentStatus {...forwardAttachments} onRetry={forwardAttachments.retry} />}
       <ComposeToolbar
         sending={sending}
-        sendBlocked={forwardAttachments.blocked}
+        sendBlocked={blocked || !!pgp.waiting}
         hasAIProvider={hasAIProvider}
         plainBody={plainBody}
-        hasRecipients={!!to.trim()}
-        isForward={true}
-        onSend={handleSend}
+        sendProblem={sendProblem}
+        showSendProblem={showSendProblem}
+        onSend={() => { void send(); }}
         onAttach={handleAttach}
         onPolish={() => {
           setPolishMode('full');
           setShowPolishModal(true);
         }}
-        onDiscard={handleDiscard}
+        onDiscard={requestDiscard}
         isInline={true}
         followUp={followUp}
-        onFollowUpChange={setFollowUp}
+        onFollowUpChange={(value) => { setFollowUp(value); focusEditor(); }}
         pgp={pgp}
       />
-
-      {/* Attachment list */}
-      {attachments.length > 0 && (
-        <div className="flex flex-wrap gap-2 px-3 py-2 border-t border-border">
-          {attachments.map((file, i) => (
-            <div key={i} className="flex items-center gap-1 px-2 py-1 bg-muted rounded text-xs">
-              <Paperclip className="h-3 w-3" />
-              <span className="max-w-[150px] truncate">{file.filename}</span>
-              <span className="text-muted-foreground">({formatFileSize(file.size)})</span>
-              <button onClick={() => setAttachments(prev => prev.filter((_, j) => j !== i))} className="ml-1 hover:text-destructive">
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <ComposerAttachments files={attachments} notice={attachNotice} onRemove={removeAttachment} />
 
       {/* Polish Modal */}
       {showPolishModal && (
@@ -441,6 +356,6 @@ export function InlineForward({ forwardEmail, draft, onClose, embedded = false }
           onPolish={polishSelection}
         />
       )}
-    </div>
+    </InlineComposerFrame>
   );
 }

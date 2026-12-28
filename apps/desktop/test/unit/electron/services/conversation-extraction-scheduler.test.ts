@@ -46,6 +46,8 @@ const ROWS_PER_SLOT = 10;
 
 const h = vi.hoisted(() => ({
   accounts: new Map<string, unknown>(),
+  /** AI Assist, main's own copy (agent-config-store `isBackgroundAIAllowed`). */
+  assistOn: true,
   window: null as { sent: Array<{ channel: string; payload: { refs: Array<{ accountId: string; threadId: string }> } }> } | null,
 }));
 
@@ -56,6 +58,8 @@ vi.mock('../../../../electron/shared', () => ({
       ? { webContents: { send: (channel: string, payload: unknown) => h.window!.sent.push({ channel, payload: payload as never }) } }
       : null,
 }));
+
+vi.mock('../../../../electron/services/agent-config-store', () => ({ isBackgroundAIAllowed: () => h.assistOn }));
 
 vi.mock('@sarvinbox/core', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -92,6 +96,8 @@ const reply = (threadId: string, over: Partial<Candidate> = {}): Candidate => ({
 const addAccount = (accountId: string, candidates: Candidate[], over: Partial<FakeAccount> = {}) => {
   const account: FakeAccount = { calls: [], candidates, throws: false, skipThrows: false, skipped: [], ...over };
   h.accounts.set(accountId, {
+    getEnabledFilterRules: async () => [], // the filters' part is in skip-ai-background.test.ts
+    firstMemberKeySync: () => null,
     listFirstSplitCandidates: (options: { scanLimit: number; accept?: (c: Candidate) => boolean }) => {
       account.calls.push(options as unknown as Record<string, unknown>);
       if (account.throws) throw new Error('database is locked');
@@ -129,7 +135,29 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-09-29T10:00:00Z'));
   h.accounts.clear();
+  h.assistOn = true;
   h.window = { sent: [] };
+});
+
+describe('the AI Assist switch', () => {
+  // Breaks: with AI Assist off the provider stays for the Inbox Agent, so "a provider is
+  // configured" alone must not start the background split on the user's mail; and
+  // switching AI Assist back on must not need a restart.
+  it('neither scans nor nominates while AI Assist is off, and starts when it is switched on', async () => {
+    const account = addAccount('acct-a', [reply('t1')]);
+    h.assistOn = false;
+    const svc = await load();
+    enable(svc);
+    svc.startConversationScheduler();
+    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS + 2 * INTERVAL_MS);
+    expect(account.calls).toEqual([]);
+    expect(sent()).toEqual([]);
+
+    h.assistOn = true;
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS);
+    expect(sent()).toHaveLength(1);
+    svc.stopConversationScheduler();
+  });
 });
 
 afterEach(() => { vi.useRealTimers(); });

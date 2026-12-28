@@ -28,6 +28,7 @@ import {
   qualifiesForCategorizedAutoLoad,
   refreshEmailedAddresses,
   rememberImagesAllowed,
+  canRememberSenderImages,
   rememberSenderImagesAllowed,
   REMOTE_IMAGE_MODES,
   remoteImageFactsOf,
@@ -641,15 +642,21 @@ describe('per-sender image allowlist', () => {
     expect(isSenderImagesAllowed('boss@x.com')).toBe(true);
   });
 
-  // Breaks: "Load images" on a forgery remembers the forged From. The allowlist
-  // outranks every guard (Spam, the auth check, the mode), so every later
-  // forgery of that address would load its tracking pixels, even in 'block'.
+  // Breaks: a forged From gets onto the allowed list, though the reader never
+  // had mail from that address — and the button offers to do it.
   it('never remembers the sender of mail in Spam or mail that failed authentication', () => {
     expect(rememberSenderImagesAllowed(message({ fromAddress: 'alerts@bank.test', tags: '|Junk|' }))).toBeNull();
     expect(rememberSenderImagesAllowed(message({ fromAddress: 'alerts@bank.test', authStatus: DMARC_FAIL }))).toBeNull();
     expect(rememberSenderImagesAllowed(null)).toBeNull();
     expect(api.emails.allowImagesForSender).not.toHaveBeenCalled();
     expect(isSenderImagesAllowed('alerts@bank.test')).toBe(false);
+
+    // Not offered where it would remember nothing: these, and mail with no usable sender.
+    for (const nobody of [{ tags: '|Junk|' }, { authStatus: DMARC_FAIL }, { fromAddress: null }, { fromAddress: 'undisclosed' }]) {
+      expect([nobody, canRememberSenderImages(message(nobody))]).toEqual([nobody, false]);
+    }
+    expect(canRememberSenderImages(null)).toBe(false);
+    expect(canRememberSenderImages(message())).toBe(true);
 
     expect(isSuspectSender(message({ tags: '|INBOX.Spam|' }))).toBe(true);
     expect(isSuspectSender(message())).toBe(false);
@@ -1054,7 +1061,7 @@ describe('shouldAutoLoadRemoteImages', () => {
 
   // An allowlisted sender is an explicit per-sender decision by the reader, so
   // it outranks the global mode — including 'block', which is the whole point
-  // of the "load images from this sender" affordance — and the spam guard.
+  // of the "load images from this sender" affordance.
   it('lets an allowlisted sender beat every mode', async () => {
     listsOf().allowed = ['boss@x.com'];
     await warmImageAllowedSenders();
@@ -1062,11 +1069,28 @@ describe('shouldAutoLoadRemoteImages', () => {
     for (const mode of REMOTE_IMAGE_MODES) {
       setMode(mode);
       expect(shouldAutoLoadRemoteImages(message({ fromAddress: 'The Boss <BOSS@X.com>' }))).toBe(true);
-      expect(shouldAutoLoadRemoteImages(message({ fromAddress: 'boss@x.com', tags: '|Spam|', authStatus: DMARC_FAIL }))).toBe(true);
     }
 
     setMode('block');
     expect(shouldAutoLoadRemoteImages(message({ fromAddress: 'stranger@x.com' }))).toBe(false);
+  });
+
+  // Changed deliberately: this used to load ("beats the spam guard" too).
+  // Breaks: a mail that only CLAIMS to be from an allowed sender or domain
+  // loads its tracking pixel, telling the forger who read it and when.
+  it('does not take an allowance as an answer for forged or Spam mail, by address or by domain', async () => {
+    for (const entry of ['boss@x.com', '@x.com']) {
+      clearImageAllowedCache();
+      listsOf().allowed = [entry];
+      await warmImageAllowedSenders();
+      for (const mode of REMOTE_IMAGE_MODES) {
+        setMode(mode);
+        for (const suspect of [{ authStatus: DMARC_FAIL }, { tags: '|Spam|' }]) {
+          expect([entry, mode, suspect, shouldAutoLoadRemoteImages(message({ fromAddress: 'boss@x.com', ...suspect }))])
+            .toEqual([entry, mode, suspect, mode === 'always']);
+        }
+      }
+    }
   });
 
   // A missing sender must not throw or accidentally match the allowlist — a

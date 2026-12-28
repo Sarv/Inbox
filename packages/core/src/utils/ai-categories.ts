@@ -95,3 +95,20 @@ export function labelDrainDecision(
   const categories = mirrorableCategories(raw, knownSlugs);
   return categories === null ? { action: 'retire' } : { action: 'mirror', categories };
 }
+
+/**
+ * Recorded beside the categories when the AI called an email spam. An opinion, so it
+ * is shown above the email and never becomes the `spam` tag, a category or a label:
+ * `mirrorableCategories` drops it like every name that is not a category.
+ */
+const AI_SPAM_OPINION = 'ai-spam-opinion';
+
+/** Encode a verdict that may include "this looks like spam". */
+export function encodeAiVerdict(slugs: readonly string[], looksLikeSpam: boolean): string {
+  return encodeAiCategories(looksLikeSpam ? [...slugs, AI_SPAM_OPINION] : slugs);
+}
+
+/** Whether the AI's stored verdict on this email was "this looks like spam". */
+export function aiThinksSpam(raw: string | null | undefined): boolean {
+  return decodeAiCategories(raw)?.includes(AI_SPAM_OPINION) ?? false;
+}

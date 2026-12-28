@@ -88,7 +88,7 @@ design points:
   AI categories are all encoded in a single pipe-delimited `tags` string
   (`|INBOX|read|important|`), queried with `instr(tags, '|tag|')`. Zero JOINs for
   the common list/section queries.
-- **FTS5** full-text search plus a vector store for semantic search.
+- **FTS5** full-text search. (`vector-storage.ts` is scaffolding: no feature uses it.)
 - **Migrations** run on `initialize()`; the schema is versioned.
 
 `storage-mobile` implements the same contract on op-sqlite for a future mobile

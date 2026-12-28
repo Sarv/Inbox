@@ -139,6 +139,35 @@ describe('markAsRead still records a manual unread', () => {
   });
 });
 
+describe('markAsRead says whether the mark was stored', () => {
+  // Breaks: the reader cannot tell a mark that failed from one that another
+  // device took away again, and either marks the mail read a second time or
+  // leaves an opened mail unread for good.
+  it.each([
+    ['stored', async () => ({ success: true }), true, '|INBOX|read|'],
+    ['refused', async () => ({ success: false }), false, '|INBOX|'],
+    ['failed', async () => { throw new Error('busy'); }, false, '|INBOX|'],
+  ])('%s', async (_case, markRead, stored, tags) => {
+    const { get, actions } = await loadSlice({ emails: [row('e1')] });
+    (globalThis as any).window.electronAPI.emails.markRead = vi.fn(markRead);
+    const answer = await actions.markAsRead('e1', true);
+    expect(await answer.stored).toBe(stored);
+    expect(get().emails[0].tags).toBe(tags);
+    // A mail that is in no open list has the same answer.
+    expect(await (await actions.markAsRead('elsewhere', true)).stored).toBe(stored);
+  });
+
+  // Breaks: a mail that is read already is sent to the server again.
+  it('has nothing to say, and sends nothing, when nothing changes', async () => {
+    const { actions } = await loadSlice({ emails: [row('e1', '|INBOX|read|')] });
+    const markRead = vi.fn(async () => ({ success: true }));
+    (globalThis as any).window.electronAPI.emails.markRead = markRead;
+    expect(await actions.markAsRead('e1', true)).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(markRead).not.toHaveBeenCalled();
+  });
+});
+
 describe('setupPersistedTagListener', () => {
   const load = async (emails: any) => {
     vi.resetModules();

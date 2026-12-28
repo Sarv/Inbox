@@ -22,6 +22,8 @@ const email = () => emailRecord({
   id: 'm1', fromAddress: 'vendor@example.com', toAddress: 'buyer@sarv.com', subject: 'Quote', tags: '|INBOX|',
   rawBody: '<p>Prices attached.</p>',
 });
+// No account registry here: the run uses the address its start options carry.
+vi.mock('../../../../electron/services/accounts-registry', () => ({ resolveAccountIdentity: () => ({ email: '', name: '', aliases: [] }) }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: h.send } }),
   requireStorage: () => ({
@@ -78,5 +80,22 @@ describe('standalone categorizer — where mail goes', () => {
     await run({ type: 'gemini', apiKey: 'k', model: 'gm' });
     expect(h.fetch.mock.calls[0][0]).toBe('https://generativelanguage.googleapis.com/v1beta/models/gm:generateContent');
     expect(h.fetch.mock.calls[0][1]).toMatchObject({ redirect: 'error' });
+  });
+});
+
+describe('standalone categorizer — a connection that blinks', () => {
+  // Breaks: "Start Processing" skips every email it was on when the Wi-Fi changed,
+  // because Electron says `net::ERR_…` and not one of Node's words for it.
+  it('asks again after a network failure as Electron reports it', async () => {
+    vi.useFakeTimers();
+    try {
+      h.fetch.mockRejectedValueOnce(new Error('net::ERR_NETWORK_CHANGED'));
+      const done = run({ type: 'openai', apiKey: 'k', model: 'm' });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await done;
+      expect(h.fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

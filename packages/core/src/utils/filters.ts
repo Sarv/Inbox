@@ -3,10 +3,11 @@
 // it is trivially unit-testable and reusable by both the ingest path (core) and
 // any future consumer.
 
-import { findFolderByType } from '../config/folder-mapping';
+import { classifyFolder, findFolderByType, isOwnMailFolder, type ClassifiableFolder } from '../config/folder-mapping';
 import type { FilterAction, FilterCondition, FilterRule } from '../types/filters';
 import type { EmailRecord } from '../types/models';
 
+import { isDraftRow, isSentCopy, type ConversationFolders } from './conversation-membership';
 import { addTag, hasTag, removeTag } from './tags';
 
 /** The text a condition's field maps to on an email (lowercased by the caller). */
@@ -80,6 +81,60 @@ export function collectFilterActions(email: EmailRecord, rules: FilterRule[]): F
     }
   }
   return actions;
+}
+
+/**
+ * Whether the user's filters act on this message at all. They are for mail the
+ * user RECEIVES: what they sent, are writing or have in the Outbox is not, and
+ * what they deleted or what was filed as spam stays where that put it. Asked at
+ * arrival, by "apply to existing" and by its count, so the three agree.
+ *
+ * The folder alone does not say it. On Gmail everything arrives through All
+ * Mail, where a sent copy is told by its Sent tag; with the Inbox tag beside it,
+ * it is mail the user sent to themselves, and that arrived like any other.
+ */
+export function filtersActOn(
+  email: { tags?: string | null },
+  folder: ClassifiableFolder | null | undefined,
+  members: ConversationFolders,
+): boolean {
+  if (!folder || isOwnMailFolder(folder) || /(^|[/.\\])outbox$/i.test(folder.path)) return false;
+  const role = classifyFolder(folder);
+  if (role === 'trash' || role === 'spam') return false;
+  const tags = email.tags ?? '';
+  if (isDraftRow(tags, members)) return false;
+  return !isSentCopy(tags, members) || role === 'inbox' || hasTag(tags, 'INBOX');
+}
+
+/** Whether a rule reads the text of the email. */
+export function readsBody(rule: Pick<FilterRule, 'conditions'>): boolean {
+  return rule.conditions.some((condition) => condition.field === 'body');
+}
+
+/**
+ * The rules as far as they can be decided while the email's text is not there:
+ * mail arrives without it. A Body condition is then neither true nor false, yet
+ * "does not contain" held for every new email, and a rule to delete or archive
+ * hit all of them. A rule that needs all its conditions is left out; one that
+ * needs any of them is decided by the others.
+ *
+ * Not for "Skip AI checks" (filterSkipsAI): the AI runs once the text is there.
+ */
+export function rulesWithoutText(rules: FilterRule[]): FilterRule[] {
+  return rules.flatMap((rule) => {
+    if (!readsBody(rule)) return [rule];
+    const conditions = rule.conditions.filter((condition) => condition.field !== 'body');
+    return rule.matchType === 'any' && conditions.length > 0 ? [{ ...rule, conditions }] : [];
+  });
+}
+
+/**
+ * Whether a rule matches a STORED email, whose text may not have been downloaded yet.
+ * One that was read and has no text (a scan, a photo) can be decided in full.
+ */
+export function storedEmailMatches(email: EmailRecord, rule: FilterRule): boolean {
+  const [decidable] = email.cleanBody || email.bodyEmpty ? [rule] : rulesWithoutText([rule]);
+  return !!decidable && emailMatchesRule(email, decidable);
 }
 
 /**

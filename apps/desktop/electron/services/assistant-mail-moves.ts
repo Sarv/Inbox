@@ -1,9 +1,10 @@
 import {
-  addTag, classifyFolder, createLogger, hasTag, isInboxFolder, isTrashFolder,
-  parseTags, removeTag, resolveStandardFolder, UserFacingError, type EmailRecord, type FolderRecord, type IEmailStorage,
+  addTag, classifyFolder, createLogger, hasTag, isFindableId, isInboxFolder, isTrashFolder,
+  removeTag, resolveStandardFolder, undoTagChange, UserFacingError, type ActionHooks, type EmailRecord, type FolderRecord, type IEmailStorage,
 } from '@sarvinbox/core';
 
 import type { AssistantReadReceipt } from './assistant-mail-actions';
+import { withSnoozeBack } from './snooze-back';
 
 type MoveAction = 'archive' | 'trash' | 'move';
 /** Archive, Trash, or any folder of the account by id (a plain move, as the mail view's Move to). */
@@ -15,7 +16,7 @@ type MoveStorage = Pick<IEmailStorage,
 export interface AssistantMoveTarget {
   storage: MoveStorage;
   engine: {
-    move(path: string, uid: number, destination: string, emailId?: string): Promise<QueueResult>;
+    move(path: string, uid: number, destination: string, emailId?: string, hooks?: ActionHooks): Promise<QueueResult>;
     isConnected(): boolean;
     fetchUidByMessageId(path: string, messageId: string): Promise<number | null>;
   } | null;
@@ -77,8 +78,8 @@ export async function changeAssistantMailLocation(
       // Gmail's primary row can be All Mail while Inbox is a secondary label.
       // Its All Mail UID must never be sent to Inbox. UID-less moved rows also
       // need authoritative lookup rather than pretending they are local-only.
-      if (!validUid(uid) && target.engine.isConnected() && email.messageId && !email.messageId.startsWith('<missing-')) {
-        uid = await target.engine.fetchUidByMessageId(source.path, email.messageId.replace(/^<|>$/g, ''));
+      if (!validUid(uid) && target.engine.isConnected() && isFindableId(email.messageId)) {
+        uid = await target.engine.fetchUidByMessageId(source.path, email.messageId);
       }
       if (!validUid(uid)) { receipt.failedIds.push(id); continue; }
       const group = groups.get(source.path) ?? [];
@@ -136,7 +137,8 @@ export async function changeAssistantMailLocation(
         // the app's owned-count resolver when the server publishes aliases.
         // move() uses the same durable reversible pipeline, while preserving
         // this exact target path and local row ID through offline replay.
-        const result = await target.engine!.move(path, placed[0].uid, destination.path, placed[0].email.id);
+        // A refused move is put back below, so nothing of it may stay in the Outbox.
+        const result = await target.engine!.move(path, placed[0].uid, destination.path, placed[0].email.id, { takesBack: true });
         if (result !== 'success' && result !== 'queued') throw new UserFacingError('The mail move could not be saved for sync.');
         // The queue/server acknowledgement is authoritative. A later recount,
         // learning failure or account removal cannot turn it into a failed
@@ -155,17 +157,11 @@ export async function changeAssistantMailLocation(
               // Undo only the location-tag delta. A user may have changed
               // read/star/category/custom-label tags while MOVE was awaiting
               // its queue acknowledgement; those newer decisions must stay.
-              let restoredTags = item.email.tags;
-              if (current.tags !== item.placedTags) {
-                const before = parseTags(item.email.tags || '||');
-                const after = parseTags(item.placedTags);
-                let mergedTags = current.tags || '||';
-                for (const tag of after.filter(tag => !before.includes(tag))) mergedTags = removeTag(mergedTags, tag);
-                for (const tag of before.filter(tag => !after.includes(tag))) mergedTags = addTag(mergedTags, tag);
-                restoredTags = mergedTags;
-              }
+              const restoredTags = undoTagChange(current.tags || '||', item.email.tags || '||', item.placedTags);
               await target.storage.updateEmail(item.email.id, {
-                folderId: item.email.folderId, tags: restoredTags, uid: item.email.uid,
+                folderId: item.email.folderId, uid: item.email.uid,
+                // Only Trash ends a snooze.
+                ...(action === 'trash' ? withSnoozeBack(item.email, restoredTags) : { tags: restoredTags }),
               });
             }
           } catch (rollbackError) { logger.error('Could not restore a rejected mail move', rollbackError); }

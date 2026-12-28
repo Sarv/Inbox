@@ -101,6 +101,39 @@ describe('PgpKeyStore contact keys', () => {
     expect(s.contactKeysFor(contact.email).find((row) => row.fingerprint === 'DDDD')?.source).toBe('wkd');
   });
 
+  // Breaks (LT-019): a mail nobody vouched for lowers a key that somebody did vouch for, or puts
+  // another copy of it in its place, and the next message goes out under what a stranger sent.
+  it.each(['manual', 'wkd', 'keyserver', 'autocrypt-verified'] as const)('lets an unproven mail change nothing about a %s key', (source) => {
+    const s = store();
+    s.upsertContactKey({ ...contact, source, publicKey: 'GOOD', preferEncrypt: 'mutual', lastSeen: '2026-01-01T00:00:00.000Z' });
+    expect(s.upsertContactKey({ ...contact, source: 'autocrypt', publicKey: 'OLD COPY', preferEncrypt: 'nopreference', lastSeen: '2026-09-01T00:00:00.000Z' })).toBe(false);
+    expect(s.contactKeysFor(contact.email)).toEqual([
+      expect.objectContaining({ source, publicKey: 'GOOD', preferEncrypt: 'mutual', lastSeen: '2026-01-01T00:00:00.000Z' }),
+    ]);
+  });
+
+  // Breaks: a key first seen in a mail without a verdict stays unproven for ever, although a mail
+  // that passed brought it since; or a passing mail hides that the key came from the domain itself.
+  it('raises a key to the better source, and keeps a directory answer', () => {
+    const s = store();
+    s.upsertContactKey({ ...contact, source: 'autocrypt' });
+    expect(s.upsertContactKey({ ...contact, source: 'autocrypt-verified' })).toBe(true);
+    expect(s.contactKeysFor(contact.email)[0].source).toBe('autocrypt-verified');
+    s.upsertContactKey({ ...contact, source: 'wkd' });
+    s.upsertContactKey({ ...contact, source: 'autocrypt-verified', publicKey: 'NEWER' });
+    expect(s.contactKeysFor(contact.email)[0]).toMatchObject({ source: 'wkd', publicKey: 'NEWER' });
+  });
+
+  // Breaks: the user compares a key with its owner and confirms it, and it stays unproven.
+  it('marks a confirmed key as the user\'s own word, and only that key', () => {
+    const s = store();
+    s.upsertContactKey({ ...contact, source: 'autocrypt' });
+    s.upsertContactKey({ ...contact, fingerprint: 'DDDD', source: 'autocrypt' });
+    expect(s.confirmContactKey(` ${contact.email.toUpperCase()} `, 'DDDD')).toBe(true);
+    expect(s.confirmContactKey('nobody@example.org', 'DDDD')).toBe(false);
+    expect(Object.fromEntries(s.contactKeysFor(contact.email).map((row) => [row.fingerprint, row.source]))).toEqual({ BBBB: 'autocrypt', DDDD: 'manual' });
+  });
+
   // Breaks: deleting a contact key in the settings UI left it in place.
   it('deletes one (address, fingerprint)', () => {
     const s = store();

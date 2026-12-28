@@ -1,8 +1,13 @@
 import { Code, Download, Loader2, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 import { useEmailStore } from '../../store/email-store';
+import { trapDialogTab } from '../../utils/modal-focus';
+import { messageAccountOf, paneAccountOf } from '../../utils/pane-account';
+import { saveMessage } from '../../utils/save-message';
 import { CopyButton } from '../CopyButton';
+import { IconButton } from '../Tooltip';
 
 interface ShowOriginalModalProps {
   email: any;
@@ -49,47 +54,48 @@ function receivedDate(value: string): Date | null {
 }
 
 export function ShowOriginalModal({ email, onClose }: ShowOriginalModalProps) {
-  // The true RFC822 source is not stored locally (the app discards it at
-  // import, keeping only the HTML body). It is prefetched into the store the
-  // moment a mail is opened, so this modal usually reads it straight from the
-  // cache with no loader. On a cold miss (opened too fast / prefetch failed)
-  // it kicks the fetch itself and shows a loader; if that settles with no
-  // source we fall back to a reconstruction from stored fields (no auth rows).
-  const cached = useEmailStore(s => s.rawSourceCache[email.id]);
+  useEscapeToClose(true, onClose);
+  const titleId = useId();
+  const dialog = useRef<HTMLDivElement>(null);
+  // The keys go to the window while it is up, and back to where they were. The
+  // menu it is opened from is gone by then: then they go to the mail, to scroll it.
+  useEffect(() => {
+    const opener = document.activeElement;
+    dialog.current?.focus({ preventScroll: true });
+    return () => {
+      const back = opener?.isConnected && opener !== document.body ? opener : document.querySelector('[data-email-detail-scroll]');
+      if (back instanceof HTMLElement) back.focus({ preventScroll: true });
+    };
+  }, []);
+  // The app does not store the source of a message, only its readable body, so
+  // it is asked for here: from the account the message belongs to, once, and
+  // kept in the store. When it cannot be had, that is what the window says. It
+  // used to show a "reconstruction" from the stored fields instead, which
+  // looks like evidence of what was sent and is not.
+  const accountId = useEmailStore(s => messageAccountOf(email, paneAccountOf(s))) ?? undefined;
+  const rawSource = useEmailStore(s => s.rawSourceCache[email.id]) ?? null;
   const isInflight = useEmailStore(s => s.rawSourceLoading.has(email.id));
   const prefetchRawSource = useEmailStore(s => s.prefetchRawSource);
 
-  const rawSource = cached ?? null;
-  const [settled, setSettled] = useState(false);
-  const startedFor = useRef<string | null>(null);
-  const sawInflight = useRef(false);
+  // Which try has been answered, and what it said. A new message or a click on
+  // "Try again" is a new try.
+  const [attempt, setAttempt] = useState(0);
+  const [answer, setAnswer] = useState<{ emailId: string; attempt: number; error?: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const cached = rawSource !== null;
 
-  // Reset per-email tracking when the modal is reused for a different message.
-  useEffect(() => {
-    startedFor.current = null;
-    sawInflight.current = false;
-    setSettled(false);
-  }, [email.id]);
-
-  // Cold miss: warm the cache ourselves (idempotent — no-ops if already cached
-  // or in flight from the open-time prefetch).
   useEffect(() => {
     if (cached) return;
-    if (startedFor.current !== email.id) {
-      startedFor.current = email.id;
-      prefetchRawSource(email.id);
-    }
-  }, [email.id, cached, prefetchRawSource]);
+    let current = true;
+    void Promise.resolve(prefetchRawSource(email.id, accountId)).then((error) => {
+      if (current) setAnswer({ emailId: email.id, attempt, error: error ?? undefined });
+    });
+    return () => { current = false; };
+  }, [email.id, accountId, attempt, cached, prefetchRawSource]);
 
-  // Once a fetch we observed running has ended with still no source, the
-  // attempt has failed — stop showing the loader and show the fallback.
-  useEffect(() => {
-    if (isInflight) sawInflight.current = true;
-    if (sawInflight.current && !isInflight && !cached) setSettled(true);
-  }, [isInflight, cached]);
-
-  const loading = !cached && !settled;
-  const fetchError = settled && !cached ? 'server unreachable or message unavailable' : null;
+  const settled = answer && answer.emailId === email.id && answer.attempt === attempt ? answer : null;
+  const loading = !cached && (isInflight || !settled);
+  const failure = !cached && !loading ? (settled?.error || 'Could not load the original message.') : null;
 
   // Derived Gmail-style header summary parsed from the fetched source.
   const summary = useMemo(() => {
@@ -145,27 +151,12 @@ export function ShowOriginalModal({ email, onClose }: ShowOriginalModalProps) {
 
   const fromLabel = email.fromName ? `${email.fromName} <${email.fromAddress}>` : email.fromAddress;
 
-  // Reconstruction shown in the raw pane when the true source is unavailable.
-  const reconstructed = [
-    `From: ${fromLabel}`,
-    `To: ${email.toAddress}`,
-    email.ccAddress ? `Cc: ${email.ccAddress}` : '',
-    `Subject: ${email.subject || '(no subject)'}`,
-    email.date ? `Date: ${new Date(email.date * 1000).toUTCString()}` : '',
-    `Message-ID: ${email.messageId || email.id}`,
-    email.contentType ? `Content-Type: ${email.contentType}` : '',
-    '',
-    email.rawBody || email.cleanBody || '(no content)',
-  ].filter(Boolean).join('\n');
-
-  const rawText = rawSource ?? reconstructed;
-
   const rows: [string, React.ReactNode][] = [
     ['Message ID', summary.messageId],
     ['Created at', summary.createdAt
       ? `${summary.createdAt}${summary.deliveredAfter != null ? ` (Delivered after ${summary.deliveredAfter} second${summary.deliveredAfter === 1 ? '' : 's'})` : ''}`
       : '—'],
-    ['From', fromLabel],
+    ['From', fromLabel || '—'],
     ['To', email.toAddress || '—'],
     email.ccAddress ? ['Cc', email.ccAddress] as [string, React.ReactNode] : null,
     ['Subject', email.subject || '(no subject)'],
@@ -174,31 +165,31 @@ export function ShowOriginalModal({ email, onClose }: ShowOriginalModalProps) {
     summary.dmarc ? ['DMARC', authValue(summary.dmarc)] as [string, React.ReactNode] : null,
   ].filter(Boolean) as [string, React.ReactNode][];
 
-  const downloadOriginal = () => {
-    const blob = new Blob([rawText], { type: 'message/rfc822' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(email.subject || 'email').replace(/[^a-zA-Z0-9]/g, '_').substring(0, 50)}.eml`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  const downloadOriginal = async () => {
+    setSaving(true);
+    try { await saveMessage(email.id, accountId); }
+    finally { setSaving(false); }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className="bg-card border border-border rounded-lg shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col m-4">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50">
+      <div
+        ref={dialog}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onKeyDown={(event) => trapDialogTab(event, dialog.current)}
+        className="bg-card border border-border rounded-lg shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col m-4 focus:outline-none"
+      >
         {/* Modal Header */}
         <div className="flex items-center justify-between p-4 border-b border-border">
           <div className="flex items-center gap-2">
             <Code className="h-5 w-5 text-primary" />
-            <h3 className="text-lg font-semibold">Original Message</h3>
+            <h3 id={titleId} className="text-lg font-semibold">Original Message</h3>
             {loading && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
           </div>
-          <button onClick={onClose} className="p-1.5 hover:bg-accent rounded transition-colors" title="Close">
-            <X className="h-5 w-5" />
-          </button>
+          <IconButton onClick={onClose} icon={<X className="h-5 w-5" />} tooltip="Close" />
         </div>
 
         {/* Modal Content */}
@@ -217,49 +208,54 @@ export function ShowOriginalModal({ email, onClose }: ShowOriginalModalProps) {
             </table>
           </div>
 
-          {!loading && fetchError && (
-            <div className="text-xs text-amber-600 dark:text-amber-400">
-              Could not fetch the true source ({fetchError}). Showing a reconstruction from stored data — SPF/DKIM/DMARC, the Received chain and MIME structure are unavailable until the app can reach the server.
+          {/* Full raw source */}
+          {failure ? (
+            <div role="alert" className="text-sm text-amber-600 dark:text-amber-400">
+              <p>{failure}</p>
+              <button
+                type="button"
+                onClick={() => setAttempt(n => n + 1)}
+                className="mt-2 px-3 py-1 text-sm bg-primary/10 hover:bg-primary/20 text-primary rounded transition-colors"
+              >
+                Try again
+              </button>
+            </div>
+          ) : (
+            <div>
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-sm font-medium text-muted-foreground">Raw Source (RFC822 — full headers + body):</span>
+                {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
+              </div>
+              {loading ? (
+                <div className="flex items-center gap-2 bg-muted/50 rounded-lg p-4 text-xs text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Fetching original message from server…
+                </div>
+              ) : (
+                <pre className="bg-muted/50 rounded-lg p-4 text-xs font-mono overflow-x-auto whitespace-pre-wrap break-all max-h-[360px] overflow-y-auto">
+                  {rawSource}
+                </pre>
+              )}
             </div>
           )}
-
-          {/* Full raw source */}
-          <div>
-            <div className="flex items-center gap-2 mb-2">
-              <span className="text-sm font-medium text-muted-foreground">
-                {rawSource ? 'Raw Source (RFC822 — full headers + body):' : 'Raw Body (reconstruction):'}
-              </span>
-              {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
-            </div>
-            {loading ? (
-              <div className="flex items-center gap-2 bg-muted/50 rounded-lg p-4 text-xs text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Fetching original message from server…
-              </div>
-            ) : (
-              <pre className="bg-muted/50 rounded-lg p-4 text-xs font-mono overflow-x-auto whitespace-pre-wrap break-all max-h-[360px] overflow-y-auto">
-                {rawText}
-              </pre>
-            )}
-          </div>
         </div>
 
         {/* Modal Footer */}
         <div className="flex items-center justify-between gap-2 p-4 border-t border-border">
           <button
-            onClick={downloadOriginal}
-            disabled={loading}
+            onClick={() => void downloadOriginal()}
+            disabled={!cached || saving}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-sm text-primary hover:bg-accent rounded-md transition-colors disabled:opacity-50"
           >
-            <Download className="h-4 w-4" />
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
             Download Original
           </button>
           <div className="flex items-center gap-2">
             <CopyButton
-              value={() => rawText}
+              value={() => rawSource ?? ''}
               label="Copy to Clipboard"
               copiedLabel="Copied to clipboard"
-              disabled={loading}
+              disabled={!cached}
             />
             <button
               onClick={onClose}

@@ -20,8 +20,12 @@ import type { EmailRecord } from '@sarvinbox/core';
 import type { FirstSplitPart } from '@sarvinbox/core/first-split';
 import { quoteMarkerCount } from '@sarvinbox/core/quoted-text';
 
+import { createMessageMemo } from '../../utils/message-memo';
+import { openMessages } from '../../utils/open-messages';
+
 import {
   attachmentsOf,
+  chatRecipients,
   isAsSentMail,
   isFromMe,
   isSameContent,
@@ -72,7 +76,8 @@ export type FirstEmailFacts =
     quoteCount: number;
     /**
      * Where the count came from: the structural split (`split`), or — when
-     * that found no quoted turn — the text's attribution markers (`marker`).
+     * that found no quoted turn, or the body is too large to split unasked —
+     * the text's attribution markers (`marker`).
      */
     countSource: 'split' | 'marker';
   };
@@ -91,6 +96,12 @@ export type FirstEmailFacts =
  * does not recognise — the text's attribution markers are counted instead
  * (core `quoteMarkerCount`), so a plain-text looped-in chain is still offered.
  *
+ * A body over {@link LARGE_BODY_CHARS} is counted by its markers alone: the
+ * split costs about ten times as much, and a single 5 MB mail held the window
+ * for seconds before anything of it was on screen. Opening the chat view still
+ * splits it. And the answer is remembered per message, so a list refresh behind
+ * an open mail does not read the mail again.
+ *
  * @param distinctSenders the thread's distinct senders (main's
  *   `FirstSplitCurrent.distinctSenders`), for the as-sent rule's "one sender".
  */
@@ -102,13 +113,39 @@ export function firstEmailFacts(
   // a count read from it would be a confident wrong answer.
   if (!first || !(first.rawBody ?? '').trim()) return { kind: 'unknown' };
   if (!hasGlobalDomParser()) return { kind: 'unknown' };
+  return remembered.get(first.id, { first, single: distinctSenders <= 1 }, readFacts);
+}
 
-  if (isAsSentMail(first, distinctSenders)) {
+/** A body this long is never scanned while the window waits to draw it. */
+export const LARGE_BODY_CHARS = 1_000_000;
+
+export function hasLargeBody(email: EmailRecord | null | undefined): boolean {
+  return (email?.rawBody?.length ?? 0) > LARGE_BODY_CHARS;
+}
+
+interface FactsInput {
+  first: EmailRecord;
+  /** The thread has one sender, the as-sent rule's outer guard. */
+  single: boolean;
+}
+
+/** Every field the facts are read from. */
+const FACT_FIELDS = ['rawBody', 'cleanBody', 'contentType', 'bodyEmpty', 'tags', 'fromAddress', 'messageId', 'date'] as const;
+
+const remembered = createMessageMemo<FactsInput, FirstEmailFacts>({
+  same: (a, b) => a.single === b.single && FACT_FIELDS.every((field) => a.first[field] === b.first[field]),
+  weight: ({ first }) => first.rawBody?.length ?? 0,
+  pins: openMessages,
+});
+
+function readFacts({ first, single }: FactsInput): FirstEmailFacts {
+  if (isAsSentMail(first, single ? 1 : 2)) {
     return { kind: 'known', asSent: true, quoteCount: 0, countSource: 'split' };
   }
 
-  const quoted = splitThread([first], { currentUserEmail: '' })
-    .filter((turn) => turn.sourceId === first.id).length;
+  const quoted = hasLargeBody(first)
+    ? 0
+    : splitThread([first], { currentUserEmail: '' }).filter((turn) => turn.sourceId === first.id).length;
   if (quoted > 0) return { kind: 'known', asSent: false, quoteCount: quoted, countSource: 'split' };
 
   const format = first.contentType === 'text' ? 'text' : 'html';
@@ -157,14 +194,16 @@ function partTurn(
     // email — its star, its menu, its attachments), its recipients.
     const fromAddress = part.fromAddress || first.fromAddress || '';
     const attachments = attachmentsOf(first);
+    const to = chatRecipients(first.toAddress, first.toNames);
+    const cc = chatRecipients(first.ccAddress, first.ccNames);
     return {
       id: first.id,
       fromAddress,
       fromName: part.fromName ?? first.fromName ?? null,
-      toAddress: first.toAddress ?? null,
-      toNames: first.toNames ?? null,
-      ccAddress: first.ccAddress ?? null,
-      ccNames: first.ccNames ?? null,
+      toAddress: to.addresses,
+      toNames: to.names,
+      ccAddress: cc.addresses,
+      ccNames: cc.names,
       date: toEpochMs(part.date),
       body: part.body,
       ...(attachments.length > 0 ? { attachments } : {}),

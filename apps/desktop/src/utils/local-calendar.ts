@@ -5,6 +5,11 @@
 // across the copies that makes.
 import { UserFacingError } from '@sarvinbox/core/user-facing-error';
 
+import { clockTime, formatDateTime } from './clock';
+import { currentTimeZoneName } from './time-zone-names';
+
+export { clockTime, dateRange } from './clock';
+
 /**
  * The code on the error for a wall-clock time that a clock change skips. Code
  * that steps over such times branches on it, never on the sentence.
@@ -24,10 +29,28 @@ const validZones = new Set<string>();
 const dailyOffsets = new Map<string, number[]>();
 const dayBoundaries = new Map<string, number>();
 
+/** The largest calendar file that can be imported: chosen in the calendar, opened from the system, or pasted. */
+export const MAX_CALENDAR_FILE_BYTES = 1_048_576;
+export const CALENDAR_FILE_TOO_LARGE = 'Choose an .ics file smaller than 1 MB.';
+
+/** The code of a refused change to a series that would lose meetings the user changed one by one. */
+export const CHANGED_MEETINGS_LOST = 'CHANGED_MEETINGS_LOST';
+
+/** How long a reminder can be put off. */
+export const SNOOZE_MINUTES: readonly number[] = [5, 15];
+
+/** The reminder a new event starts with until the user chooses another one. */
+export const DEFAULT_REMINDER_MINUTES = 10;
+
+/** The user's default reminder in minutes, or null when they chose None. */
+export function defaultReminderMinutes(preferences: { defaultReminderMinutes?: number | null }): number | null {
+  return preferences.defaultReminderMinutes === undefined ? DEFAULT_REMINDER_MINUTES : preferences.defaultReminderMinutes;
+}
+
 export function validateTimeZone(timeZone: string): string {
   if (typeof timeZone !== 'string' || timeZone.length > 100) throw new UserFacingError('Choose a valid timezone.');
   if (validZones.has(timeZone)) return timeZone;
-  try { new Intl.DateTimeFormat('en-GB', { timeZone }).format(0); } catch { throw new UserFacingError('Unsupported timezone. Choose another timezone.'); }
+  try { new Intl.DateTimeFormat('en-GB', { timeZone }).format(0); } catch { throw new UserFacingError('This time zone is not known. Choose another one.', { code: 'TIME_ZONE_UNKNOWN' }); }
   validZones.add(timeZone);
   return timeZone;
 }
@@ -132,4 +155,22 @@ export function localDateDifference(start: string, end: string): number {
 export function localWeekDay(date: string): number {
   if (!validLocalDate(date)) throw new UserFacingError('Invalid calendar date.');
   return new Date(`${date}T00:00Z`).getUTCDay();
+}
+
+/** UTC under any of its names (Etc/UTC, GMT, Zulu). Not London in winter: that is somebody's clock. */
+const isUtc = (timeZone: string): boolean => new Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone === 'UTC';
+
+/**
+ * The same instant on another zone's clock, for a line such as "Organizer time:
+ * 10:30 Europe/Vilnius", or null when both clocks read the same. The clocks are
+ * compared, not the names: Asia/Calcutta and Asia/Kolkata are one zone. Null for
+ * UTC too: most calendars write their invitations in it, wherever the organizer
+ * is. The weekday is named only when the date differs too.
+ */
+export function timeInOtherZone(ms: number, timeZone: string, ownZone: string): string | null {
+  const theirs = instantToWallClock(ms, timeZone);
+  const own = instantToWallClock(ms, ownZone);
+  if (theirs === own || isUtc(timeZone)) return null;
+  const weekday = theirs.slice(0, 10) === own.slice(0, 10) ? '' : `${formatDateTime(ms, { timeZone, weekday: 'short' })} `;
+  return `${weekday}${clockTime(ms, timeZone)} ${currentTimeZoneName(timeZone)}`;
 }

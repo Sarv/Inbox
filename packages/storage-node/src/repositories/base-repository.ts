@@ -1,6 +1,6 @@
 // Base Repository - Common utilities for all repositories
 
-import { createLogger } from '@sarvinbox/core';
+import { createLogger, folderLogLabel } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
 import { reportSlowQuery } from '../slow-query-reporter';
@@ -281,10 +281,14 @@ export abstract class BaseRepository {
       try {
         totalEmails = (this.db.prepare('SELECT COUNT(*) AS c FROM emails').get() as { c: number }).c;
       } catch { /* diagnostic only */ }
-      logger.warn(`[SlowQuery] ${label} ${ms}ms ${JSON.stringify({ rows, totalEmails, ...meta })}`);
+      // A folder the user made carries a name they typed (a client, a person):
+      // labelled here, so no caller can forget it in the log or the telemetry.
+      const safeMeta = meta && { ...meta };
+      for (const key of ['folder', 'folderPath']) if (safeMeta && key in safeMeta) safeMeta[key] = folderLogLabel(safeMeta[key]);
+      logger.warn(`[SlowQuery] ${label} ${ms}ms ${JSON.stringify({ rows, totalEmails, ...safeMeta })}`);
       // Field telemetry: the host app forwards this to Sentry (throttled) so we
       // learn about real users' big-mailbox stalls, not just our own logs.
-      reportSlowQuery({ label, ms, rows, totalEmails, meta });
+      reportSlowQuery({ label, ms, rows, totalEmails, meta: safeMeta });
     }
     return result;
   }

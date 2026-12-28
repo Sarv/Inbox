@@ -1,4 +1,7 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import type { AccountFollowUp } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -66,6 +69,17 @@ describe('FollowUpsList', () => {
     view.unmount();
   });
 
+  // Breaks (W24): the divider runs through the reminder's own text, because three
+  // lines stand in a row whose height is made for one.
+  it('gives a row the height of its three lines', () => {
+    useFollowUpsStore.setState({ items: [followUp('due')] });
+    const view = render(<FollowUpsList />);
+    const row = view.byLabel('Dismiss reminder')!.closest('.border-b')!;
+    expect(row.classList.contains('list-card')).toBe(true);
+    expect(row.classList.contains('list-row')).toBe(false);
+    view.unmount();
+  });
+
   // Each row: subject, recipients, state; a click opens its thread in its account.
   it('lists reminders and opens a row\'s thread in its own account', () => {
     useFollowUpsStore.setState({
@@ -80,6 +94,20 @@ describe('FollowUpsList', () => {
     expect(text).toContain('Reminder Wed, Sep 23, 10:00 AM');
     fire(view.all('button').find((b) => b.textContent?.includes('Subject due')) ?? null, 'click');
     expect(h.email.openThread).toHaveBeenCalledWith('e-due', 't-due', 'acct-b');
+    view.unmount();
+  });
+
+  // Breaks: the three lines of neighbouring reminders are printed over each other.
+  it('draws each reminder as tall as its text', () => {
+    useFollowUpsStore.setState({ items: [followUp('a'), followUp('b')] });
+    const view = render(<FollowUpsList />);
+    const rows = view.all('button[aria-label="Dismiss reminder"]').map((button) => button.closest('.group')!);
+    expect(rows).toHaveLength(2);
+    const css = readFileSync(resolve(__dirname, '../../../../src/index.css'), 'utf8');
+    // The classes our own stylesheet gives a fixed height (list-row: one line of text).
+    const fixed = [...css.matchAll(/\.([\w-]+) \{[^}]*?\bheight: var\(/g)].map(([, name]) => name);
+    expect(fixed).toContain('list-row');
+    for (const row of rows) expect([...row.classList].filter((name) => fixed.includes(name))).toEqual([]);
     view.unmount();
   });
 

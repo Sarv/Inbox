@@ -33,6 +33,15 @@ describe('Assistant usage accounting', () => {
     expect(view.byLabel('Input tokens: 25,000')).toBeNull();
   });
 
+  // Breaks: "Conversation usage" opened above the chat pushes the question box out of the
+  // window; under an answer the chat scrolls already, so there it is not cut.
+  it.each([['conversation', true], ['answer', false]] as const)('keeps the opened %s list to a part of the window: %s', (variant, limited) => {
+    const view = render(<AssistantUsage variant={variant} usage={usage({ calls: Array.from({ length: 53 }, (_, index) => call(`call-${index}`)) })} />);
+    const opened = view.find('details > div')!;
+    expect(opened.className.includes('max-h-[40cqh] overflow-y-auto')).toBe(limited);
+    expect(opened.querySelectorAll('tbody tr')).toHaveLength(53);
+  });
+
   it('uses singular counts and does not claim savings when the complete content was submitted', () => {
     const workload: InboxAssistantAIWorkload = { operation: 'unread_review', conversationCount: 1, messageCount: 1,
       originalContentChars: 1_234, submittedContentChars: 1_234, reusedQuotedTurns: 0 };

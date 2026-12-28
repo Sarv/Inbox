@@ -9,10 +9,13 @@ import {
   CONSECUTIVE_CRASHES_TO_HOLD,
   createExtensionCrashGuard,
   heldBackNotice,
+  setExtensionCrashGuard,
   STABLE_AFTER_MS,
   watchForCleanExit,
+  watchWindowForCleanExit,
   type ExtensionCrashGuard,
 } from '../../../../electron/services/extension-crash-guard';
+import { electronEventSource } from '../../../helpers/electron-event-source';
 
 /**
  * The backstop for a crash loop. Extensions start before the window, so anything that takes
@@ -195,25 +198,38 @@ describe('what it does not touch', () => {
 });
 
 describe('every clean way of ending', () => {
+  // Stand-ins that know which events the real objects have: a listener on the
+  // wrong one never fires in the app, and used to pass here.
   function sources() {
-    return { app: new EventEmitter(), powerMonitor: new EventEmitter(), process: new EventEmitter() };
+    const window = electronEventSource('BrowserWindow');
+    return { app: electronEventSource('App'), autoUpdater: electronEventSource('AutoUpdater'), powerMonitor: electronEventSource('PowerMonitor'), window, process: new EventEmitter() };
   }
+  afterEach(() => setExtensionCrashGuard(null));
 
   // Miss one of these and a healthy user who does it twice in a minute loses their extensions.
   it.each([
     ['a quit, including a signal, which main routes to app.quit', 'app', 'before-quit'],
-    ['the macOS updater', 'app', 'before-quit-for-update'],
-    ['Windows logging off or shutting down', 'app', 'session-end'],
+    ['an update restart', 'autoUpdater', 'before-quit-for-update'],
+    ['Windows logging off or shutting down', 'window', 'session-end'],
     ['macOS or Linux shutting down', 'powerMonitor', 'shutdown'],
   ] as const)('%s clears the mark', (_name, source, event) => {
     const all = sources();
     const guard = launch();
     guard.decide(IDS);
     watchForCleanExit(guard, all as never);
+    setExtensionCrashGuard(guard);
+    watchWindowForCleanExit(all.window as never);
 
     all[source].emit(event);
 
     expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ starting: false, crashes: 0 });
+  });
+
+  // A dev run has no guard, and a window can open before there is one.
+  it('a window without a guard ends quietly', () => {
+    const { window } = sources();
+    watchWindowForCleanExit(window as never);
+    expect(() => window.emit('session-end')).not.toThrow();
   });
 
   // `app.exit` and `process.exit`, as a relaunch ends, including an update on Windows.
@@ -246,7 +262,7 @@ describe('what the reader is told', () => {
   it('names what was held back and where to turn it on', () => {
     const notice = heldBackNotice(['Verification codes', 'VIP Scoring']);
     expect(notice).toContain('Verification codes, VIP Scoring');
-    expect(notice).toContain('Settings, Extensions');
+    expect(notice).toContain('on the Extensions page');
     expect(notice.length).toBeLessThanOrEqual(240);
   });
 
@@ -255,6 +271,8 @@ describe('what the reader is told', () => {
     const names = Array.from({ length: 9 }, (_v, i) => `A very long extension name indeed number ${i}`);
     const notice = heldBackNotice(names);
     expect(notice).toContain('and 6 more');
+    // Breaks: the card cuts a long text at its end, and that was the only place that said what to do.
+    expect(notice).toMatch(/^Turn them on again on the Extensions page\./);
     expect(notice.length).toBeLessThanOrEqual(240);
   });
 });

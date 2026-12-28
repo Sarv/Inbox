@@ -1,7 +1,9 @@
-import { format } from 'date-fns';
 import { ChevronUp, ChevronDown } from 'lucide-react';
 
 import { parseAddresses } from '../../utils/email-address';
+import { senderName } from '../../utils/thread-utils';
+
+import { formatFullDate } from './utils';
 
 interface EmailHeaderDetailsProps {
   email: any;
@@ -15,7 +17,8 @@ interface EmailHeaderDetailsProps {
  * every thread reply (ThreadList) so both render an identical full header.
  */
 export function EmailHeaderDetails({ email, showDetails, onToggleDetails }: EmailHeaderDetailsProps) {
-  const recipients = parseAddresses(email.toAddress);
+  // Everybody the message went to: people in Cc read it too.
+  const recipients = [...parseAddresses(email.toAddress), ...parseAddresses(email.ccAddress)];
 
   return (
     <div onClick={(e) => e.stopPropagation()}>
@@ -47,7 +50,7 @@ export function EmailHeaderDetails({ email, showDetails, onToggleDetails }: Emai
           <div className="grid grid-cols-[80px_1fr] gap-2">
             <span className="text-muted-foreground">From:</span>
             <span className="text-foreground">
-              {email.fromName || email.fromAddress}{' '}
+              {senderName(email)}{' '}
               {email.fromName && (
                 <span className="text-muted-foreground">&lt;{email.fromAddress}&gt;</span>
               )}
@@ -72,7 +75,7 @@ export function EmailHeaderDetails({ email, showDetails, onToggleDetails }: Emai
           <div className="grid grid-cols-[80px_1fr] gap-2">
             <span className="text-muted-foreground">Date:</span>
             <span className="text-foreground">
-              {format(new Date(email.date * 1000), "EEEE, MMMM d, yyyy 'at' h:mm a")}
+              {formatFullDate(email.date)}
             </span>
           </div>
           <div className="grid grid-cols-[80px_1fr] gap-2">

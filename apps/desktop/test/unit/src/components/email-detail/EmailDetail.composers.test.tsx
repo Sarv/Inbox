@@ -22,10 +22,12 @@ import { ELEVEN_AM, email, TEN_AM } from './email-fixture';
 // The pane's children stand in; this file is about what the pane mounts.
 const mountedComposers: string[] = [];
 const replyContexts: Array<string | undefined> = [];
+const openedThemselves: Array<boolean | undefined> = [];
 vi.mock('../../../../../src/components/InlineReply', () => ({
-  InlineReply: (props: { replyToEmail: { id: string }; threadContext?: string }) => {
+  InlineReply: (props: { replyToEmail: { id: string }; threadContext?: string; openedItself?: boolean }) => {
     mountedComposers.push(`reply:${props.replyToEmail.id}`);
     replyContexts.push(props.threadContext);
+    openedThemselves.push(props.openedItself);
     return <div data-testid="inline-reply" />;
   },
 }));
@@ -223,6 +225,13 @@ describe('EmailDetail — the first message\'s reply and forward boxes', () => {
   it('hands the card\'s reply the thread transcript from the context', () => {
     mountWith({ showInlineReply: true, replyingToEmail: ANCHOR, polishThreadContext: '[Alice Chen] Mar 3, 2026: Q3' });
     expect(replyContexts.at(-1)).toBe('[Alice Chen] Mar 3, 2026: Q3');
+  });
+
+  // Breaks: an unsent answer that opens under the card takes the cursor, and the
+  // next key is typed into it.
+  it.each([true, false])('tells the card\'s reply whether it opened by itself (%s)', (inlineReplyOpenedItself) => {
+    mountWith({ showInlineReply: true, replyingToEmail: ANCHOR, inlineReplyOpenedItself });
+    expect(openedThemselves.at(-1)).toBe(inlineReplyOpenedItself);
   });
 
   it('leaves every box to the chat while the chat is the reading surface', () => {

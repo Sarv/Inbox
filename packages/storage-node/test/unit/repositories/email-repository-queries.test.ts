@@ -12,12 +12,14 @@
 // Runs against the REAL production schema so a renamed column or a changed
 // special-folder list fails here rather than in the app.
 
-import { getLogLevel, setLogLevel, setLogSink, type LogLevel, type SearchQuery } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink, type LogLevel, type SearchQuery, type ViewFilter } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ReadModelMaintainer } from '../../../src/read-model-maintainer';
+import { LIST_BODY_CHARS } from '../../../src/repositories/body-storage';
 import { EmailRepository, allMailPageSql, flagViewPageSql, snoozedThreadsPageSql } from '../../../src/repositories/email-repository';
+import { listSection } from '../../../src/test-support/list-section';
 import { newMigratedDb } from '../../../src/test-support/test-db';
 
 
@@ -214,7 +216,7 @@ describe('getByFolder — folder membership is exact tag membership', () => {
   it('returns a bounded snippet plus a has_body flag instead of the full bodies', async () => {
     add(db, { id: 'big', tags: '|INBOX|', body: 'x'.repeat(1000), raw: 'y'.repeat(1000) });
     const [row] = await repo.getByFolder('f-inbox', page);
-    expect(row.cleanBody.length).toBe(256);
+    expect(row.cleanBody.length).toBe(LIST_BODY_CHARS);
     expect(row.rawBody).toBeUndefined();
     expect(row.hasBody).toBe(true);
   });
@@ -366,14 +368,26 @@ describe('fixed-section list queries', () => {
     expect(await repo.getStarredCount()).toBe(0);
   });
 
-  it('getImportant orders by priority score then date, excluding Trash/Spam', async () => {
+  // Changed deliberately: the view used to be cut by score always. Breaks: in a
+  // list that reads newest first a new important email waits on a later page
+  // because its score is low, or because it has none yet.
+  it.each([['newest first', {}, ['lowpri', 'highpri']], ['by score, then date', { priorityFirst: true }, ['highpri', 'lowpri']]] as const)(
+    'getImportant pages %s, excluding Trash/Spam, on both read paths', async (_order, options, expected) => {
     add(db, { id: 'lowpri', tags: '|INBOX|important|', date: 99, priorityScore: null });
     add(db, { id: 'highpri', tags: '|INBOX|important|', date: 1, priorityScore: 80 });
     add(db, { id: 'trashed', tags: '|Trash|important|' });
 
-    expect(ids(await repo.getImportant())).toEqual(['highpri', 'lowpri']);
-    expect(await repo.getImportantCount()).toBe(2);
-    expect(ids(await repo.getImportant({ limit: 1, offset: 0 }))).toEqual(['highpri']);
+    const check = async () => {
+      expect(ids(await repo.getImportant({ ...options }))).toEqual(expected);
+      expect(await repo.getImportantCount()).toBe(2);
+      expect(ids(await repo.getImportant({ ...options, limit: 1, offset: 0 }))).toEqual([expected[0]]);
+      expect(ids(await repo.getImportant({ ...options, limit: 1, offset: 1 }))).toEqual([expected[1]]);
+    };
+    expect(repo.readModelReadsEnabled()).toBe(false);
+    await check();
+    new ReadModelMaintainer(() => db).backfillNow();
+    expect(repo.readModelReadsEnabled()).toBe(true);
+    await check();
   });
 
   // Trash/Spam copies are NOT excluded from this counter (unlike getImportantCount)
@@ -434,6 +448,20 @@ describe('fixed-section list queries', () => {
     const rows = await repo.getSnoozed();
     expect(rows.every((row) => typeof row.snoozeUntil === 'number')).toBe(true);
     expect(ids(rows)).toEqual(['asleep']);
+  });
+
+  // THE regression (LT-076): mail snoozed together came back in the order of its random thread ids,
+  // 6:19 AM, 7:53 AM, 1:33 PM, 10:52 AM, and each page cut that order.
+  it('lists mail that comes back together newest first, across its pages', async () => {
+    const dates: Record<string, number> = { z: 300, c: 100, a: 200, m: 400 };
+    for (const [id, date] of Object.entries(dates)) add(db, { id, tags: '|INBOX|snoozed|', date, snoozeUntil: 5000 });
+    add(db, { id: 'sooner', tags: '|INBOX|snoozed|', date: 1, snoozeUntil: 4000 });
+    // A conversation stands where its newest snoozed message puts it.
+    add(db, { id: 'old', thread: 'pair', tags: '|INBOX|snoozed|', date: 50, snoozeUntil: 5000 });
+    add(db, { id: 'new', thread: 'pair', tags: '|INBOX|snoozed|', date: 350, snoozeUntil: 5000 });
+    const page = (limit: number, offset: number) => db.prepare(snoozedThreadsPageSql()).all(limit, offset).map((row: any) => row.tid);
+    expect(page(10, 0)).toEqual(['sooner', 'm', 'pair', 'z', 'a', 'c']);
+    expect([...page(2, 0), ...page(2, 2), ...page(2, 4)]).toEqual(page(10, 0));
   });
 
   // The Snoozed set is tiny but the tag test is unindexable, so the plan must
@@ -782,9 +810,9 @@ describe('thread sections (legacy GROUP BY path)', () => {
   // from the inbox entirely.
   it('important-unread / starred / everything-else partition the folder exactly once each', async () => {
     const opts = { limit: 50, offset: 0, folderPath: 'INBOX' };
-    const impUnread = threads(await repo.getImportantUnread(opts));
-    const starred = threads(await repo.getStarredNotImportantUnread(opts));
-    const rest = threads(await repo.getEverythingElse(opts));
+    const impUnread = threads(await listSection(repo, 'grouped query', 'important_unread', opts));
+    const starred = threads(await listSection(repo, 'grouped query', 'starred', opts));
+    const rest = threads(await listSection(repo, 'grouped query', 'everything_else', opts));
 
     expect(impUnread).toEqual(new Set(['t-impunread']));
     expect(starred).toEqual(new Set(['t-star']));
@@ -803,16 +831,16 @@ describe('thread sections (legacy GROUP BY path)', () => {
   // it was inflating the "All Inboxes" unread badge.
   it('unread / read sections split on LIVE unread only, and are complementary', async () => {
     const opts = { limit: 50, offset: 0, folderPath: 'INBOX' };
-    expect(threads(await repo.getUnreadSection(opts))).toEqual(new Set(['t-impunread', 't-unread']));
-    expect(threads(await repo.getReadSection(opts))).toEqual(new Set(['t-star', 't-else', 't-else2']));
+    expect(threads(await listSection(repo, 'grouped query', 'unread', opts))).toEqual(new Set(['t-impunread', 't-unread']));
+    expect(threads(await listSection(repo, 'grouped query', 'read', opts))).toEqual(new Set(['t-star', 't-else', 't-else2']));
     expect(await repo.getSectionCount('unread', 'INBOX')).toBe(2);
     expect(await repo.getSectionCount('read', 'INBOX')).toBe(3);
   });
 
   it('important / not-important sections are complementary', async () => {
     const opts = { limit: 50, offset: 0, folderPath: 'INBOX' };
-    expect(threads(await repo.getImportantSection(opts))).toEqual(new Set(['t-impunread']));
-    expect(threads(await repo.getNotImportantSection(opts)))
+    expect(threads(await listSection(repo, 'grouped query', 'important', opts))).toEqual(new Set(['t-impunread']));
+    expect(threads(await listSection(repo, 'grouped query', 'not_important', opts)))
       .toEqual(new Set(['t-star', 't-else', 't-unread', 't-else2']));
     expect(await repo.getSectionCount('important', 'INBOX')).toBe(1);
     expect(await repo.getSectionCount('not_important', 'INBOX')).toBe(4);
@@ -822,8 +850,8 @@ describe('thread sections (legacy GROUP BY path)', () => {
   // consecutive pages must not repeat one.
   it('paginates sections by whole threads without overlap', async () => {
     const opts = { limit: 2, offset: 0, folderPath: 'INBOX' };
-    const first = threads(await repo.getEverythingElse(opts));
-    const second = threads(await repo.getEverythingElse({ ...opts, offset: 2 }));
+    const first = threads(await listSection(repo, 'grouped query', 'everything_else', opts));
+    const second = threads(await listSection(repo, 'grouped query', 'everything_else', { ...opts, offset: 2 }));
     expect(first.size).toBe(2);
     expect(second.size).toBe(1);
     expect([...first].filter((t) => second.has(t))).toEqual([]);
@@ -839,7 +867,7 @@ describe('thread sections (legacy GROUP BY path)', () => {
     expect(await repo.getSectionCount('everything_else', 'INBOX', { isFlagged: true })).toBe(0);
     expect(await repo.getSectionCount('everything_else', 'INBOX', { hasAttachments: true })).toBe(0);
     expect(await repo.getSectionCount('everything_else', 'INBOX', { noCategory: true })).toBe(3);
-    expect(threads(await repo.getEverythingElse(opts))).toContain('t-unread');
+    expect(threads(await listSection(repo, 'grouped query', 'everything_else', opts))).toContain('t-unread');
     // A filter object with nothing switched on must behave exactly like no filter
     // (an empty `AND` fragment would be a syntax error, a stray one would narrow
     // the section silently).
@@ -850,6 +878,129 @@ describe('thread sections (legacy GROUP BY path)', () => {
   it('counts across the whole mailbox when no folder is given, and 0 for an unknown section', async () => {
     expect(await repo.getSectionCount('important_unread')).toBe(1);
     expect(await repo.getSectionCount('nope', 'INBOX')).toBe(0);
+  });
+});
+
+// Loading the messages of the page's conversations is the one query EVERY list
+// runs. It used to ask for `COALESCE(thread_id, id) IN (…)`, which no index can
+// serve: opening any folder read every email in the mailbox to show 50.
+describe('loading the messages of a page', () => {
+  let db: Database.Database;
+  let repo: EmailRepository;
+  const originalEnv = process.env.SARVINBOX_READMODEL_READS;
+
+  beforeEach(() => {
+    delete process.env.SARVINBOX_READMODEL_READS;
+    db = newDb();
+    repo = new EmailRepository(() => db);
+    add(db, { id: 'a1', thread: 't-a', tags: '|INBOX|', date: 50 });
+    add(db, { id: 'a2', thread: 't-a', tags: '|INBOX|read|', date: 51 });
+    add(db, { id: 'z1', thread: 't-z', tags: '|INBOX|snoozed|', date: 40, snoozeUntil: 900 });
+    add(db, { id: 'z2', thread: 't-z', tags: '|INBOX|', date: 41 });
+    new ReadModelMaintainer(() => db).backfillNow();
+    // The backfill measured this four-email table, for which reading all of it
+    // is the best plan. Forget that, so the plans are those of a real mailbox.
+    db.exec('DELETE FROM sqlite_stat1; ANALYZE sqlite_schema;');
+  });
+
+  afterEach(() => {
+    if (originalEnv === undefined) delete process.env.SARVINBOX_READMODEL_READS;
+    else process.env.SARVINBOX_READMODEL_READS = originalEnv;
+    db.close();
+  });
+
+  /** The plan of the row-loading query `run` really executes. */
+  async function rowQueryPlan(run: () => Promise<unknown>): Promise<string> {
+    const seen: Array<{ sql: string; params: unknown[] }> = [];
+    const prepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      const statement = prepare(sql);
+      if (/clean_body/.test(sql) && /FROM emails\s/.test(sql)) {
+        const all = statement.all.bind(statement);
+        statement.all = ((...params: unknown[]) => { seen.push({ sql, params }); return all(...params); }) as typeof statement.all;
+      }
+      return statement;
+    }) as typeof db.prepare);
+    try { await run(); } finally { spy.mockRestore(); }
+    expect(seen).toHaveLength(1);
+    return (db.prepare(`EXPLAIN QUERY PLAN ${seen[0].sql}`).all(...seen[0].params) as Array<{ detail: string }>)
+      .map((row) => row.detail).join(' | ');
+  }
+
+  // Breaks: a folder, a section or the Snoozed view gets slower with every email
+  // in the mailbox instead of with the size of its page.
+  it.each([
+    ['a folder or section page', () => repo.listFolderFast('f-inbox', page), undefined],
+    ['a section page before the read model is ready', () => listSection(repo, 'grouped query', 'unread', { ...page, folderPath: 'INBOX' }), '0'],
+  ] as Array<[string, () => Promise<unknown>, string | undefined]>)('finds the messages of %s through the thread index', async (_name, run, readModel) => {
+    if (readModel) process.env.SARVINBOX_READMODEL_READS = readModel;
+    const plan = await rowQueryPlan(run);
+    expect(plan).toMatch(/SEARCH emails USING INDEX idx_emails_thread_id \(thread_id=\?\)/);
+  });
+
+  it('never scans the mailbox for the Snoozed page', async () => {
+    const plan = await rowQueryPlan(() => repo.getSnoozed());
+    expect(plan).toMatch(/SEARCH emails USING INDEX/);
+    expect(plan).not.toMatch(/SCAN emails\b/);
+  });
+
+  // Breaks: a conversation loses messages, or shows ones it does not own.
+  it('loads every message of the conversations, and for Snoozed only the snoozed ones', async () => {
+    expect(ids(await repo.listFolderFast('f-inbox', page))).toEqual(['a2', 'a1', 'z2', 'z1']);
+    expect(ids(await listSection(repo, 'grouped query', 'unread', { ...page, folderPath: 'INBOX' }))).toEqual(['a2', 'a1', 'z2', 'z1']);
+    expect(ids(await repo.getSnoozed())).toEqual(['z1']);
+  });
+});
+
+// "Sort by: Priority" is the reader's choice, and the window sorts each loaded
+// page by it. A page the database picked by the other order hides mail: with
+// newest first chosen, the newest important email sat on page 2.
+describe('order of the Important sections', () => {
+  let db: Database.Database;
+  let repo: EmailRepository;
+  const originalEnv = process.env.SARVINBOX_READMODEL_READS;
+
+  beforeEach(() => {
+    delete process.env.SARVINBOX_READMODEL_READS;
+    db = newDb();
+    repo = new EmailRepository(() => db);
+    add(db, { id: 'old-high', tags: '|INBOX|important|', date: 10, priorityScore: 90 });
+    add(db, { id: 'mid', tags: '|INBOX|important|', date: 20, priorityScore: 50 });
+    add(db, { id: 'new-unscored', tags: '|INBOX|important|', date: 30, priorityScore: null });
+    new ReadModelMaintainer(() => db).backfillNow();
+  });
+
+  afterEach(() => {
+    if (originalEnv === undefined) delete process.env.SARVINBOX_READMODEL_READS;
+    else process.env.SARVINBOX_READMODEL_READS = originalEnv;
+    db.close();
+  });
+
+  const firstPages = async (section: string, viewFilter?: ViewFilter): Promise<string[]> => {
+    const options = { limit: 1, folderPath: 'INBOX', viewFilter };
+    const pages: string[] = [];
+    for (const offset of [0, 1, 2]) {
+      const source = process.env.SARVINBOX_READMODEL_READS === '0' ? 'grouped query' : 'read model';
+      pages.push(...ids(await listSection(repo, source, section, { ...options, offset })));
+    }
+    return pages;
+  };
+
+  it.each(['important', 'important_unread'])('pages %s newest first unless priority order is asked for', async (section) => {
+    for (const readModel of [undefined, '0']) {
+      if (readModel) process.env.SARVINBOX_READMODEL_READS = readModel;
+      expect(await firstPages(section)).toEqual(['new-unscored', 'mid', 'old-high']);
+      expect(await firstPages(section, { isUnread: true })).toEqual(['new-unscored', 'mid', 'old-high']);
+      expect(await firstPages(section, { priorityFirst: true })).toEqual(['old-high', 'mid', 'new-unscored']);
+      delete process.env.SARVINBOX_READMODEL_READS;
+    }
+  });
+
+  // Breaks: choosing an order changes how many emails a section says it holds.
+  it('priority order never changes which mail a section holds', async () => {
+    expect(await repo.getSectionCount('important', 'INBOX', { priorityFirst: true })).toBe(3);
+    process.env.SARVINBOX_READMODEL_READS = '0';
+    expect(await repo.getSectionCount('important', 'INBOX', { priorityFirst: true })).toBe(3);
   });
 });
 
@@ -943,10 +1094,10 @@ describe('read-model fast paths (thread_folders)', () => {
   // `threads` plus a sort — invisible on a test mailbox, a stall on a real one.
   // Asserted against the repository's REAL exported SQL so the two can't drift.
   it.each([
-    ['starred', 'idx_threads_flagged'],
-    ['important', 'idx_threads_important'],
-  ] as const)('pages the %s view through %s, never a full scan of threads', (view, index) => {
-    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${flagViewPageSql(view)}`)
+    ['starred', 'newest', 'idx_threads_flagged'],
+    ['important', 'priority', 'idx_threads_important'],
+  ] as const)('pages the %s view (%s) through %s, never a full scan of threads', (view, order, index) => {
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${flagViewPageSql(view, order)}`)
       .all(50, 0) as Array<{ detail: string }>)
       .map((r) => r.detail)
       .join(' | ');
@@ -955,6 +1106,15 @@ describe('read-model fast paths (thread_folders)', () => {
     expect(plan).not.toMatch(/SCAN threads/);
     // The index order IS the query order, so there is no sort step to pay for.
     expect(plan).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/);
+  });
+
+  // Newest first has no index of its own. Breaks: every page of Important reads
+  // the whole `threads` table instead of the important conversations (or the
+  // newest ones, in order).
+  it('pages the important view newest first through an index', () => {
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${flagViewPageSql('important', 'newest')}`)
+      .all(50, 0) as Array<{ detail: string }>).map((r) => r.detail).join(' | ');
+    expect(plan).toMatch(/USING (COVERING )?INDEX (idx_threads_important|idx_threads_\w*date\w*)/);
   });
 
   // "All Email" has two implementations and a runtime kill-switch between them.
@@ -1036,7 +1196,7 @@ describe('read-model fast paths (thread_folders)', () => {
 
   // Section reads move to the read-model once backfill completes; an unknown
   // section name must return nothing rather than an unfiltered folder dump.
-  it('listSectionFast / countSectionFast mirror the legacy sections and reject unknown filters', async () => {
+  it('the read model mirrors the legacy sections and rejects unknown filters', async () => {
     for (const [filter, expected] of [
       ['important_unread', ['t-impunread']],
       ['starred', ['t-star']],
@@ -1046,15 +1206,13 @@ describe('read-model fast paths (thread_folders)', () => {
       ['not_important', ['t-star', 't-else', 't-unread']],
       ['read', ['t-star', 't-else']],
     ] as Array<[string, string[]]>) {
-      expect(threads(await repo.listSectionFast(filter, 'f-inbox', page))).toEqual(new Set(expected));
-      expect(repo.countSectionFast(filter, 'f-inbox')).toBe(expected.length);
-      // getSectionCount routes here automatically once the read-model is ready.
+      expect(threads(await listSection(repo, 'read model', filter, { ...page, folderPath: 'INBOX' }))).toEqual(new Set(expected));
       expect(await repo.getSectionCount(filter, 'INBOX')).toBe(expected.length);
     }
 
-    expect(await repo.listSectionFast('made_up', 'f-inbox', page)).toEqual([]);
-    expect(repo.countSectionFast('made_up', 'f-inbox')).toBe(0);
-    expect(repo.countSectionFast('unread', 'f-inbox', { isFlagged: true })).toBe(0);
+    expect(await listSection(repo, 'read model', 'made_up', { ...page, folderPath: 'INBOX' })).toEqual([]);
+    expect(await repo.getSectionCount('made_up', 'INBOX')).toBe(0);
+    expect(await repo.getSectionCount('unread', 'INBOX', { isFlagged: true })).toBe(0);
   });
 
   // An unknown folder path can't be resolved to a read-model key, so the count

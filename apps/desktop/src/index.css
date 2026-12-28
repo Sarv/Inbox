@@ -19,6 +19,8 @@
     --accent: 210 40% 96.1%;
     --accent-foreground: 222.2 47.4% 11.2%;
     --destructive: 0 84.2% 60.2%;
+    /* The red of words and icons (text-destructive). --destructive fills a button. */
+    --destructive-text: 0 84.2% 60.2%;
     --destructive-foreground: 210 40% 98%;
     --border: 214.3 31.8% 91.4%;
     --input: 214.3 31.8% 91.4%;
@@ -50,6 +52,8 @@
     --accent: 217.2 32.6% 17.5%;
     --accent-foreground: 210 40% 98%;
     --destructive: 0 62.8% 30.6%;
+    /* As text that dark red has a contrast of 2:1 here; this one has over 5:1 on every surface. */
+    --destructive-text: 0 85% 72%;
     --destructive-foreground: 210 40% 98%;
     --border: 217.2 32.6% 17.5%;
     --input: 217.2 32.6% 17.5%;
@@ -305,21 +309,39 @@ body {
   outline: none;
 }
 
-/* Table paste support */
+/* A table being written, as it goes out: as wide as its words, with its own lines, room
+   and colours, which stand in the message itself (withTableLines in composer-table.ts puts
+   them there for a pasted table without any). Where it says nothing about lines it goes out
+   without: dashes show where its cells are. */
 .tiptap table {
   border-collapse: collapse;
   margin: 0.5em 0;
-  width: 100%;
+  max-width: 100%;
 }
 
-.tiptap table td,
-.tiptap table th {
-  border: 1px solid hsl(var(--border));
-  padding: 0.5em;
-  text-align: left;
+.tiptap td,
+.tiptap th {
+  border: 1px dashed hsl(var(--border));
+  padding: 3px;
 }
 
-.tiptap table th {
-  background: hsl(var(--muted));
-  font-weight: 600;
+/* The lines of old mail: `border="1"`. */
+.tiptap table[border]:not([border^='0']) > tbody > tr > * {
+  border-style: solid;
+}
+
+.tiptap td > p,
+.tiptap th > p {
+  margin: 0;
+}
+
+/* In the window's bottom left corner, beside the bar of icons (AppSidebar: w-14, or w-48
+   when it is wide) and not on its Settings and Security buttons. In mail that is the foot
+   of the folder list (Sidebar: w-64), where the Undo card (w-60) fits. */
+.beside-app-sidebar {
+  left: calc(3.5rem + 0.5rem);
+}
+
+:root:has([data-app-sidebar='wide']) .beside-app-sidebar {
+  left: calc(12rem + 0.5rem);
 }

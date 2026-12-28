@@ -185,11 +185,41 @@ describe('ExtensionManager tooltips', () => {
   });
 });
 
+describe('uninstalling an extension', () => {
+  const tick = () => act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+  const press = async (button: HTMLElement) => { act(() => { button.dispatchEvent(new MouseEvent('click', { bubbles: true })); }); await tick(); };
+
+  // THE regression (LT-083): a system box asked, and the whole window stood still until it was answered.
+  // Breaks also when the extension is removed without a yes.
+  it('asks in the app itself, and removes it only after a yes', async () => {
+    const systemBox = vi.fn(() => true);
+    vi.stubGlobal('confirm', systemBox);
+    try {
+      const view = await mount(<ExtensionManager />);
+      await press(view.byLabel('Show details')!);
+      const buttonOf = (root: ParentNode, text: string) => [...root.querySelectorAll<HTMLElement>('button')].find((b) => b.textContent?.trim() === text)!;
+      const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+
+      await press(buttonOf(view.container, 'Uninstall'));
+      // Changed deliberately (UNINSTALL-QUESTION-NAMELESS). Breaks: with several rows open the wrong one is removed, as the question named none.
+      expect(dialog()?.textContent).toContain('Uninstall OTP Finder?');
+      await press(buttonOf(dialog()!, 'Cancel'));
+      expect(dialog()).toBeNull();
+      expect(extensionsApi.uninstall).not.toHaveBeenCalled();
+
+      await press(buttonOf(view.container, 'Uninstall'));
+      await press(buttonOf(dialog()!, 'Uninstall'));
+      expect(extensionsApi.uninstall).toHaveBeenCalledExactlyOnceWith('com.example.otp');
+      expect(systemBox).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+});
+
 describe('ExtensionBrowser tooltips', () => {
   // Regression: Install is the button that grants a stranger's code its
   // permissions, and Refresh is the only way past a cached list.
   it('names Refresh and the per-extension install button', async () => {
-    const view = await mount(<ExtensionBrowser onInstalled={() => {}} />);
+    const view = await mount(<ExtensionBrowser installed={[]} onInstalled={() => {}} />);
 
     const refresh = view.all('button').find((b) => b.textContent?.includes('Refresh'))!;
     await hover(refresh);

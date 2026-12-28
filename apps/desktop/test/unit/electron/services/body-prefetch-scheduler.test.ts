@@ -64,7 +64,11 @@ class FakeTimeoutError extends Error {
   }
 }
 
-vi.mock('@sarvinbox/core', () => ({
+vi.mock('@sarvinbox/core', async () => ({
+  // The real ones: they decide what a log line may say about a failure or an account.
+  ...(await import('../../../helpers/core-log-helpers')),
+  // The real one: which body fields the window is told about is part of what is tested.
+  bodyFieldsOf: (await import('../../../../../../packages/core/src/utils/empty-body')).bodyFieldsOf,
   createLogger: () => ({
     // Captured, not discarded: the per-tick failure summary IS the feature under
     // test in the "tick summary" block below.
@@ -872,10 +876,23 @@ describe('the fetch batch', () => {
         channel: 'body:fetched',
         payload: {
           id: 'e1', folderId: 'INBOX', uid: 1,
-          rawBody: 'raw', cleanBody: 'clean', contentType: 'text/html',
+          rawBody: 'raw', cleanBody: 'clean', contentType: 'text/html', bodyEmpty: false,
         },
       },
     ]);
+    svc.stopBodyPrefetchScheduler();
+  });
+
+  // Breaks: mail downloaded in the background keeps "no file" on screen, and a PDF placed in the text is not shown until a reload.
+  it('tells the renderer which files the body had', async () => {
+    const files = { hasAttachments: true, attachmentCount: 1, attachmentNames: '["Report.pdf"]', attachmentSizes: '[9]' };
+    const a = makeAccount({ seeds: ['e1'] });
+    h.activeStorage = a.storage;
+    h.activeEngine = { ...a.engine, fetchBody: async () => ({ rawBody: 'raw', cleanBody: 'clean', contentType: 'text/html', files }) };
+    const svc = await load();
+    svc.startBodyPrefetchScheduler();
+    await advance(FIRST_DELAY_MS);
+    expect(h.window!.sent[0]!.payload).toMatchObject({ id: 'e1', ...files });
     svc.stopBodyPrefetchScheduler();
   });
 
@@ -1246,6 +1263,41 @@ describe('seed-window rotation', () => {
   });
 });
 
+// Breaks: app.log spells out the user's address, which is what an account id is made of.
+describe('the account in a log line', () => {
+  const ID = 'acct-asha-acme-example--mail-acme-example';
+  const LABEL = /acct#[0-9a-f]{8}/;
+
+  async function run(minutes: number, over: Partial<AccountState>, churning = false) {
+    const account = makeAccount(over);
+    h.runtimes = [[ID, { storage: account.storage, syncEngine: account.engine, smtpClient: null }]];
+    const svc = await load();
+    const { markConnectionUnstable } = await import('../../../../electron/services/connection-health');
+    if (churning) { markConnectionUnstable(account.engine); markConnectionUnstable(account.engine); }
+    svc.startBodyPrefetchScheduler();
+    await advance(FIRST_DELAY_MS + minutes * 60_000);
+    svc.stopBodyPrefetchScheduler();
+    expect(h.logs.join('\n')).not.toMatch(/asha|acme/);
+    return account.state;
+  }
+
+  it('is its label when a round is done and when the time for one is up', async () => {
+    await run(0, { seeds: ['e1'] });
+    expect(h.logs.find((line) => line.includes('Tick complete'))).toMatch(LABEL);
+
+    h.logs = [];
+    await run(6, { seeds: Array.from({ length: 30 }, (_, i) => `e${i + 1}`), fetchDelayMs: TICK_BUDGET_MS });
+    expect(h.logs.find((line) => line.includes('tick budget'))).toMatch(LABEL);
+  });
+
+  // And one line for the whole wait, not one per round.
+  it('is its label when a churning connection is left alone', async () => {
+    const state = await run(1, { seeds: ['e1'], remaining: 5 }, true);
+    expect(state.fetched).toEqual([]);
+    expect(h.logs.filter((line) => line.includes('skipping'))).toEqual([expect.stringMatching(LABEL)]);
+  });
+});
+
 describe('multi-account fan-out', () => {
   it('prefetches for the active account and every CONNECTED background account', async () => {
     const active = makeAccount({ seeds: ['a1'] });
@@ -1429,7 +1481,7 @@ describe('classifyBodyFetchFailure', () => {
 
   // A single-budget timeout (or a duck-typed one from an older path) has no
   // phase; it must still be recognised as a timeout rather than falling through
-  // to its raw message.
+  // to its class.
   it('labels a phase-less timeout as a plain timeout', () => {
     expect(svc.classifyBodyFetchFailure(new FakeTimeoutError('Timeout'))).toBe('timeout');
     expect(svc.classifyBodyFetchFailure({ isTimeout: true })).toBe('timeout');
@@ -1445,18 +1497,22 @@ describe('classifyBodyFetchFailure', () => {
   // Cardinality guard: without it a 200-body tick of "No message found for UID
   // <n>" produces 200 buckets and the summary is longer than the batch it
   // summarises — i.e. a per-item log wearing an aggregate's name.
-  it('collapses the digits out of a message so one fault is one bucket', () => {
-    const first = svc.classifyBodyFetchFailure(new Error('No message found for UID 27290'));
-    const second = svc.classifyBodyFetchFailure(new Error('No message found for UID 4'));
-    expect(first).toBe('No message found for UID N');
-    expect(second).toBe(first);
+  it('puts the same failure of different messages in one bucket', () => {
+    const failed = (uid: number) => svc.classifyBodyFetchFailure(Object.assign(new Error(`No message found for UID ${uid}`), { code: 'FETCH_ERROR' }));
+    expect(failed(27290)).toBe('FETCH_ERROR');
+    expect(failed(4)).toBe('FETCH_ERROR');
   });
 
-  it('truncates a long message and never yields an empty label', () => {
-    expect(svc.classifyBodyFetchFailure(new Error('x'.repeat(200)))).toHaveLength(60);
-    expect(svc.classifyBodyFetchFailure(new Error(''))).toBe('Error');
-    expect(svc.classifyBodyFetchFailure(undefined)).toBe('unknown');
-    expect(svc.classifyBodyFetchFailure('socket hang up')).toBe('socket hang up');
+  // Changed deliberately (sync-17): the label used to be the first 60 characters
+  // of the error's text. Breaks: the name of a folder the user made, or the
+  // server's own reply, is written to app.log, which users attach to bug reports.
+  it('names any other failure by its code or class, never by its text', () => {
+    const reply = 'NO SELECT Clients/Sentinel Acme failed';
+    expect(svc.classifyBodyFetchFailure(Object.assign(new Error(reply), { code: 'SELECT_FOLDER_ERROR' }))).toBe('SELECT_FOLDER_ERROR');
+    expect(svc.classifyBodyFetchFailure(Object.assign(new Error('folder "Sentinel" not found, deferred'), { code: 'BODY_FETCH_DEFERRED' }))).toBe('BODY_FETCH_DEFERRED');
+    expect(svc.classifyBodyFetchFailure(new Error(reply))).toBe('Error');
+    expect(svc.classifyBodyFetchFailure(reply)).toBe('string');
+    expect(svc.classifyBodyFetchFailure(undefined)).toBe('undefined');
   });
 });
 
@@ -1542,11 +1598,12 @@ describe('the tick summary line', () => {
   it('stays a single line for a full-size failing tick', async () => {
     const seeds = Array.from({ length: SEED_PER_TICK }, (_, i) => `s${i}`);
     const a = makeAccount({ seeds, remaining: SEED_PER_TICK });
-    for (const id of seeds) a.state.fetchErrors.set(id, new Error(`Connection ${id} closed`));
+    for (const id of seeds) a.state.fetchErrors.set(id, Object.assign(new Error(`Connection ${id} closed`), { code: 'ECONNRESET' }));
     await runOneTick(a);
 
     expect(tickLine()).toContain(`0/${SEED_PER_TICK} bodies fetched`);
-    expect(tickLine()).toContain(`Connection sN closed x${SEED_PER_TICK}`);
-    expect(h.logs.filter((line) => line.includes('Connection sN closed'))).toHaveLength(1);
+    expect(tickLine()).toContain(`ECONNRESET x${SEED_PER_TICK}`);
+    expect(h.logs.filter((line) => line.includes('ECONNRESET'))).toHaveLength(1);
+    expect(h.logs.filter((line) => line.includes('Connection s'))).toEqual([]);
   });
 });

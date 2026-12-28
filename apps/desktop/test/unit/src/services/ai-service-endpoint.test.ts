@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { makeAICompletion, providerBaseUrl, testProvider, type AIProvider } from '../../../../src/services/ai-service';
+import { getAIHealth, makeAICompletion, providerBaseUrl, reportAIHealthy, testProvider, type AIProvider } from '../../../../src/services/ai-service';
 
 // CASA audit I-7, renderer side. A keyless Custom request or a just-typed key
-// goes straight from the renderer to the provider's address, a Sarv request is
+// goes straight from the renderer to the provider's https address (through main
+// to a model server on this computer), a Sarv request is
 // sent by main with the bearer main attaches (CASA I-2), and saved providers
 // come back from localStorage without passing the endpoint field's check.
 // providerBaseUrl holds every such request to the shared transport rule before
@@ -68,6 +69,54 @@ describe('providerBaseUrl', () => {
   });
 });
 
+describe('the "AI is inactive" banner', () => {
+  const save = (provider: AIProvider) => store.set(AI_SETTINGS_KEY, JSON.stringify({ providers: [provider] }));
+  const ask = () => makeAICompletion({ systemPrompt: 'system', userPrompt: 'user' }).then(() => 'answered', () => 'failed');
+  const fails = (status: number) => { fetchMock.mockImplementation(async () => new Response('{}', { status, headers: { 'retry-after': '0' } })); };
+  const server = keylessCustom('https://models.ours.example/v1');
+  beforeEach(() => { reportAIHealthy(); });
+  afterEach(() => { reportAIHealthy(); });
+
+  // Breaks: one busy moment of the provider in a Polish or summary, whose own dialog says
+  // so, calls the whole AI inactive and pauses the background split.
+  it.each([429, 500, 503])('waits for a second request in a row that finds the provider busy (%s)', async (status) => {
+    save(server);
+    fails(status);
+    expect(await ask()).toBe('failed');
+    expect(getAIHealth().healthy).toBe(true);
+    fetchMock.mockImplementation(async () => chat());
+    expect(await ask()).toBe('answered');
+    fails(status);
+    await ask();
+    expect(getAIHealth().healthy).toBe(true); // counted anew after an answer
+    await ask();
+    expect(getAIHealth()).toMatchObject({ healthy: false, status });
+  });
+
+  // Breaks: a refused key or an empty balance is no longer reported at once.
+  it.each([401, 402])('comes at once for a request the provider refuses (%s)', async (status) => {
+    save(server);
+    fails(status);
+    await ask();
+    expect(getAIHealth()).toMatchObject({ healthy: false, status });
+  });
+
+  // Breaks: "Test" succeeds and the banner goes, but main, which paused sorting for up to
+  // 15 minutes, never hears of it: no mail is sorted and nothing says why.
+  it('has main take up sorting again after a successful Test of the provider in use', async () => {
+    const setAIConfig = vi.fn();
+    (globalThis as any).window.electronAPI.agent = { setAIConfig };
+    save(server);
+    await testProvider(server);
+    await vi.waitFor(() => expect(setAIConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: server.id, model: 'm' })));
+    // Another provider's Test, or a failed one, says nothing about the one in use.
+    await testProvider({ ...server, id: 'other', isDefault: false });
+    fails(401);
+    await testProvider(server);
+    expect(setAIConfig).toHaveBeenCalledOnce();
+  });
+});
+
 describe('testProvider', () => {
   // THE renderer path: a saved Sarv provider on plain HTTP to another computer.
   // Breaks: the Sarv bearer is minted and sent unencrypted.
@@ -84,10 +133,12 @@ describe('testProvider', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  // Breaks: local model servers can no longer be tested.
-  it('tests a model server on this computer over plain HTTP', async () => {
+  // Breaks: local model servers can no longer be tested. Changed deliberately: main makes
+  // the request (with redirects refused), the window's page policy allows no http address.
+  it('tests a model server on this computer over plain HTTP, through main', async () => {
     await expect(testProvider(keylessCustom('http://localhost:11434/v1'))).resolves.toEqual({ success: true, message: 'Connection successful!' });
-    expect(fetchMock).toHaveBeenCalledWith('http://localhost:11434/v1/chat/completions', expect.objectContaining({ redirect: 'error' }));
+    expect(proxyFetch).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://localhost:11434/v1/chat/completions', method: 'POST', local: { apiKey: '' } }));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

@@ -78,6 +78,31 @@ describe('buildThreadMessages', () => {
     ]);
   });
 
+  // Breaks (LT-064): the drafter reads one person's address under another's name, and
+  // answers "Neha" as Bob, because the list of names is cut at the comma of "Singh, Neha".
+  it('labels everybody with their own name, or with none', async () => {
+    const toAddress = 'neha@x.test, bob@x.test';
+    await add({ id: 'e1', date: T0, toAddress, toNames: '"Singh, Neha", Bob', ccAddress: 'raj@x.test', ccNames: 'Rao, Raj' });
+    await add({ id: 'e2', date: T0 + 60, toAddress, toNames: 'Singh, Neha, Bob' });
+    const [now, storedBefore] = build();
+    expect(now).toMatchObject({ to: ['"Singh, Neha" <neha@x.test>', 'Bob <bob@x.test>'], cc: ['"Rao, Raj" <raj@x.test>'] });
+    expect(storedBefore!.to).toEqual(['neha@x.test', 'bob@x.test']);
+  });
+
+  // Breaks (LT-064): the drafter reads the user's own last message as sent to somebody
+  // called '"Menon' and to 'Ravi" <ravi@x.test>': a message the user sent has the names in
+  // the list of addresses, and no list of names beside it.
+  it('keeps the people of a message the user sent whole', async () => {
+    const people = ['"Menon, Ravi" <ravi@x.test>', 'Bob <bob@x.test>', 'kim@x.test'];
+    await add({
+      id: 'e1', date: T0, fromAddress: 'me@me.test',
+      toAddress: people.join(', '), toNames: '', ccAddress: '"Singh, Neha" <neha@x.test>, "Dr. Lee, Jr." <lee@x.test>', ccNames: '',
+    });
+    expect(build(['me@me.test'])[0]).toMatchObject({
+      to: people, cc: ['"Singh, Neha" <neha@x.test>', '"Dr. Lee, Jr." <lee@x.test>'], isFromUser: true,
+    });
+  });
+
   // Breaks: a draft (either shape) or a Trash copy reaches the drafter as a message.
   it('never includes a draft or a Trash copy', async () => {
     await add({ id: 'e1', date: T0 });

@@ -9,6 +9,8 @@ import { describe, expect, it, vi } from 'vitest';
 // change: a threaded email is categorized from its own cleaned raw body. The
 // helper takes no storage at all, so it cannot read any cache.
 
+// No account registry here: the run uses the address its start options carry.
+vi.mock('../../../../electron/services/accounts-registry', () => ({ resolveAccountIdentity: () => ({ email: '', name: '', aliases: [] }) }));
 vi.mock('../../../../electron/shared', () => ({ getMainWindow: vi.fn(), requireStorage: vi.fn() }));
 vi.mock('../../../../electron/services/net-fetch', () => ({ chromiumFetch: vi.fn() }));
 

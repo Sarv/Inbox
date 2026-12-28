@@ -1,6 +1,6 @@
 import type { AvailablePanel } from '@sarvinbox/core';
 import { PANEL_BRIDGE_CHANNEL, parsePanelRequest } from '@sarvinbox/core/panel-bridge';
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 /**
  * One extension panel, in a sandboxed iframe.
@@ -104,6 +104,24 @@ export function ExtensionPanelFrame({
       payload: { id: currentMessageId ?? null },
     });
   }, [currentMessageId, currentAccountId, post]);
+
+  // The address that did not load. Held by address: another panel of this extension starts afresh.
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  useEffect(
+    () => window.electronAPI.extensions.onPanelFailed?.(({ extensionId }) => {
+      if (extensionId === available.extensionId) setFailedUrl(available.url);
+    }),
+    [available.extensionId, available.url]
+  );
+
+  if (failedUrl === available.url) {
+    return (
+      <p role="alert" className="p-4 text-sm text-muted-foreground">
+        This panel could not be opened. Close it and open it again. If that does not help, install{' '}
+        {available.extensionName} again under Extensions.
+      </p>
+    );
+  }
 
   return (
     <iframe

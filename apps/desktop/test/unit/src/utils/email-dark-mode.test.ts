@@ -552,6 +552,13 @@ describe('applyEmailDarkMode: the inversion', () => {
     expect(lightnessOf(/color:([^;}]+)/.exec(out)![1]!.trim())).toBeGreaterThan(0.6);
   });
 
+  // Breaks: a message without an <html> tag loses its whole stylesheet: the parser keeps that in
+  // the head, and only the body came back.
+  it('keeps the stylesheet that stands before a <body> without an <html>', () => {
+    const out = invert('<head><style>.a{padding:4px}</style></head><body bgcolor="#ffffff"><p class="a">hi</p></body>');
+    expect(out).toMatch(/^<style>\.a\{padding:4px\}<\/style><body /);
+  });
+
   // Regression: HTML4 presentational attributes are still how designed mail
   // paints its shell. Miss them and the message keeps a white table on a dark
   // page.

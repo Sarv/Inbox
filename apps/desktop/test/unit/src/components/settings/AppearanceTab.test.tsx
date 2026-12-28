@@ -36,6 +36,13 @@ describe('AppearanceTab', () => {
     expect(aside?.parentElement?.className).toContain('xl:grid-cols-');
   });
 
+  // Breaks (LT-119): the tab names a "Save Changes" button that is not on it.
+  it('names no button that is not there', () => {
+    const view = mount();
+    expect(view.container.textContent).toContain('Appearance changes apply and save immediately.');
+    expect(view.container.textContent).not.toMatch(/save changes/i);
+  });
+
   // Sticky is what keeps it on screen while the controls scroll — without it the
   // side column is no better than the old bottom-of-page placement on a long tab.
   it('keeps the preview column sticky', () => {
@@ -83,7 +90,7 @@ describe('AppearanceTab', () => {
     // there confusing readers who never turned it on.
     it('explains the limits only once it is on', () => {
       const view = mount();
-      const caveat = () => view.container.textContent?.includes('best effort on their');
+      const caveat = () => view.container.textContent?.includes('some messages may look different from');
 
       expect(caveat()).toBe(false);
       toggle(view.byLabel('Dark email bodies'));

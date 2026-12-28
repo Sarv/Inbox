@@ -5,6 +5,7 @@ import {
   aliasesOf,
   normalizeIdentities,
   sendAsFrom,
+  withSavedNamesAndAliases,
 } from '../../../../src/store/identities';
 
 // These govern which addresses an account may send as, and the exact From header
@@ -89,5 +90,39 @@ describe('addAlias', () => {
     expect(addAlias('me@example.com', [], 'nope').ok).toBe(false);
     expect(addAlias('me@example.com', [], 'ME@example.com').ok).toBe(false);
     expect(addAlias('me@example.com', ['a@example.com'], 'A@EXAMPLE.COM').ok).toBe(false);
+  });
+});
+
+// What breaks if this block fails: aliases and names set before the update never
+// reach main, those main still has are lost with the window's copy, or the
+// account list is written again on every start.
+describe('withSavedNamesAndAliases', () => {
+  const mine = { id: 'a', email: 'me@example.com', name: 'Me', identities: ['me@example.com', 'sales@example.com'] };
+  const other = { id: 'b', email: 'other@example.com', identities: ['other@example.com'] };
+
+  it('changes nothing when main holds the same, however it is written', () => {
+    expect(withSavedNamesAndAliases([mine, other], [{ ...mine, identities: ['sales@example.com'] }, { ...other, identities: [] }]))
+      .toEqual({ accounts: [mine, other], changed: false });
+    // A cleared name is stored as empty here and read back as none.
+    expect(withSavedNamesAndAliases([{ ...mine, name: '' }], [{ ...mine, name: undefined }]).changed).toBe(false);
+  });
+
+  it.each([
+    ['a name main does not have', mine, { ...mine, name: undefined }],
+    ['a name that was cleared', { ...mine, name: '' }, mine],
+    ['an alias main does not have', mine, { ...mine, identities: [] }],
+    ['aliases main could not read', mine, { ...mine, identities: undefined }],
+    ['an alias that was removed', mine, { ...mine, identities: ['sales@example.com', 'old@example.com'] }],
+  ])('keeps the window\'s own and asks for it to be sent: %s', (_what, account, saved) => {
+    expect(withSavedNamesAndAliases([account, other], [saved, other])).toEqual({ accounts: [account, other], changed: true });
+  });
+
+  it('takes from main what the window lost', () => {
+    const lost = { id: 'a', email: 'me@example.com', identities: ['me@example.com'] };
+    expect(withSavedNamesAndAliases([lost, other], [mine])).toEqual({ accounts: [mine, other], changed: true });
+  });
+
+  it('says nothing about an account main does not list', () => {
+    expect(withSavedNamesAndAliases([mine], [])).toEqual({ accounts: [mine], changed: false });
   });
 });

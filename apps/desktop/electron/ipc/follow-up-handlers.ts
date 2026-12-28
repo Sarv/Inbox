@@ -12,7 +12,7 @@ import { ipcMain } from 'electron';
 
 import { followUpStores } from '../services/follow-up-checker';
 import { resolveFollowUpDueAt } from '../services/follow-up-schedule';
-import { getStorage, getStorageFor } from '../shared';
+import { getStorage, getStorageFor, sendToWindow } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('follow-up-handlers');
@@ -41,7 +41,7 @@ export async function recordFollowUpForSend(
   const dueAt = resolveFollowUpDueAt(options.followUp, sentAt);
   if (dueAt === null || !storage || !messageId) return null;
   try {
-    return await storage.createFollowUp({
+    const recorded = await storage.createFollowUp({
       messageId,
       subject: options.subject || '',
       recipients: options.to.join(', '),
@@ -49,6 +49,9 @@ export async function recordFollowUpForSend(
       sentAt,
       dueAt,
     });
+    // The Follow-ups page, its badge and the thread's banner may be on screen.
+    sendToWindow('follow-ups:changed', { due: 0, replied: 0 });
+    return recorded;
   } catch (error) {
     logger.error('[FollowUp] Could not record the reminder for a sent message:', errorDiagnostic(error));
     return null;

@@ -67,6 +67,7 @@ const brokenStorage = {
   getFolder: broken,
   updateFolder: broken,
   getLabels: broken,
+  labelNameProblem: broken,
   createLabel: broken,
   updateLabel: broken,
   deleteLabel: broken,
@@ -129,7 +130,11 @@ describe('sentences our code wrote survive', () => {
     const duplicate = () => {
       throw Object.assign(new Error('UNIQUE constraint failed: labels.name (sentinel)'), { code: 'SQLITE_CONSTRAINT_UNIQUE' });
     };
-    h.storage = { ...brokenStorage, createLabel: duplicate, updateLabel: duplicate };
+    // The name was free when it was checked, and taken when it was written.
+    h.storage = {
+      ...brokenStorage, labelNameProblem: async () => undefined, getLabels: async () => [{ id: 'l1', name: 'Old' }],
+      createLabel: duplicate, updateLabel: duplicate,
+    };
     h.resolve = async () => ({ storage: h.storage, syncEngine: null });
 
     const answer = await invoke(channel, ...args);
@@ -152,13 +157,17 @@ describe('sentences our code wrote survive', () => {
   // The fixed refusals are sentences of ours, not caught errors: unchanged,
   // and not logged as failures.
   it('keeps the not-found and required-field answers as they were', async () => {
-    h.storage = { ...brokenStorage, getFolder: async () => null, updateLabel: async () => null };
+    h.storage = { ...brokenStorage, getFolder: async () => null, getLabels: async () => [{ id: 'l2', name: 'Clients' }], updateLabel: async () => null };
     h.resolve = async () => ({ storage: h.storage, syncEngine: null });
     h.setEmailLabel = async () => 'missing';
 
     expect(await invoke('folders:setSyncPolicy', 'f1', {})).toEqual({ success: false, error: 'Folder not found' });
     expect(await invoke('labels:create', { name: '  ' })).toEqual({ success: false, error: 'Label name is required' });
+    expect(await invoke('labels:create', { name: ' / ' })).toEqual({ success: false, error: 'Label name is required' });
     expect(await invoke('labels:update', 'l1', { name: 'x' })).toEqual({ success: false, error: 'Label not found' });
+    // Deleted between the look and the write.
+    expect(await invoke('labels:update', 'l2', { name: 'x' })).toEqual({ success: false, error: 'Label not found' });
+    expect(await invoke('labels:update', 'l2', { name: '/' })).toEqual({ success: false, error: 'Label name is required' });
     expect(await invoke('emails:setLabel', 'e1', '', true)).toEqual({ success: false, error: 'Label is required' });
     expect(await invoke('emails:setLabel', 'e1', 'Receipts', true)).toEqual({ success: false, error: 'Email not found' });
     expect(logs.lines).toEqual([]);

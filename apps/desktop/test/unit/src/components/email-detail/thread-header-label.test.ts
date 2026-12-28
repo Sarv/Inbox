@@ -84,9 +84,18 @@ describe('threadHeaderLabel', () => {
   // (loop-me-in). There is no message count to show there — one stored message —
   // so the count must not leak into the sentence.
   it('describes a single visible email as a forwarded conversation', () => {
-    const forwarded = [email({ id: 'a', date: TEN_AM })];
+    for (const subject of ['Fwd: Offer', 'FW: Offer', 'WG: Angebot', 'Tr: Offre']) {
+      expect(threadHeaderLabel([email({ id: 'a', date: TEN_AM, subject })], 1)).toBe('Alice Chen forwarded a conversation');
+    }
+  });
 
-    expect(threadHeaderLabel(forwarded, 1)).toBe('Alice Chen forwarded a conversation');
+  // THE regression (R-23): "forwarded a conversation" above an ordinary reply
+  // with the earlier mail quoted under it, and above a mail folded with its copy.
+  it('says that somebody forwarded only what was forwarded', () => {
+    for (const subject of ['Re: Offer', 'Re: Fwd: Offer', 'Offer', 'Forward planning: Q3', null]) {
+      expect(threadHeaderLabel([email({ id: 'a', date: TEN_AM, subject: subject as never })], 1)).toBe('Alice Chen');
+    }
+    expect(threadHeaderLabel([email({ id: 'a', date: TEN_AM, subject: 'Fwd: Offer' })], 2)).toBe('Alice Chen (2)');
   });
 
   // Machine senders (noreply@…) routinely have no display name; the header must

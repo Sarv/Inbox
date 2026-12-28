@@ -1,6 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import Database from 'better-sqlite3';
+import { describe, expect, it, vi } from 'vitest';
 
 import { processingBreakdown } from '../../src/repositories/agent-eligibility';
+import { AgentRepository } from '../../src/repositories/agent-repository';
+import { AIRepository } from '../../src/repositories/ai-repository';
 import { newMigratedDb } from '../../src/test-support/test-db';
 
 /**
@@ -26,7 +33,8 @@ function seed(
   tags: string,
   opts: {
     body?: string;
-    aiProcessed?: boolean;
+    /** Closed by the AI pipelines; `true` with a verdict of the AI, 'without' with none. */
+    aiProcessed?: boolean | 'without';
     /** agent pipeline state — separate from aiProcessed, see agentPending. */
     agentStatus?: 'pending' | 'done';
     extractionDone?: boolean;
@@ -44,12 +52,13 @@ function seed(
     `INSERT INTO emails (id, message_id, thread_id, folder_id, uid, tags,
        subject, from_address, date, raw_body, clean_body,
        raw_body_len, clean_body_len, content_type, content_hash, ai_processed_at,
-       agent_status, extraction_status)
-     VALUES (?, ?, ?, 'f1', ?, ?, 's', 'a@b.com', ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?)`,
+       agent_status, extraction_status, ai_categories)
+     VALUES (?, ?, ?, 'f1', ?, ?, 's', 'a@b.com', ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?, ?)`,
   ).run(
     `e${n}`, `<m${n}@x>`, `t${n}`, n, tags, opts.old ? 1 : 1_000_000 + n,
     body, body, body.length, body.length, `h${n}`, opts.aiProcessed ? 1 : null,
     opts.agentStatus ?? null, opts.extractionDone === false ? 'pending' : 'done',
+    opts.aiProcessed === true ? '||' : null,
   );
 }
 
@@ -172,6 +181,65 @@ describe('processingBreakdown — eligibility', () => {
     expect(b.aiProcessed).toBe(1);
     // Both are still unread with a body, so the pool row counts both.
     expect(b.unreadWithBody).toBe(2);
+  });
+
+  // Breaks: "Sorted by the AI 25,000" and "100% complete" in a mailbox whose AI was never
+  // switched on, because mail closed without it is counted as the AI's work.
+  it('counts as the AI\'s only the mail it gave a verdict on', () => {
+    const db = fresh();
+    seed(db, '|INBOX|', { body: 'hello', aiProcessed: 'without', agentStatus: 'done' });
+    seed(db, '|INBOX|read|', { body: 'hello', aiProcessed: 'without', agentStatus: 'done' });
+    seed(db, '|INBOX|', { body: 'hello', aiProcessed: true, agentStatus: 'done' });
+    seed(db, '|INBOX|', { body: 'hello' });
+    // A "Process More" run writes its verdict as reasoning, which may be empty.
+    db.prepare("UPDATE emails SET ai_reasoning = '' WHERE id = 'e2'").run();
+    expect(processingBreakdown(db)).toMatchObject({ aiProcessed: 2, closedWithoutAI: 1 });
+    expect(new AgentRepository(() => db).getAiActionCounts().categorized).toBe(2);
+  });
+
+  // Breaks: the open AI page reads the whole mailbox several times every 30 seconds, on the
+  // thread that draws the window, although nothing changed; or its counts stand still while
+  // the AI works, or while another connection (a worker) writes.
+  it('reads the mailbox for that count only after something changed', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'verdicts-')), 'mail.db');
+    const first = fresh();
+    seed(first, '|INBOX|', { body: 'hello', aiProcessed: true });
+    seed(first, '|INBOX|', { body: 'hello' });
+    first.exec(`VACUUM INTO '${file}'`);
+    const db = new Database(file);
+    const worker = new Database(file);
+    const prepare = vi.spyOn(db, 'prepare');
+    const scans = () => prepare.mock.calls.filter(([sql]) => /ai_categories IS NOT NULL/.test(sql)).length;
+    const counts = () => [processingBreakdown(db).aiProcessed, processingBreakdown(db).closedWithoutAI, new AgentRepository(() => db).getAiActionCounts().categorized];
+    expect(counts()).toEqual([1, 0, 1]);
+    expect(counts()).toEqual([1, 0, 1]);
+    expect(scans()).toBe(1);
+    db.prepare("UPDATE emails SET ai_processed_at = 5, ai_categories = '|promotions|' WHERE id = 'e2'").run();
+    expect(counts()).toEqual([2, 0, 2]);
+    worker.prepare("UPDATE emails SET ai_categories = NULL WHERE id = 'e1'").run();
+    expect(counts()).toEqual([1, 1, 1]);
+    worker.prepare("DELETE FROM emails WHERE id = 'e2'").run();
+    expect(counts()).toEqual([0, 1, 0]);
+    expect(scans()).toBe(4);
+    // Another account's mailbox has its own count.
+    expect(processingBreakdown(first).aiProcessed).toBe(1);
+    for (const open of [db, worker]) open.close();
+    rmSync(dirname(file), { recursive: true });
+  });
+
+  // Breaks: "Process More" shows 6 pending emails for ever, because mail with a category of the
+  // user's own, or of the mail server, is counted but never taken by the run.
+  it('counts as pending exactly the mail a "Process More" run takes', async () => {
+    const db = fresh();
+    for (const set of [null, "manual_categories = '[\"invoice\"]'", 'gmail_categories_pending = 1', "server_categories = '[\"promotions\"]'", "server_categories = '[]'"]) {
+      seed(db, '|INBOX|', { body: 'hello' });
+      if (set) db.prepare(`UPDATE emails SET ${set} WHERE rowid = (SELECT MAX(rowid) FROM emails)`).run();
+    }
+    const ai = new AIRepository(() => db, (row) => row);
+    expect(processingBreakdown(db).eligibleNow).toBe(2);
+    expect(processingBreakdown(db, { recentWindow: 100 }).pending).toBe(processingBreakdown(db).eligibleNow);
+    expect(await ai.getUnprocessedEmailCount()).toBe(2);
+    expect(ai.getEligibleEmailsForAI(10)).toHaveLength(2);
   });
 
   // The two rows are built from the same exclusion list, so a Trash message can

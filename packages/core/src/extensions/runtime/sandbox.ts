@@ -668,9 +668,13 @@ export function startExtensionSandbox(
             await handler(action);
           } catch (error) {
             const explained = noticeNodeApi(entry.manifest.id, error);
-            entry.context.log.error(
-              `ui.onAction handler failed for '${action.action}': ${(explained as Error).message}`
-            );
+            send({
+              type: 'log',
+              extensionId: entry.manifest.id,
+              level: 'error',
+              message: `ui.onAction handler failed for '${action.action}': ${(explained as Error).message}`,
+              uncaught: true,
+            });
           }
         }
         return undefined;
@@ -755,7 +759,7 @@ export function startExtensionSandbox(
       const explained = noticeNodeApi(extensionId, error);
       const text =
         explained instanceof Error ? (explained.stack ?? explained.message) : String(explained);
-      send({ type: 'log', extensionId, level: 'error', message: `${kind}: ${text}` });
+      send({ type: 'log', extensionId, level: 'error', message: `${kind}: ${text}`, uncaught: true });
     },
   };
 }

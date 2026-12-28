@@ -1,6 +1,6 @@
 import { Loader2, ShieldAlert, ShieldCheck, ShieldQuestion, ShieldX, Shield } from 'lucide-react';
 
-import { LEVEL_COPY, LEVEL_RANK, PENDING_COPY, type SecurityLevel, type SecurityCheck } from '../../utils/email-security';
+import { LEVEL_COPY, LEVEL_RANK, PENDING_COPY, type SecurityLevel, type SecurityCheck, type SpamUserVerdict } from '../../utils/email-security';
 import { useSenderIdentity } from '../../utils/sender-identity';
 import { useEmailSecurity } from '../../utils/use-email-security';
 import { Tooltip } from '../Tooltip';
@@ -18,6 +18,8 @@ interface SecurityIndicatorProps {
   /** Stored spam filter score / reasons (emails.spam_score, emails.spam_reasons). */
   spamScore?: number | null;
   spamReasons?: string | null;
+  /** What the user said about it (emails.spam_user_verdict): Not spam overrules the filter. */
+  spamUserVerdict?: SpamUserVerdict;
   /**
    * False while the body is still being fetched. Bodies load lazily, so a
    * collapsed message usually has none yet — pass it and the shield says
@@ -77,10 +79,10 @@ const STATUS_TONE: Record<SecurityCheck['status'], string> = {
  * already been believed. A `caution` or `danger` is shown straight away even
  * so: those come from the headers, which arrived with the message.
  */
-export function SecurityIndicator({ emailId, fromName, fromAddress, html, authStatus, spamScore, spamReasons, bodyLoaded, accountId, className = '' }: SecurityIndicatorProps) {
+export function SecurityIndicator({ emailId, fromName, fromAddress, html, authStatus, spamScore, spamReasons, spamUserVerdict, bodyLoaded, accountId, className = '' }: SecurityIndicatorProps) {
   const identity = useSenderIdentity(fromAddress);
   const bimi = identity ? identity.bimi : null;
-  const assessment = useEmailSecurity({ emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi, accountId });
+  const assessment = useEmailSecurity({ emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, spamUserVerdict, bimi, accountId });
   const checking = assessment.pending && LEVEL_RANK[assessment.level] < LEVEL_RANK.caution;
   const Icon = checking ? Loader2 : ICON[assessment.level];
   const copy = checking ? PENDING_COPY : LEVEL_COPY[assessment.level];

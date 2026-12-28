@@ -132,5 +132,8 @@ describe('ImapFlowClient fetch header list', () => {
     // Its partner rides in on BULK_HEADER_NAMES; both are needed to decide the
     // route, so assert the pair rather than only the new name.
     expect(headers).toContain('list-unsubscribe');
+    // Without these Auto-send answers a bounce, or a mail that wants no automatic answer:
+    // a header nobody asked for looks like one the sender never wrote.
+    expect(headers).toEqual(expect.arrayContaining(['x-auto-response-suppress', 'return-path']));
   });
 });

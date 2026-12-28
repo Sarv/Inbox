@@ -1,23 +1,24 @@
 // @vitest-environment happy-dom
+// First: makes happy-dom faithful enough for the real DOMPurify (see the helper).
+import '../../../helpers/dompurify-dom';
+
 import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
 import { PGP_FAILURE_MESSAGE } from '@sarvinbox/core/pgp-failure';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import type { LocalCalendarAvailability } from '../../../../src/types/local-calendar';
-import { savedDraftContent, textToParagraphsHtml } from '../../../../src/utils/saved-draft-content';
+import { savedDraftContent, savedDraftRecipients, textToParagraphsHtml } from '../../../../src/utils/saved-draft-content';
+import { toldInNotices } from '../../../helpers/action-notices';
 
 // What breaks if this file fails: a draft reopened from Drafts comes back
 // wrong — an encrypted one as its "Encrypted message" placeholder (which the
 // next autosave then saves over the real draft), without its files, or no
 // longer encrypted, so the next save stores it in the clear.
 
-const originalAlert = window.alert;
-const mockAlert = () => { const alert = vi.fn(); window.alert = alert; return alert; };
 
 afterEach(() => {
   vi.restoreAllMocks();
-  window.alert = originalAlert;
   delete (window as any).electronAPI;
 });
 
@@ -31,10 +32,28 @@ const bridge = (over: { openDraft?: unknown; getAttachmentBase64?: unknown; getC
   return api;
 };
 
+describe('savedDraftRecipients', () => {
+  // Breaks (W27): a reopened draft has lost the names of the people it goes to,
+  // or a draft to nobody yet is not even offered the person it answers.
+  it('gives back the people with their names', () => {
+    expect(savedDraftRecipients({ toAddress: 'jane@example.org', toNames: 'Jane Doe', ccAddress: 'Lee <lee@example.org>', ccNames: '', bccAddress: 'al@example.org', bccNames: 'Al' }, 'x@example.org'))
+      .toEqual({ to: 'Jane Doe <jane@example.org>', cc: 'Lee <lee@example.org>', bcc: 'Al <al@example.org>' });
+    expect(savedDraftRecipients({ toAddress: '' }, 'x@example.org')).toEqual({ to: 'x@example.org', cc: '', bcc: '' });
+    expect(savedDraftRecipients({})).toEqual({ to: '', cc: '', bcc: '' });
+  });
+});
+
 describe('textToParagraphsHtml', () => {
   // Breaks: a plain-text draft reopens as one run-on line, or loses its blank lines.
   it('makes one paragraph per line, keeping empty lines', () => {
     expect(textToParagraphsHtml('one\n\ntwo')).toBe('<p>one</p><p>&nbsp;</p><p>two</p>');
+    expect(textToParagraphsHtml('one\r\ntwo')).toBe('<p>one</p><p>two</p>');
+  });
+
+  // Breaks (compose-4): `Write to <bob@x.com>` reopens without the address, or
+  // typed text runs as markup.
+  it('keeps angle brackets as text', () => {
+    expect(textToParagraphsHtml('Ask <bob@x.com> & co')).toBe('<p>Ask &lt;bob@x.com&gt; &amp; co</p>');
   });
 });
 
@@ -65,10 +84,10 @@ describe('savedDraftContent, app-local calendar availability', () => {
   });
 
   it('keeps legacy rows with no canonical Message-ID readable without looking up an unrelated row id', async () => {
-    const lookup = vi.fn(); const alert = mockAlert();
+    const lookup = vi.fn(); const told = await toldInNotices();
     bridge({ getCalendarAvailability: lookup });
     expect(await savedDraftContent({ id: 'legacy-local-row', cleanBody: 'Legacy draft' })).toEqual({ htmlContent: '<p>Legacy draft</p>', attachments: [], pgpEncrypted: false });
-    expect(lookup).not.toHaveBeenCalled(); expect(alert).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled(); expect(told).not.toHaveBeenCalled();
   });
 
   it('opens ordinary drafts when a successful metadata read confirms no saved calendar check', async () => {
@@ -84,10 +103,10 @@ describe('savedDraftContent, app-local calendar availability', () => {
       if (failure === 'rejected') throw new Error('Synthetic private storage failure');
       return failure === 'reported' ? { success: false, error: 'Synthetic private storage failure' } : undefined;
     });
-    const alert = mockAlert();
+    const told = await toldInNotices();
     const api = bridge({ getCalendarAvailability: lookup });
     expect(await savedDraftContent({ id: 'row', messageId: '<meeting@example.test>', accountId: 'account-b', cleanBody: 'A proposed time', attachmentNames: '["plan.pdf"]' })).toBeNull();
-    expect(alert).toHaveBeenCalledExactlyOnceWith('Could not load this draft’s saved calendar check. The draft was not opened. Please try again.');
+    expect(told).toHaveBeenCalledExactlyOnceWith('Could not load this draft’s saved calendar check. The draft was not opened. Please try again.');
     expect(api.emails.getAttachmentBase64).not.toHaveBeenCalled(); expect(api.pgp.openDraft).not.toHaveBeenCalled();
   });
 
@@ -131,6 +150,51 @@ describe('savedDraftContent, plain drafts', () => {
   });
 });
 
+describe('savedDraftContent, formatted drafts', () => {
+  const WRITTEN = '<h2>Plan</h2><p>Hi <strong>all</strong>, see <a target="_blank" rel="noopener noreferrer nofollow" href="https://example.test/x">this</a></p><ol><li><p>one</p></li></ol><p style="text-align: center;">end</p>';
+  const html = async (draft: Record<string, unknown>) => {
+    bridge();
+    return (await savedDraftContent({ id: 'd', cleanBody: 'Plan\n\nHi all', ...draft }))?.htmlContent;
+  };
+  // Breaks (compose-4): a reopened draft has lost its headings, bold text, links
+  // and lists, and the next save writes that over the good copy.
+  it.each(['html', 'multipart'])('reopens an %s draft exactly as it was written', async (contentType) => {
+    expect(await html({ contentType, rawBody: WRITTEN })).toBe(WRITTEN);
+  });
+
+  // Breaks: a text draft reopens as the source of the message, headers and all.
+  it('never shows the message source of a text draft', async () => {
+    const source = 'From: me@work.test\r\nSubject: Plan\r\n\r\nHi all';
+    expect(await html({ contentType: 'text', rawBody: source })).toBe('<p>Plan</p><p>&nbsp;</p><p>Hi all</p>');
+    expect(await html({ contentType: 'text', rawBody: source, cleanBody: '' })).toBe('');
+  });
+
+  // Breaks: an HTML draft whose HTML was not kept reopens blank.
+  it('falls back to the text of an HTML draft', async () => {
+    expect(await html({ contentType: 'html', rawBody: '' })).toBe('<p>Plan</p><p>&nbsp;</p><p>Hi all</p>');
+  });
+
+  // Breaks: a draft another client left on the server runs its script, or its
+  // event handler, in the app window. Plain and decrypted alike.
+  it('cleans the HTML before the editor sees it', async () => {
+    const hostile = '<p>Hi</p><script>alert(1)</script><img src="data:image/png;base64,AA==" onerror="alert(1)"><a href="javascript:alert(1)">x</a>';
+    bridge({ openDraft: { ok: true, contentType: 'html', body: hostile, attachments: [] } });
+    const opened = (await savedDraftContent({ id: 'd', pgpStatus: 'encrypted' }))?.htmlContent;
+    for (const shown of [opened, await html({ contentType: 'html', rawBody: hostile })]) {
+      expect(shown).toContain('<p>Hi</p>');
+      expect(shown).toContain('data:image/png;base64,AA==');
+      expect(shown).not.toMatch(/script|onerror|alert/);
+    }
+  });
+
+  // Breaks: a reopened forward goes out without the pictures it was saved with,
+  // and nobody is told. The editor is what keeps from loading them.
+  it('keeps every picture of the quoted mail', async () => {
+    const forward = '<p>Look</p><blockquote><p>Sale</p><img src="https://shop.test/a.png"></blockquote><img src="http://shop.test/b.png">';
+    expect(await html({ contentType: 'html', rawBody: forward })).toBe(forward);
+  });
+});
+
 describe('savedDraftContent, encrypted drafts', () => {
   const file = { filename: 'plan.pdf', contentType: 'application/pdf', size: 3, content: 'QUJD', encoding: 'base64' };
 
@@ -162,8 +226,8 @@ describe('savedDraftContent, encrypted drafts', () => {
         expect(await savedDraftContent({ id: 'd1', pgpStatus: 'encrypted' })).toBeNull();
       }
       expect(logs.lines).toEqual([
-        "[WARN] [Draft] Encrypted draft could not be opened { code: 'locked' }",
-        "[WARN] [Draft] Encrypted draft could not be opened { code: 'failed' }",
+        "[WARN] [EncryptedMessage] An encrypted message could not be opened { code: 'locked' }",
+        "[WARN] [EncryptedMessage] An encrypted message could not be opened { code: 'failed' }",
       ]);
     } finally {
       logs.stop();

@@ -1,3 +1,6 @@
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { findInboxFolder } from '@sarvinbox/core/folder-mapping';
+import { logger } from '@sarvinbox/core/logger';
 import {
   Sparkles,
   Tag,
@@ -11,7 +14,9 @@ import {
 import { useState, useEffect, useCallback } from 'react';
 
 import { isAIAssistEnabled } from '../../services/agent-settings';
+import { getDefaultProvider } from '../../services/ai-service';
 import { useEmailStore } from '../../store/email-store';
+import { openInboxCategory } from '../../utils/open-inbox-category';
 import { useConfirm } from '../ConfirmDialog';
 
 import { AIProgressPanel } from './AIProgressPanel';
@@ -24,9 +29,11 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
     aiCategoryCountsLastUpdate,
     aiProcessing,
     aiProcessingError,
-    loadAICategoryEmails,
+    folders,
     processEmailsForAICategorization,
   } = useEmailStore();
+  // The tiles count what a click on them lists: the Inbox, not archived mail as well.
+  const inboxId = findInboxFolder(folders)?.id;
 
   const { choose, confirmDialog } = useConfirm();
   // AI Assist gates the manual run too (processEmailsForAICategorization checks
@@ -45,6 +52,7 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
     noBody: number;
     readSkipped: number;
     aiProcessed: number;
+    closedWithoutAI: number;
     eligibleNow: number;
     unreadWithBody: number;
     unreadNoBody: number;
@@ -62,7 +70,7 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
           setCategoryDefs((result.data as CategoryDefinition[]).filter(d => d.isEnabled));
         }
       } catch (error) {
-        console.error('Failed to load category definitions:', error);
+        logger.error('Failed to load category definitions', errorDiagnostic(error));
       }
     };
     loadDefs();
@@ -70,20 +78,22 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
 
   // Load category counts
   useEffect(() => {
+    if (!inboxId) return; // The folders are not known yet: no number yet, rather than a wrong one.
+    let replaced = false;
     const loadCounts = async () => {
       try {
-        const result = await window.electronAPI.ai.getCategoryCounts();
-        if (result.success && result.data) {
+        const result = await window.electronAPI.ai.getCategoryCounts(inboxId);
+        if (!replaced && result.success && result.data) {
           setCategoryCounts(result.data as AICategoryCounts);
         }
       } catch (error) {
-        console.error('Failed to load AI category counts:', error);
+        logger.error('Failed to load AI category counts', errorDiagnostic(error));
       }
     };
     loadCounts();
     const interval = setInterval(loadCounts, 30000);
-    return () => clearInterval(interval);
-  }, [aiCategoryCountsLastUpdate]);
+    return () => { replaced = true; clearInterval(interval); };
+  }, [aiCategoryCountsLastUpdate, inboxId]);
 
   // Load unprocessed count
   useEffect(() => {
@@ -94,7 +104,7 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
           setUnprocessedCount(result.data);
         }
       } catch (error) {
-        console.error('Failed to load unprocessed count:', error);
+        logger.error('Failed to load unprocessed count', errorDiagnostic(error));
       }
     };
     loadUnprocessed();
@@ -111,7 +121,7 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
         const res = await anyApi.ai?.getProcessingBreakdown?.();
         if (res?.success && res.data) setBreakdown(res.data);
       } catch (error) {
-        console.error('Failed to load AI processing breakdown:', error);
+        logger.error('Failed to load AI processing breakdown', errorDiagnostic(error));
       }
     };
     loadBreakdown();
@@ -186,7 +196,10 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
   const pendingCount = breakdown?.pending
     ?? ((breakdown?.agentPending ?? 0) + unprocessedCount);
   const totalEmails = totalCategorized + pendingCount;
-  const progressPercent = totalEmails > 0 ? Math.round((totalCategorized / totalEmails) * 100) : 0;
+  // Rounded down: 100% only when nothing is waiting.
+  const progressPercent = totalEmails > 0 ? Math.floor((totalCategorized / totalEmails) * 100) : 0;
+  // Nothing is on its way to the AI, so there is no progress to show.
+  const aiRuns = aiAssistOn && !!getDefaultProvider();
 
   return (
     <div className="w-full min-w-0 space-y-4">
@@ -223,26 +236,30 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
           )}
 
           {/* Progress bar */}
-          <div className="h-2 bg-muted rounded-full overflow-hidden mb-2">
-            <div
-              className="h-full bg-purple-500 transition-all duration-500"
-              style={{ width: `${progressPercent}%` }}
-            />
-          </div>
+          {aiRuns && (
+            <div data-testid="ai-progress" className="h-2 bg-muted rounded-full overflow-hidden mb-2">
+              <div
+                className="h-full bg-purple-500 transition-all duration-500"
+                style={{ width: `${progressPercent}%` }}
+              />
+            </div>
+          )}
 
           {/* Stats */}
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <div className="flex items-center gap-4">
               <span className="flex items-center gap-1">
                 <CheckCircle2 className="h-3.5 w-3.5 text-green-500" />
-                {totalCategorized} processed
+                {totalCategorized.toLocaleString()} sorted by the AI
               </span>
-              <span className="flex items-center gap-1">
-                <CircleDashed className="h-3.5 w-3.5 text-amber-500" />
-                {pendingCount.toLocaleString()} pending
-              </span>
+              {aiRuns && (
+                <span className="flex items-center gap-1">
+                  <CircleDashed className="h-3.5 w-3.5 text-amber-500" />
+                  {pendingCount.toLocaleString()} pending
+                </span>
+              )}
             </div>
-            <span>{progressPercent}% complete</span>
+            {aiRuns && <span>{progressPercent}% complete</span>}
           </div>
 
           {/* Transparency breakdown — explains why "100% complete" can
@@ -255,9 +272,11 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
                 <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                   Processing breakdown
                 </h4>
-                <span className="text-[10px] text-muted-foreground">
-                  Why "100%" doesn't mean "all your emails"
-                </span>
+                {aiRuns && (
+                  <span className="text-[10px] text-muted-foreground">
+                    Why "100%" doesn't mean "all your emails"
+                  </span>
+                )}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-xs">
                 <BreakdownRow label="Total emails synced"             value={breakdown.total} />
@@ -271,10 +290,11 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
                     pending". "Waiting for the AI" is the row below. */}
                 <BreakdownRow label="Unread, body downloaded"         value={breakdown.unreadWithBody} />
                 <BreakdownRow label="Unread, body still missing"      value={breakdown.unreadNoBody} tone={breakdown.unreadNoBody > 0 ? 'warn' : undefined} />
-                <BreakdownRow label="Finished by the AI"              value={breakdown.aiProcessed} />
+                <BreakdownRow label="Sorted by the AI"                value={breakdown.aiProcessed} />
+                <BreakdownRow label="Not sorted by the AI (AI off, skipped or no answer)" value={breakdown.closedWithoutAI ?? 0} />
                 <BreakdownRow label="Waiting to be categorised"       value={breakdown.eligibleNow} tone={breakdown.eligibleNow > 0 ? 'info' : undefined} />
                 <BreakdownRow label="Waiting for priority + actions (current processing window)" value={breakdown.agentPending} tone={breakdown.agentPending > 0 ? 'info' : undefined} />
-                <BreakdownRow label="Agent processing finalized (all synced mail)" value={breakdown.agentDone} />
+                <BreakdownRow label="Gone through, with or without the AI (all synced mail)" value={breakdown.agentDone} />
               </div>
               {breakdown.unreadNoBody > 0 && (
                 <div className="mt-3 flex items-start justify-between gap-3">
@@ -333,7 +353,7 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
       {/* Dynamic category cards */}
       {hasCategorizedEmails && (
         <div className="space-y-3">
-          <h2 className="text-sm font-semibold">Unread conversations by category</h2>
+          <h2 className="text-sm font-semibold">Unread conversations in the Inbox by category</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {categoryDefs.map((def) => {
             const Icon = ICON_MAP[def.icon] || Tag;
@@ -345,7 +365,7 @@ export function AIBoxDashboard({ onNavigateToCategory }: { onNavigateToCategory?
                 key={def.slug}
                 onClick={() => {
                   if (onNavigateToCategory) onNavigateToCategory(def.slug);
-                  else void loadAICategoryEmails(def.slug);
+                  else void openInboxCategory(def.slug);
                 }}
                 className={`flex items-start gap-3 p-4 rounded-lg border text-left transition-colors hover:bg-accent/50 ${
                   count > 0 ? `${colorSet.bg} ${colorSet.border}` : 'bg-card border-border'

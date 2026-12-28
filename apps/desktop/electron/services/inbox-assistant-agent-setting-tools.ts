@@ -1,4 +1,4 @@
-import { addressTokens, classifyFolder, type EmailRecord, type FilterAction, type FilterCondition, type FilterRule, type FilterRuleInput, type FolderRecord } from '@sarvinbox/core';
+import { addressTokens, categoryNames, classifyFolder, labelNameProblem, type EmailRecord, type FilterAction, type FilterCondition, type FilterRule, type FilterRuleInput, type FolderRecord } from '@sarvinbox/core';
 
 import type { InboxAgentChangeAction, InboxAgentSettingKind } from '../../src/types/inbox-assistant-changes';
 
@@ -6,9 +6,9 @@ import {
   accountOf, InboxAgentToolError, oneLine, openAccount, optionalBoolean, optionalText, readArgs, roleFolders, selectedAccounts,
   type InboxAgentTool, type InboxAgentToolContext,
 } from './inbox-assistant-agent-tools';
-import { alreadyDone, conversationGuardsFor, destinationFolder, labelNameProblem, stagedProtection } from './inbox-assistant-agent-write-tools';
+import { alreadyDone, conversationGuardsFor, destinationFolder, stagedProtection } from './inbox-assistant-agent-write-tools';
 import { INBOX_AGENT_CHANGE_LIMITS, stageChangeSet, type HeldChangeSet, type StageTarget } from './inbox-assistant-change-sets';
-import { fullBody } from './inbox-assistant-retrieval';
+import { fullBody, type AssistantResearchStorage } from './inbox-assistant-retrieval';
 import {
   describeFilter, INBOX_AGENT_SETTING_LIMITS, senderChanges, senderFlags, senderWords, stageSettingChange,
   type HeldSettingChange, type SenderKind, type SettingPlan,
@@ -85,7 +85,7 @@ function readConditions(value: unknown): FilterCondition[] {
 
 interface CheckedActions { actions: FilterAction[]; folders: Map<string, FolderRecord>; newLabel?: string }
 
-async function readActions(value: unknown, folders: FolderRecord[], accountEmail: string, labels: string[]): Promise<CheckedActions> {
+async function readActions(value: unknown, folders: FolderRecord[], accountEmail: string, labels: string[], categories: string[]): Promise<CheckedActions> {
   if (!Array.isArray(value) || !value.length || value.length > INBOX_AGENT_SETTING_LIMITS.actions) throw new InboxAgentToolError(`"actions" must list 1 to ${INBOX_AGENT_SETTING_LIMITS.actions} actions.`);
   const checked: CheckedActions = { actions: [], folders: new Map() };
   for (const raw of value) {
@@ -105,7 +105,7 @@ async function readActions(value: unknown, folders: FolderRecord[], accountEmail
       if (!text) throw new InboxAgentToolError('applyLabel needs "value": the label name.');
       const known = labels.find(label => label.toLowerCase() === text.toLowerCase());
       if (!known) {
-        const problem = labelNameProblem(text, folders);
+        const problem = labelNameProblem(text, folders, categories);
         if (problem) throw new InboxAgentToolError(problem);
         checked.newLabel = text;
       }
@@ -203,6 +203,9 @@ async function accountLabels(context: InboxAgentToolContext, accountId: string):
   catch { throw new InboxAgentToolError('The labels of this account could not be read, so nothing was prepared.'); }
 }
 
+/** The account's AI categories: a new label cannot take the tag or the name of one. */
+const takenByCategories = (storage: AssistantResearchStorage): string[] => categoryNames(storage.getCategoryDefinitions?.() ?? []);
+
 const listFilters: InboxAgentTool = {
   activity: 'Reading filters',
   definition: {
@@ -263,7 +266,7 @@ const createFilter: InboxAgentTool = {
     const conditions = readConditions(args.conditions);
     const opened = await openAccount(context, account);
     if (!opened) throw new InboxAgentToolError(`${account.email} could not be opened, so nothing was prepared.`);
-    const checked = await readActions(args.actions, opened.folders, account.email, await accountLabels(context, account.id));
+    const checked = await readActions(args.actions, opened.folders, account.email, await accountLabels(context, account.id), takenByCategories(opened.mailbox.storage));
     const input: FilterRuleInput = { name, enabled: true, matchType: match, conditions, actions: checked.actions, stopProcessing: optionalBoolean(args, 'stop_processing') ?? false };
     const existing = await filterExisting(context, account, input, checked, label);
     const held = stage(context, {
@@ -311,7 +314,7 @@ const updateFilter: InboxAgentTool = {
     if (!opened) throw new InboxAgentToolError(`${account.email} could not be opened, so nothing was prepared.`);
     let checked: CheckedActions = { actions: ref.rule.actions, folders: new Map() };
     if (args.actions !== undefined) {
-      checked = await readActions(args.actions, opened.folders, account.email, await accountLabels(context, account.id));
+      checked = await readActions(args.actions, opened.folders, account.email, await accountLabels(context, account.id), takenByCategories(opened.mailbox.storage));
       updates.actions = checked.actions;
     }
     const stop = optionalBoolean(args, 'stop_processing');

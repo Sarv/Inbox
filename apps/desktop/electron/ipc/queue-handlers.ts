@@ -15,21 +15,22 @@
  * out with each row) and is resolved strictly — exactly that account, or an
  * error; never the account that happens to be active (outbox-target.ts).
  *
- * The SENDS lists, counts and whole-outbox actions cover every OPEN account's
- * outbox, the active one's first: a reply sent as another account (All
- * Inboxes) and scheduled, held or retrying lives in that account's outbox, and
- * the Outbox must show it, and Retry all must reach it. The failed IMAP
- * actions are still the active account's.
+ * The lists, counts and whole-list actions cover every OPEN account, the active
+ * one's first: a reply sent as another account (All Inboxes) and scheduled,
+ * held or retrying lives in that account's outbox, and an email of it that was
+ * archived there and never reached the server is among that account's failed
+ * actions. The Outbox must show both, and Retry all must reach them.
  */
 
-import { accountLogLabel, createLogger, failureCause } from '@sarvinbox/core';
+import { ACTION_NOT_PLACED_MESSAGE, accountLogLabel, createLogger, failureCause, isBeingSent, mayHaveBeenSent, messageIdKey, type PendingOperationRecord, type SyncEngine } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
+import { folderPathNames } from '../../src/config/folder-mapping';
 import { resolveNamedOrActiveAccountTarget } from '../services/account-target';
 import { listRegistryAccounts } from '../services/accounts-registry';
 import { isSendingConnected, notifyOutboxChanged, openOutboxes, retryEveryOutbox, retryOutboxOf, type OpenOutbox } from '../services/outbox-service';
 import { requireOutboxAccount, requireOutboxOwner, requireOutboxQueueFor, requireOutboxStorageFor } from '../services/outbox-target';
-import { requireStorage, getSyncEngine, getStorage, getCurrentAccountId } from '../shared';
+import { requireStorage, getStorage } from '../shared';
 import { ipcFailure, publicFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('queue-handlers');
@@ -72,12 +73,31 @@ function imapResponseCode(response: string | null | undefined): string | undefin
  */
 export function failedActionText(op: { lastError?: string | null; serverResponse?: string | null }): { lastError: string | null; lastErrorCode?: string } {
   if (!op.lastError && !op.serverResponse) return { lastError: null };
+  if (op.lastError === ACTION_NOT_PLACED_MESSAGE) return { lastError: ACTION_NOT_PLACED_MESSAGE };
   const code = imapResponseCode(op.serverResponse);
   const fallback = code ? `The server did not accept this change (${code}).` : ACTION_NOT_ACCEPTED_MESSAGE;
   // publicFailure's answer: a fixed sentence (and code), never the stored text.
   const shown = publicFailure(new Error([op.lastError, op.serverResponse].filter(Boolean).join(' ')), fallback);
   return shown.code ? { lastError: shown.message, lastErrorCode: shown.code } : { lastError: shown.message };
 }
+
+/** What `outbox:delete` answers for a send that is being transmitted at that moment. */
+export const DISCARD_TOO_LATE_MESSAGE = 'This message is already being sent.';
+
+/** The fields of a stored send the Outbox shows. */
+interface StoredSend {
+  to?: string[] | string; cc?: string[]; bcc?: string[]; subject?: string;
+  queued?: { at?: number; onlyTo?: string[] };
+}
+
+/**
+ * Whom a send in the Outbox still goes to: all its recipients, or only those
+ * the server refused while it took the message for the others.
+ */
+const recipientsOf = ({ to, cc, bcc, queued }: StoredSend): { to: string[]; cc: string[]; bcc: string[] } =>
+  (queued?.onlyTo?.length
+    ? { to: queued.onlyTo, cc: [], bcc: [] }
+    : { to: Array.isArray(to) ? to : to ? [to] : [], cc: cc ?? [], bcc: bcc ?? [] });
 
 /** What `outbox:retry` answers for an id that names no send in the outbox. */
 export const RETRY_NOT_IN_OUTBOX_MESSAGE = 'This message is no longer in the Outbox.';
@@ -106,31 +126,85 @@ async function readOpenOutboxes<T>(read: (outbox: OpenOutbox) => Promise<T>): Pr
   return results;
 }
 
+/**
+ * Whose row it is, for each open outbox: the account's id, named back on every
+ * action on the row, and, for one other than the active, the address it was
+ * added with (display only).
+ */
+function rowOwners(outboxes: OpenOutbox[]): (outbox: OpenOutbox) => { accountId: string | null; otherAccount: boolean; accountEmail: string } {
+  const active = getStorage();
+  const isOther = (outbox: OpenOutbox): boolean => (outbox.storage as unknown) !== active;
+  const addressOf = new Map<string, string>(
+    outboxes.some(isOther) ? listRegistryAccounts().map((account) => [account.id, account.email]) : [],
+  );
+  return (outbox) => ({
+    accountId: outbox.accountId,
+    otherAccount: isOther(outbox),
+    accountEmail: isOther(outbox) && outbox.accountId ? addressOf.get(outbox.accountId) ?? '' : '',
+  });
+}
+
+/** What a failed action shows of the email it is about; empty when that is not stored here (any more). */
+interface ActionSubject { subject?: string; sender?: string; folderName?: string; destinationName?: string }
+
+/** Which email each failed action is about, by the action's id: by its row, or by the Message-ID recorded with it. */
+async function emailOfActions(storage: OpenOutbox['storage'], ops: PendingOperationRecord[]): Promise<Map<number, ActionSubject>> {
+  const folders = await storage.getFolders();
+  const names = folderPathNames(folders);
+  const folderNames = new Map(folders.map((folder) => [folder.path, names.get(folder.id)]));
+  const messageIds = [...new Set(ops.flatMap((op) => op.messageId || []))];
+  const byMessageId = new Map((await storage.getRowIdentities?.({ messageIds }) ?? []).map((row) => [messageIdKey(row.messageId), row.id]));
+  const emailIdOf = (op: PendingOperationRecord): string | undefined =>
+    (op.data as { emailIdsByUid?: Record<string, string> } | null)?.emailIdsByUid?.[op.uid] ?? byMessageId.get(messageIdKey(op.messageId));
+  const titles = new Map((await storage.getEmailTitles?.([...new Set(ops.flatMap((op) => emailIdOf(op) ?? []))]) ?? []).map((title) => [title.id, title]));
+  return new Map(ops.map((op) => {
+    const title = titles.get(emailIdOf(op) ?? '');
+    const { destPath, label } = (op.data ?? {}) as { destPath?: string; label?: string };
+    return [op.id, {
+      ...(title ? { subject: title.subject ?? '', sender: title.fromName || title.fromAddress || '' } : {}),
+      folderName: folderNames.get(op.folderPath) ?? op.folderPath,
+      ...(destPath || label ? { destinationName: folderNames.get((destPath ?? label)!) ?? destPath ?? label } : {}),
+    }];
+  }));
+}
+
+/**
+ * Run `act` on every open account that has failed actions, side by side: one
+ * slow server holds back no other account. When one account's fails the answer
+ * is that failure, after all of them were tried.
+ */
+async function withFailedActions(act: (syncEngine: SyncEngine) => Promise<number>): Promise<number> {
+  const read = await readOpenOutboxes(async ({ storage }) => (await storage.getPendingOperationCounts()).failed);
+  const tried = await Promise.allSettled(read.filter(({ value }) => value > 0).map(async ({ outbox }) => {
+    const { syncEngine } = await resolveNamedOrActiveAccountTarget(outbox.accountId);
+    if (!syncEngine) throw new Error('No sync engine');
+    return act(syncEngine);
+  }));
+  notifyOutboxChanged();
+  const refused = tried.find((result) => result.status === 'rejected');
+  if (refused) throw refused.reason;
+  return tried.reduce((sum, result) => sum + (result.status === 'fulfilled' ? result.value : 0), 0);
+}
+
 export function registerQueueHandlers(): void {
   // ========== Outbox (SMTP sends) ==========
 
   /** Every send in every open outbox (the active account's first), shaped for display. */
   ipcMain.handle('outbox:list', async () => {
     try {
-      const active = getStorage();
       const read = await readOpenOutboxes((outbox) => outbox.storage.getAllSends());
-      // Another account's rows say whose they are, for the reader: the address
-      // the account was added with (display only — the actions name the id).
-      const others = read.filter(({ outbox }) => (outbox.storage as unknown) !== active);
-      const addressOf = new Map<string, string>(
-        others.length ? listRegistryAccounts().map((account) => [account.id, account.email]) : [],
-      );
-      const data = read.flatMap(({ outbox, value }) => value.map((s) => {
-        const payload = (s.payload ?? {}) as { to?: string[] | string; subject?: string };
-        const otherAccount = (outbox.storage as unknown) !== active;
+      const ownerOf = rowOwners(read.map(({ outbox }) => outbox));
+      // The oldest first by the time it was SENT, which a Retry does not change.
+      const sentAt = (s: { payload?: unknown; createdAt: number }) => ((s.payload ?? {}) as StoredSend).queued?.at ?? s.createdAt;
+      const data = read.flatMap(({ outbox, value }) => [...value].sort((a, b) => sentAt(a) - sentAt(b)).map((s) => {
+        const payload = (s.payload ?? {}) as StoredSend;
+        const { to, cc, bcc } = recipientsOf(payload);
         return {
           id: s.id,
-          // Whose row this is: named back on every action on it.
-          accountId: outbox.accountId,
-          // A row of an account other than the active one, and that account's address.
-          otherAccount,
-          accountEmail: otherAccount && outbox.accountId ? addressOf.get(outbox.accountId) ?? '' : '',
-          to: Array.isArray(payload.to) ? payload.to.join(', ') : payload.to ?? '',
+          ...ownerOf(outbox),
+          to: to.join(', '),
+          cc: cc.join(', '),
+          bcc: bcc.join(', '),
           subject: payload.subject ?? '',
           status: s.status,
           retryCount: s.retryCount,
@@ -142,7 +216,7 @@ export function registerQueueHandlers(): void {
           // has read as if it were still waiting to go out.
           smtpAccepted: s.smtpAccepted ?? false,
           sentAppendPending: s.sentAppendPending ?? false,
-          createdAt: s.createdAt,
+          createdAt: sentAt(s),
         };
       }));
       return { success: true, data };
@@ -162,9 +236,8 @@ export function registerQueueHandlers(): void {
       const storage = await requireOutboxStorageFor(accountId);
       const send = (await storage.getAllSends()).find((s) => s.id === id);
       if (!send) return { success: false, error: 'Message not found' };
-      const p = (send.payload ?? {}) as {
-        to?: string[]; cc?: string[]; bcc?: string[];
-        subject?: string; body?: string; htmlBody?: string;
+      const p = (send.payload ?? {}) as StoredSend & {
+        body?: string; htmlBody?: string;
         attachments?: Array<{ filename?: string; contentType?: string; content?: unknown; encoding?: string }>;
       };
       const sizeOf = (a: { content?: unknown; encoding?: string }): number => {
@@ -178,15 +251,13 @@ export function registerQueueHandlers(): void {
       return {
         success: true,
         data: {
-          to: p.to ?? [],
-          cc: p.cc ?? [],
-          bcc: p.bcc ?? [],
+          ...recipientsOf(p),
           subject: p.subject ?? '',
           body: p.body ?? '',
           htmlBody: p.htmlBody ?? '',
           status: send.status,
           lastError: send.lastError ?? null,
-          createdAt: send.createdAt,
+          createdAt: p.queued?.at ?? send.createdAt,
           attachments: (p.attachments ?? []).map((a) => ({
             filename: a.filename ?? '(unnamed)',
             contentType: a.contentType ?? 'application/octet-stream',
@@ -199,12 +270,18 @@ export function registerQueueHandlers(): void {
     }
   });
 
-  /** Pending + failed counts for the Outbox badge, over every open outbox. */
+  /**
+   * What waits in the Outbox, for the number beside it: the messages, and the
+   * actions the server did not take. An action still on its way is not there.
+   */
   ipcMain.handle('outbox:counts', async () => {
     try {
-      const read = await readOpenOutboxes((outbox) => outbox.storage.getPendingSendCounts());
+      const read = await readOpenOutboxes(async ({ storage }) => ({
+        sends: await storage.getPendingSendCounts(),
+        actions: await storage.getPendingOperationCounts(),
+      }));
       const data = read.reduce(
-        (sum, { value }) => ({ pending: sum.pending + value.pending, failed: sum.failed + value.failed }),
+        (sum, { value: { sends, actions } }) => ({ pending: sum.pending + sends.pending, failed: sum.failed + sends.failed + actions.failed }),
         { pending: 0, failed: 0 },
       );
       return { success: true, data };
@@ -231,14 +308,14 @@ export function registerQueueHandlers(): void {
       // sent right now: putting it back to 'pending' would SEND IT AGAIN, so it
       // is left as it is and reported as what it is.
       const delivered = before.smtpAccepted || before.status === 'append_pending';
-      if (delivered || before.status === 'executing') {
+      if (delivered || isBeingSent(before)) {
         const outcome: RetryOutcome = delivered ? 'sent' : 'queued';
         return { success: true, data: { outcome, connected, lastError: null, drained: { sent: 0, queued: 0, failed: 0 } } };
       }
       await storage.resetPendingSend(id);
       // That account's queue: the active one's drain would not reach this row.
-      // Another account's sending is connected first, from its own saved
-      // settings, when nothing has connected it yet (outbox-service).
+      // Its account's sending is connected first, from its own saved settings,
+      // when it is not (outbox-service).
       const drained = await retryOutboxOf({ accountId: owner, storage: storage as unknown as OpenOutbox['storage'] });
       const after = (await storage.getAllSends()).find((s) => s.id === id);
       return {
@@ -256,33 +333,41 @@ export function registerQueueHandlers(): void {
   });
 
   /**
-   * Retry every failed send in every open outbox now. Reports how the whole
-   * batch drained, and `connected` only when every account it re-armed can
-   * send now.
+   * Retry every failed send in every open outbox now, except those that may
+   * already have been sent: pressed for the mail that did not leave, it would
+   * send these to people a second time. They stay, `maybeSent` says how many,
+   * and each has its own Retry. Reports how the whole batch drained, and
+   * `connected` only when every account it re-armed can send now.
    */
   ipcMain.handle('outbox:retryAll', async () => {
     try {
       const rearmed = await readOpenOutboxes(async ({ storage }) => {
         const failed = (await storage.getAllSends()).filter((s) => s.status === 'failed');
-        for (const s of failed) await storage.resetPendingSend(s.id);
-        return failed.length;
+        const unsent = failed.filter((s) => !mayHaveBeenSent(s));
+        for (const s of unsent) await storage.resetPendingSend(s.id);
+        return { retried: unsent.length, maybeSent: failed.length - unsent.length };
       });
       const drained = await retryEveryOutbox();
-      const retried = rearmed.reduce((sum, { value }) => sum + value, 0);
-      const connected = rearmed.every(({ outbox, value }) => value === 0 || isSendingConnected(outbox.accountId));
-      return { success: true, data: { retried, connected, drained } };
+      const retried = rearmed.reduce((sum, { value }) => sum + value.retried, 0);
+      const maybeSent = rearmed.reduce((sum, { value }) => sum + value.maybeSent, 0);
+      const connected = rearmed.every(({ outbox, value }) => value.retried === 0 || isSendingConnected(outbox.accountId));
+      return { success: true, data: { retried, maybeSent, connected, drained } };
     } catch (error) {
       return ipcFailure('outbox:retryAll', error, 'Could not retry the messages in the Outbox.');
     }
   });
 
-  /** Discard a single send from the outbox. */
+  /**
+   * Discard a single send from the outbox, unless it is being sent at this
+   * moment: it can no longer be held back, so it is left alone and the window
+   * is told (`sending`), instead of "discarded" for a message that arrives.
+   */
   ipcMain.handle('outbox:delete', async (_event, id: number, accountId?: string) => {
     try {
-      const storage = await requireOutboxStorageFor(accountId);
-      await storage.deletePendingSend(id);
+      const { queue } = await requireOutboxQueueFor(accountId);
+      const discarded = await queue.discard(id);
       notifyOutboxChanged();
-      return { success: true };
+      return discarded ? { success: true } : { success: false, sending: true, error: DISCARD_TOO_LATE_MESSAGE };
     } catch (error) {
       return ipcFailure('outbox:delete', error, 'Could not discard this message.');
     }
@@ -290,46 +375,45 @@ export function registerQueueHandlers(): void {
 
   // ========== IMAP operation dead-letter queue ==========
 
-  /** List dead-lettered IMAP operations. */
+  /** The dead-lettered IMAP operations of every open account (the active account's first). */
   ipcMain.handle('opqueue:failed', async () => {
     try {
-      // Read together, before any await: the rows and the account they belong to.
-      const accountId = getCurrentAccountId();
-      const storage = requireStorage();
-      const failed = await storage.getFailedOperations();
+      const read = await readOpenOutboxes(async ({ storage }) => {
+        const ops = await storage.getFailedOperations();
+        return { ops, emails: ops.length > 0 ? await emailOfActions(storage, ops) : new Map<number, ActionSubject>() };
+      });
+      const ownerOf = rowOwners(read.map(({ outbox }) => outbox));
       // Without the command we sent and the server's reply (failedActionText).
       return {
         success: true,
-        data: failed.map(({ attemptedCommand: _command, serverResponse, ...op }) => ({
+        data: read.flatMap(({ outbox, value: { ops, emails } }) => ops.map(({ attemptedCommand: _command, serverResponse, ...op }) => ({
           ...op,
+          ...emails.get(op.id),
           ...failedActionText({ lastError: op.lastError, serverResponse }),
-          accountId,
-        })),
+          ...ownerOf(outbox),
+        }))),
       };
     } catch (error) {
       return ipcFailure('opqueue:failed', error, 'Could not load the actions that failed on the server.');
     }
   });
 
-  /** Re-arm all dead-lettered IMAP operations and drain the queue. */
+  /** Re-arm the dead-lettered IMAP operations of every open account and drain their queues. */
   ipcMain.handle('opqueue:retry', async () => {
     try {
-      const syncEngine = getSyncEngine();
-      if (!syncEngine) return { success: false, error: 'Sync engine not available' };
-      const count = await syncEngine.retryFailedOperations();
-      return { success: true, data: { retried: count } };
+      return { success: true, data: { retried: await withFailedActions((syncEngine) => syncEngine.retryFailedOperations()) } };
     } catch (error) {
       return ipcFailure('opqueue:retry', error, 'Could not retry the failed actions.');
     }
   });
 
-  /** Discard every dead-lettered IMAP operation. */
+  /**
+   * Discard every dead-lettered IMAP operation of every open account. The
+   * account's own queue does it: the emails go back to how the server has them.
+   */
   ipcMain.handle('opqueue:discardAll', async () => {
     try {
-      const storage = requireStorage();
-      const removed = await storage.deleteFailedOperations();
-      notifyOutboxChanged();
-      return { success: true, data: { removed } };
+      return { success: true, data: { removed: await withFailedActions((syncEngine) => syncEngine.discardFailedOperations()) } };
     } catch (error) {
       return ipcFailure('opqueue:discardAll', error, 'Could not discard the failed actions.');
     }
@@ -342,6 +426,7 @@ export function registerQueueHandlers(): void {
       const { syncEngine } = await requireOutboxAccount(owner, () => resolveNamedOrActiveAccountTarget(owner));
       if (!syncEngine) return { success: false, error: 'Sync engine not available' };
       const ok = await syncEngine.retryFailedOperation(id);
+      notifyOutboxChanged();
       return { success: true, data: { retried: ok ? 1 : 0 } };
     } catch (error) {
       return ipcFailure('opqueue:retryOne', error, 'Could not retry this action.');
@@ -370,9 +455,12 @@ export function registerQueueHandlers(): void {
    */
   ipcMain.handle('opqueue:delete', async (_event, id: number, accountId?: string) => {
     try {
-      const storage = await requireOutboxStorageFor(accountId);
-      const deleted = await storage.deleteFailedOperation(id);
-      return { success: true, data: { deleted: deleted ? 1 : 0 } };
+      const owner = requireOutboxOwner(accountId);
+      const { syncEngine } = await requireOutboxAccount(owner, () => resolveNamedOrActiveAccountTarget(owner));
+      if (!syncEngine) return { success: false, error: 'Sync engine not available' };
+      const deleted = await syncEngine.discardFailedOperations(id);
+      notifyOutboxChanged();
+      return { success: true, data: { deleted } };
     } catch (error) {
       return ipcFailure('opqueue:delete', error, 'Could not discard this action.');
     }

@@ -120,12 +120,19 @@ export function assembleOutgoingHtml(
   return `${bodyHtml}${sig}${quotedHtml}`;
 }
 
+/** The editor puts a paragraph into every cell; with a paragraph's space under it, a table's rows would fall apart. */
+function withTightCells(html: string): string {
+  const { body } = new DOMParser().parseFromString(html, 'text/html');
+  body.querySelectorAll<HTMLElement>('td > p, th > p').forEach((paragraph) => { paragraph.style.margin = '0'; });
+  return body.innerHTML;
+}
+
 /**
  * Convert TipTap HTML to email-friendly HTML with inline styles.
  * Email clients like Gmail strip CSS classes, so we need inline styles.
  */
 export function convertToEmailHtml(html: string): string {
-    let emailHtml = html;
+    let emailHtml = html.includes('<table') ? withTightCells(html) : html;
 
     // Remove all class attributes (email clients ignore them)
     emailHtml = emailHtml.replace(/\s+class="[^"]*"/g, '');
@@ -139,13 +146,16 @@ export function convertToEmailHtml(html: string): string {
     emailHtml = emailHtml.replace(/<ol(\s[^<>]*)?>/gi, '<ol style="margin: 0 0 10px; padding-left: 24px; list-style-type: decimal;">');
     emailHtml = emailHtml.replace(/<li(\s[^<>]*)?>/gi, '<li style="margin: 0 0 4px;">');
 
+    // The editor writes an empty line as an empty paragraph, which takes no room in a mail.
+    emailHtml = emailHtml.replace(/<p([^<>]*)><\/p>/g, '<p$1><br></p>');
+
     // Add inline styles to paragraphs
     emailHtml = emailHtml.replace(/<p>/g, '<p style="margin: 0 0 10px 0;">');
 
     // Style blockquotes for email
     emailHtml = emailHtml.replace(
-        /<blockquote>/g,
-        '<blockquote style="margin: 0 0 0 0.8ex; border-left: 1px solid #ccc; padding-left: 1ex;">'
+        /<blockquote( type="cite")?>/g,
+        '<blockquote$1 style="margin: 0 0 0 0.8ex; border-left: 1px solid #ccc; padding-left: 1ex;">'
     );
 
     // Style code blocks

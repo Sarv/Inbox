@@ -1,9 +1,15 @@
+import { belongsToSection, isExcludedFolderCopy, sectionMembership, unreadInList } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../core/src/test-support/heavy-test-timeout';
 import { ReadModelMaintainer } from '../../../src/read-model-maintainer';
 import { EmailRepository } from '../../../src/repositories/email-repository';
+import { fromSource, listSection } from '../../../src/test-support/list-section';
 import { openTestDb } from '../../../src/test-support/test-db';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_300) });
 
 // Proves the read-model fast path (thread_folders) returns the SAME thread set as
 // the legacy GROUP BY path for every section + a quick-filter — the parity that
@@ -20,7 +26,8 @@ function newDb(): Database.Database {
       subject TEXT, from_address TEXT NOT NULL, from_name TEXT,
       date INTEGER NOT NULL, has_attachments INTEGER NOT NULL DEFAULT 0,
       priority_score INTEGER, clean_body TEXT NOT NULL DEFAULT '', raw_body TEXT NOT NULL DEFAULT '',
-      updated_at INTEGER NOT NULL DEFAULT 0
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      snooze_until INTEGER, snooze_original_tags TEXT
     );
     -- Where bodies live since migration 73. Every reader COALESCEs through it,
     -- so a minimal schema without it fails to prepare rather than returning a
@@ -99,25 +106,94 @@ describe('section read parity (legacy GROUP BY vs read-model)', () => {
 
   const opts = { limit: 100, offset: 0, folderPath: 'INBOX' };
   const cases: Array<[string, () => Promise<any[]>]> = [
-    ['important_unread', () => repo.getImportantUnread(opts)],
-    ['starred', () => repo.getStarredNotImportantUnread(opts)],
-    ['everything_else', () => repo.getEverythingElse(opts)],
-    ['unread', () => repo.getUnreadSection(opts)],
-    ['read', () => repo.getReadSection(opts)],
+    ['important_unread', () => listSection(repo, 'grouped query', 'important_unread', opts)],
+    ['starred', () => listSection(repo, 'grouped query', 'starred', opts)],
+    ['everything_else', () => listSection(repo, 'grouped query', 'everything_else', opts)],
+    ['unread', () => listSection(repo, 'grouped query', 'unread', opts)],
+    ['read', () => listSection(repo, 'grouped query', 'read', opts)],
   ];
 
   for (const [filter, legacy] of cases) {
     it(`fast path matches legacy for section "${filter}"`, async () => {
       const legacyIds = sortedThreadIds(await legacy());
-      const fastIds = sortedThreadIds(await repo.listSectionFast(filter, 'f-inbox', { limit: 100, offset: 0 }));
+      const fastIds = sortedThreadIds(await listSection(repo, 'read model', filter, opts));
       expect(fastIds).toEqual(legacyIds);
     });
   }
 
+  // Breaks: until the index is ready, an archived important message puts its
+  // conversation under "Important and unread" of the INBOX, where only the
+  // copies in the INBOX count.
+  it('asks only the mail in the folder whether it is important and unread', async () => {
+    add(db, 't-archived-copy', 'INBOX|important|read');
+    add(db, 't-archived-copy', 'Archive|important');
+    add(db, 't-two-messages', 'INBOX|important|read');
+    add(db, 't-two-messages', 'INBOX');
+    new ReadModelMaintainer(() => db).flushNow();
+    for (const source of ['read model', 'grouped query'] as const) {
+      expect(sortedThreadIds(await listSection(repo, source, 'important_unread', opts))).toEqual(['t-impunread']);
+    }
+  });
+
+  // Breaks: the window moves a row to another section than the one it was read
+  // into (it asks core's rule), or a section's rows change when the index is
+  // ready. All three answers, for every mix of copies a conversation can have.
+  it('the read model, the grouped query and the window agree on every mix of copies', async () => {
+    db.exec('DELETE FROM emails; DELETE FROM thread_folders; DELETE FROM threads;');
+    // A fixed sequence, so a failure can be run again.
+    let seed = 20261223;
+    const chance = (odds: number) => ((seed = (seed * 48271) % 2147483647) / 2147483647) < odds;
+    const folders = ['INBOX', 'INBOX', 'INBOX|Clients', 'Archive', 'Sent', 'Trash', 'Drafts|draft', 'INBOX|Trash'];
+    const conversations = new Map<string, Array<{ tags: string }>>();
+    for (let t = 0; t < 300; t += 1) {
+      const rows = Array.from({ length: 1 + Math.floor(t / 100) }, () => {
+        const folder = folders.find(() => chance(0.3)) ?? 'INBOX';
+        return [folder, ...['read', 'important', 'starred', 'deleted'].filter((flag) => chance(flag === 'deleted' ? 0.1 : 0.5))].join('|');
+      });
+      rows.forEach((tags) => add(db, `m${t}`, tags));
+      conversations.set(`m${t}`, rows.map((tags) => ({ tags: `|${tags}|` })));
+    }
+    new ReadModelMaintainer(() => db).backfillNow();
+
+    const flagsOf = (rows: Array<{ tags: string }>, folder: string | null) => {
+      const live = (tag: string) => rows.some((row) => row.tags.includes(`|${tag}|`) && !isExcludedFolderCopy(row.tags));
+      const { unread, importantUnread } = unreadInList(rows, folder);
+      return { unread, important_unread: importantUnread, starred: live('starred'), important: live('important') };
+    };
+    const layouts = [
+      ['important_unread', 'starred', 'everything_else'], ['unread', 'everything_else'], ['important', 'unread', 'everything_else'],
+    ];
+    // null: All Email, which has no folder and so only the grouped query.
+    for (const [folderPath, sources] of [['INBOX', ['read model', 'grouped query']], [undefined, ['grouped query']]] as const) {
+      const listed = sortedThreadIds(await listSection(repo, 'grouped query', 'all', { limit: 1000, offset: 0, folderPath }));
+      expect(listed.length).toBeGreaterThan(100);
+      for (const sections of layouts) {
+        for (const section of sections) {
+          const membership = sectionMembership(section, sections)!;
+          const expected = listed.filter((id) => {
+            const flags = flagsOf(conversations.get(id)!, folderPath ?? null);
+            return belongsToSection(membership, (flag) => flags[flag]);
+          });
+          for (const source of sources) {
+            const options = { limit: 1000, offset: 0, folderPath, viewFilter: { sections } };
+            expect(sortedThreadIds(await listSection(repo, source, section, options)), `${section} of ${sections} from the ${source}`).toEqual(expected);
+            expect(await fromSource(source, () => repo.getSectionCount(section, folderPath, { sections }))).toBe(expected.length);
+          }
+        }
+      }
+      for (const isUnread of [true, false]) {
+        const expected = listed.filter((id) => flagsOf(conversations.get(id)!, folderPath ?? null).unread === isUnread);
+        for (const source of sources) {
+          expect(sortedThreadIds(await listSection(repo, source, 'all', { limit: 1000, offset: 0, folderPath, viewFilter: { isUnread } }))).toEqual(expected);
+        }
+      }
+    }
+  });
+
   it('fast path matches legacy for everything_else + Unlabelled quick-filter', async () => {
     const vf = { noCategory: true };
-    const legacyIds = sortedThreadIds(await repo.getEverythingElse({ ...opts, viewFilter: vf } as any));
-    const fastIds = sortedThreadIds(await repo.listSectionFast('everything_else', 'f-inbox', { limit: 100, offset: 0, viewFilter: vf }));
+    const legacyIds = sortedThreadIds(await listSection(repo, 'grouped query', 'everything_else', { ...opts, viewFilter: vf }));
+    const fastIds = sortedThreadIds(await listSection(repo, 'read model', 'everything_else', { ...opts, viewFilter: vf }));
     expect(fastIds).toEqual(legacyIds);
     // The mixed thread (has a categorized mail) must NOT be unlabelled.
     expect(fastIds).not.toContain('t-mixed');

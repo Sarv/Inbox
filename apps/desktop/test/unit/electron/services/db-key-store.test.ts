@@ -193,6 +193,47 @@ describe('getDbEncryptionKey', () => {
     const store = await load();
     expect(() => store.getDbEncryptionKey()).toThrow('Unknown db-key file format');
   });
+
+  // Breaks: startup cannot tell a key file that is no use from a keychain that is
+  // locked, and sends the user to their keychain for a file they emptied or replaced.
+  it('says of a key file that is no use why, and of a locked key store nothing about the file', async () => {
+    const whyOf = async (contents: Buffer | string): Promise<unknown> => {
+      writeFileSync(join(h.userData, FILE), contents);
+      const store = await load();
+      try { store.getDbEncryptionKey(); } catch (error) {
+        expect(readFileSync(join(h.userData, FILE)).equals(Buffer.from(contents))).toBe(true);
+        return error instanceof store.DbKeyFileError ? error.why : String(error);
+      }
+      return 'opened';
+    };
+    expect(await whyOf('')).toBe('no-key');
+    expect(await whyOf('WAT:abc')).toBe('no-key');
+    expect(await whyOf('PLAIN1:not a key')).toBe('no-key');
+    expect(await whyOf('ENC1:sealed by another keychain')).toBe('sealed-elsewhere');
+    h.encAvailable = false;
+    expect(await whyOf('ENC1:sealed by another keychain')).toContain('safeStorage is unavailable');
+    h.encAvailable = true;
+    rmSync(join(h.userData, FILE));
+    mkdirSync(join(h.userData, FILE)); // there, and it cannot be read
+    const store = await load();
+    expect(() => store.getDbEncryptionKey()).toThrow(expect.objectContaining({ name: 'DbKeyFileError', why: 'unreadable' }));
+  });
+});
+
+describe('isDbKeyMissing', () => {
+  // Breaks: startup makes a new key beside data that only the lost one opens, or
+  // stops with "the key is missing" on a profile whose key is there.
+  it('is true only while there is no key file, and never makes one', async () => {
+    const store = await load();
+    expect(store.isDbKeyMissing()).toBe(true);
+    expect(existsSync(join(h.userData, FILE))).toBe(false);
+    store.getDbEncryptionKey();
+    expect(store.isDbKeyMissing()).toBe(false);
+    const next = await load();
+    expect(next.isDbKeyMissing()).toBe(false);
+    writeFileSync(join(h.userData, FILE), 'not readable as a key');
+    expect((await load()).isDbKeyMissing()).toBe(false);
+  });
 });
 
 describe('isDbKeyEncryptionAvailable', () => {

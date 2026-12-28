@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
+import { MessageProcessor } from '../../../src/imap/message-processor';
 import { SyncEngine } from '../../../src/imap/sync-engine';
 import { captureLogs, type CapturedLogs } from '../../../src/test-support/log-capture';
 import type { BodyStructure } from '../../../src/types/imap';
@@ -368,6 +369,20 @@ describe('SyncEngine.fetchAttachment (whole-message fallback)', () => {
     await engine.fetchAttachment('e1', 'INBOX', 42, 'note.txt');
 
     expect(client.selectFolder).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: a scan without a file name is listed in the reader, and clicking it
+  // always fails, because no part of the message has the name it is listed under.
+  it('finds a file that has no name under the name the reader lists it by', async () => {
+    const scan = ['MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=B', '', '--B', 'Content-Type: text/plain', '', 'See below',
+      '--B', 'Content-Type: application/pdf', 'Content-Disposition: inline', 'Content-Transfer-Encoding: base64', '', Buffer.from('%PDF-1.4 scan').toString('base64'), '--B--', ''].join('\r\n');
+    const [listed] = (await new MessageProcessor({ headersOnly: false }).parseBody(scan)).attachments;
+    const { client } = makeWholeMessageClient(scan);
+
+    const result = await makeEngine(client).fetchAttachment('e1', 'INBOX', 42, listed!.name);
+
+    expect(result.content.toString()).toBe('%PDF-1.4 scan');
+    expect(result.filename).toBe('Attachment 2.pdf');
   });
 
   // Breaks: an attachment the parser could not find returns empty bytes that get

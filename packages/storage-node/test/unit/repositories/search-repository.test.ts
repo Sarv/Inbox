@@ -1,8 +1,8 @@
-import type { EmailRecord, SearchQuery } from '@sarvinbox/core';
+import { getLogLevel, setLogLevel, setLogSink, type EmailRecord, type SearchQuery } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-
+import { captureLogs } from '../../../../core/src/test-support/log-capture';
 import { SearchRepository } from '../../../src/repositories/search-repository';
 import { newMigratedDb } from '../../../src/test-support/test-db';
 
@@ -242,6 +242,30 @@ describe('SearchRepository', () => {
       expect(ids(repo.search({ query: '', sizeMin: 80, sizeMax: 400 }))).toEqual(['e2', 'e1']);
     });
 
+    // Breaks: "larger:1m" does not find a mail with a 2.7 MB file and a short text,
+    // and "smaller:1m" lists it, because only the text was weighed.
+    it.each(['1', '0'])('sizeMin/sizeMax weigh the attachments with the text (lengths stored: %s)', (ready) => {
+      const file = (id: string, sizes: string | null, date: number) => {
+        addEmail(db, { id, tags: '|INBOX|', date, hasAttachments: true });
+        db.prepare('UPDATE emails SET attachment_sizes = ? WHERE id = ?').run(sizes, id);
+      };
+      file('big', '[2700000]', 9100);
+      file('two', '[600000, 600000]', 9200);
+      file('small', '[1000]', 9300);
+      // Its files are not weighed yet: found by its text, not left out of the search.
+      file('unknown', null, 9400);
+      // Text no list was ever written in: the search still answers.
+      file('damaged', 'no list', 9500);
+      file('odd', '["x", null, -5, 2000000]', 9600);
+      db.prepare("UPDATE email_body_metrics_state SET value = ? WHERE key = 'lengths_backfilled'").run(ready);
+      const mb = 1024 * 1024;
+      expect(ids(repo.search({ query: '', sizeMin: mb }))).toEqual(['odd', 'two', 'big']);
+      expect(repo.count({ query: '', sizeMin: mb })).toBe(3);
+      const smaller = ids(repo.search({ query: '', sizeMax: mb }));
+      expect(smaller).toEqual(expect.arrayContaining(['small', 'unknown', 'damaged', 'e1']));
+      expect(smaller.filter(id => ['big', 'two', 'odd'].includes(id))).toEqual([]);
+    });
+
     // The size filter reads the stored `raw_body_len` on a migrated DB and falls
     // back to `length(raw_body)` while the backfill is still running. Both forms
     // must select the same rows — otherwise a size-filtered search quietly
@@ -333,6 +357,14 @@ describe('SearchRepository', () => {
     it('ANDs multiple tags', () => {
       expect(ids(repo.search({ query: '', tags: ['receipt', 'subscription'] }))).toEqual(['t2']);
       expect(repo.search({ query: '', tags: ['receipt', 'vip'] })).toEqual([]);
+    });
+
+    // Breaks: `label:` with a name two labels share finds one of them, or nothing.
+    it('takes a group as one filter: any of its tags, and each group narrows', () => {
+      expect(ids(repo.search({ query: '', tagGroups: [['receipt', 'vip']] })).sort()).toEqual(['t1', 't2', 't3']);
+      expect(ids(repo.search({ query: '', tagGroups: [['RECEIPT', 'vip']], tags: ['subscription'] }))).toEqual(['t2']);
+      expect(repo.search({ query: '', tagGroups: [['receipt'], ['vip']] })).toEqual([]);
+      expect(repo.count({ query: '', tagGroups: [['receipt', 'vip']] })).toBe(3);
     });
 
     // Extensions and AI categories write lowercase names, but a reader types
@@ -467,9 +499,42 @@ describe('SearchRepository', () => {
       expect(ordinary).not.toContain('mailbox-sent');
       expect(ordinary).not.toContain('mailbox-standard-trash');
       expect(ordinary).toContain('mailbox-archive');
-      // Existing scope:'all' remains tag-based, including its legacy custom-folder behavior.
-      expect(ordinary).toContain('mailbox-role-sent');
+      // Changed deliberately: scope 'all' is "All mail except Sent" beside the
+      // search box, which must hold whatever the server calls its Sent folder.
+      expect(ordinary).not.toContain('mailbox-role-sent');
+      // It stays tag-based: a row without its folder's tag is still found.
       expect(ordinary).toContain('mailbox-role-drafts');
+    });
+
+    // Breaks: on a server with INBOX.Sent, INBOX.Trash or INBOX.Junk a search of
+    // all mail brings back what was sent and deleted, under a label that says it
+    // does not; or the user's own folders are left out with them.
+    it.each([
+      ['named by the server only', [['\\Sent', 'INBOX.Sent'], ['\\Trash', 'INBOX.Papierkorb'], ['\\Junk', 'INBOX.Junk'], ['\\Drafts', 'INBOX.Entwurf']], []],
+      // This account's server names its Drafts folder, so a guess by the name of
+      // a second one hides nothing where nobody asked for "all mail".
+      ['known by their names only', [[null, 'INBOX.Sent', 'Sent'], [null, 'INBOX.Trash', 'Trash'], [null, 'INBOX.Junk', 'Junk'], [null, 'Mail/Drafts', 'Drafts']], ['role-3']],
+    ] as Array<[string, Array<[string | null, string, string?]>, string[]]>)('leaves out Sent, Trash, Spam and Drafts %s', (_how, folders, unclear) => {
+      const insertFolder = db.prepare('INSERT INTO folders (id, name, path, special_use) VALUES (?, ?, ?, ?)');
+      const seed = (id: string, path: string) => addEmail(db, { id, folderId: `f-${id}`, tags: `|${path}|`, date: 8000, subject: 'Roleproof' });
+      folders.forEach(([specialUse, path, name], index) => {
+        insertFolder.run(`f-role-${index}`, name ?? path, path, specialUse);
+        seed(`role-${index}`, path);
+      });
+      for (const [id, path] of [['own-a', 'INBOX.Presentations'], ['own-b', 'sent-to-legal'], ['own-c', 'Trash talk']]) {
+        insertFolder.run(`f-${id}`, path, path, null);
+        seed(id, path);
+      }
+      const inView: SearchQuery = { query: 'Roleproof', scope: 'all' };
+      expect(sortedIds(repo.search(inView))).toEqual(['own-a', 'own-b', 'own-c']);
+      expect(repo.count(inView)).toBe(3);
+      // "All mail" has Sent as well, and nothing else more.
+      expect(sortedIds(repo.search({ query: 'Roleproof', scope: 'mailbox' }))).toEqual(['own-a', 'own-b', 'own-c', 'role-0']);
+      // Changed deliberately: a caller that names no scope (the provider's own
+      // Starred folder) goes by the folders' roles too, not by a fixed list of
+      // names, or a star on deleted mail showed it again wherever the server's
+      // Trash is called something else.
+      expect(sortedIds(repo.search({ query: 'Roleproof' }))).toEqual(['own-a', 'own-b', 'own-c', ...unclear]);
     });
 
     it('uses provider Drafts, Trash and Junk roles even without matching path tags', () => {
@@ -592,6 +657,128 @@ describe('SearchRepository', () => {
       expect(repo.search({ query: 'invoice', limit: 1, offset: 5 })).toEqual([]);
       expect(ids(repo.search({ query: '', limit: 2, offset: 1 }))).toEqual(['e5', 'e3']);
     });
+  });
+
+  // ── words of every script ──────────────────────────────────────────────────
+  // The search box used to keep A-Z and 0-9 only: "Müller" was looked up as
+  // "m* ller*" and found nothing, and a Hindi or Cyrillic name vanished from the
+  // query altogether, so the mail was there and the app said it was not.
+  describe('words in every script', () => {
+    beforeEach(() => {
+      addEmail(db, { id: 'de', subject: 'Angebot', from: 'k@example.test', fromName: 'Jürgen Müller', body: 'Prüfung der Straße', tags: '|INBOX|', date: 9001 });
+      addEmail(db, { id: 'de2', subject: 'Muller invoice', body: 'plain ascii', tags: '|INBOX|', date: 9002 });
+      addEmail(db, { id: 'hi', subject: 'बैठक की तैयारी', fromName: 'राजेश कुमार', body: 'कल सुबह बैठक है', tags: '|INBOX|', date: 9003 });
+      addEmail(db, { id: 'ru', subject: 'Отчёт', fromName: 'Иван Петров', body: 'проект', tags: '|INBOX|', date: 9004 });
+      addEmail(db, { id: 'ja', subject: '第3四半期会議のお知らせ', body: '予算会議の資料 budget', tags: '|INBOX|', date: 9005 });
+      addEmail(db, { id: 'ko', subject: '프로젝트회의 안내', body: 'budget plan', tags: '|INBOX|', date: 9006 });
+      addEmail(db, { id: 'plain', subject: 'budget plan', body: 'nothing else', tags: '|INBOX|', date: 9007 });
+      addEmail(db, { id: 'nosubject', subject: null, body: 'budget only', tags: '|INBOX|', date: 9008 });
+    });
+
+    // Breaks: a name with an umlaut finds no mail, or only the spelling typed.
+    it.each([
+      ['Müller', ['de', 'de2']],
+      ['Muller', ['de', 'de2']],
+      ['müll', ['de', 'de2']],
+      // The same name typed with a separate accent character (macOS file names).
+      ['Mu\u0308ller', ['de', 'de2']],
+      ['Straße', ['de']],
+      ['иван отч', ['ru']],
+    ])('finds the same mail with and without the accent: %s', (query, expected) => {
+      for (const collapseThreads of [false, true]) {
+        expect(sortedIds(repo.search({ query, collapseThreads }))).toEqual(expected);
+        expect(repo.count({ query, collapseThreads })).toBe(expected.length);
+      }
+    });
+
+    // Breaks: a Hindi word is split at its vowel signs into loose letters, so it
+    // finds nothing, everything, or stops the search with a syntax error.
+    it.each([
+      ['बैठक', ['hi']],
+      ['राजेश', ['hi']],
+      ['राजेश बैठक', ['hi']],
+      ['बैठ', ['hi']],
+      ['राजेश invoice', []],
+      ['कठबै', []],
+    ])('keeps a Hindi word whole: %s', (query, expected) => {
+      expect(ids(repo.search({ query }))).toEqual(expected);
+      expect(repo.count({ query })).toBe(expected.length);
+    });
+
+    // Breaks: Chinese, Japanese and Korean words are found only at the start of
+    // a run of text. They have no spaces, so they are matched as text.
+    it.each([
+      ['会議', ['ja']],
+      ['회의', ['ko']],
+      ['会議 予算', ['ja']],
+      ['「会議」', ['ja']],
+    ])('finds a word inside unspaced text: %s', (query, expected) => {
+      for (const collapseThreads of [false, true]) {
+        expect(ids(repo.search({ query, collapseThreads }))).toEqual(expected);
+        expect(repo.count({ query, collapseThreads })).toBe(expected.length);
+      }
+    });
+
+    // Breaks: the part of a mixed text the index cannot look up is dropped, and
+    // the search shows mail that lacks the word the user typed.
+    it('requires every word of a text that mixes scripts', () => {
+      expect(ids(repo.search({ query: 'budget 会議' }))).toEqual(['ja']);
+      expect(ids(repo.search({ query: 'budget 会議', collapseThreads: true }))).toEqual(['ja']);
+      expect(repo.count({ query: 'budget 会議' })).toBe(1);
+      expect(repo.search({ query: 'invoice 会議' })).toEqual([]);
+      expect(ids(repo.search({ query: 'Müller Angebot 2024' }))).toEqual([]);
+      expect(ids(repo.search({ query: 'Müller-Angebot' }))).toEqual(['de']);
+    });
+
+    // Breaks: "Doesn't have" ignores a word the index cannot look up, or hides
+    // mail without a subject along with it.
+    it('excludes words of every script', () => {
+      expect(ids(repo.search({ query: 'budget', doesntHave: '会議' }))).toEqual(['nosubject', 'plain', 'ko']);
+      expect(ids(repo.search({ query: 'budget', doesntHave: 'plan 회의' }))).toEqual(['nosubject', 'plain', 'ja']);
+      expect(ids(repo.search({ query: 'muller', doesntHave: 'Prüfung' }))).toEqual(['de2']);
+    });
+
+    // Breaks: with the index missing, a word in another script finds nothing.
+    it('finds them through the fallback too', () => {
+      breakFtsIndex(db);
+      expect(ids(repo.search({ query: 'राजेश बैठक' }))).toEqual(['hi']);
+      expect(ids(repo.search({ query: 'plan budget', collapseThreads: true }))).toEqual(['plain', 'ko']);
+      expect(repo.count({ query: 'plan budget', collapseThreads: true })).toBe(2);
+    });
+
+    // Breaks: a letter with an accent typed on its own is prefixed, and matches
+    // nearly the whole mailbox.
+    it('does not prefix one accented letter, and ignores symbols without letters', () => {
+      expect(repo.search({ query: 'é' })).toEqual([]);
+      expect(ids(repo.search({ query: 'budget ❤️' }))).toEqual(['nosubject', 'plain', 'ko', 'ja']);
+      // Dropping "or" out of the middle of a word would look for another word.
+      expect(repo.search({ query: 'öor' })).toEqual([]);
+    });
+  });
+
+  // Breaks: a failed index search writes the text the user typed into app.log
+  // (FTS5 quotes it in its message), and app.log goes into bug reports.
+  it('logs a failed search without its words', () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      for (const run of [
+        () => repo.search({ query: 'sentinelword' }),
+        () => repo.search({ query: 'sentinelword', collapseThreads: true }),
+        () => repo.count({ query: 'sentinelword' }),
+      ]) {
+        const prepare = db.prepare.bind(db);
+        const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+          if (sql.includes('emails_fts MATCH')) throw new Error('fts5: syntax error near "sentinelword"');
+          return prepare(sql);
+        }) as typeof db.prepare);
+        run();
+        spy.mockRestore();
+      }
+      expect(logs.lines.filter((line) => line.includes('falling back to LIKE'))).toHaveLength(3);
+      expect(logs.containing('sentinelword')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
   });
 
   describe('doesntHave (exclusion terms)', () => {
@@ -891,6 +1078,17 @@ describe('SearchRepository', () => {
       expect(repo.search({ ...query, offset: 25 })).toHaveLength(6);
     });
 
+    // Breaks (LT-033): a search in Trash shows a deleted reply under the count and the sender
+    // of the conversation that lives on.
+    it.each([true, undefined])('gives a Trash row no count of the living conversation (by conversation: %s)', (collapseThreads) => {
+      for (const [id, tags] of [['live-1', '|INBOX|'], ['live-2', '|INBOX|'], ['binned', '|Trash|']] as const) {
+        addEmail(db, { id, threadId: 'part-deleted', subject: 'Roof plan', tags, date: 100 });
+      }
+      const countIn = (folderPath: string) => repo.search({ query: 'roof', folderPath, collapseThreads }).map((row) => [row.id, row.threadMessageCount]);
+      expect(countIn('Trash')).toEqual([['binned', undefined]]);
+      expect(countIn('INBOX').map(([, count]) => count)).toEqual([2, 2]);
+    });
+
     it('keeps message-based search unchanged unless conversation pagination is requested', () => {
       const query = { ...seedThreads(), collapseThreads: undefined };
       expect(repo.count(query)).toBe(33);
@@ -964,6 +1162,77 @@ describe('SearchRepository', () => {
       expect(ids(repo.search(query))).toEqual(['a-representative']);
       expect(ids(repo.search({ ...query, offset: 1 }))).toEqual(['z-representative']);
     });
+  });
+
+  // ── mail the server matched ────────────────────────────────────────────────
+  describe('mail the mail server matched', () => {
+    const uid = (id: string, value: number) => db.prepare('UPDATE emails SET uid = ? WHERE id = ?').run(value, id);
+    beforeEach(() => {
+      // Only the headers are here, and the word was in the text.
+      addEmail(db, { id: 'headers-only', subject: 'Re: our call', from: 'raj@partner.test', to: 'me@my.test', body: '', rawBody: '', tags: '|INBOX|', date: 7000 });
+      addEmail(db, { id: 'headers-trash', subject: 'Old call', body: '', rawBody: '', tags: '|Trash|', date: 7100, folderId: 'f-trash' });
+      uid('headers-only', 70);
+      uid('e1', 10);
+      uid('e2', 20);
+      uid('headers-trash', 70);
+    });
+
+    // Breaks: the server finds an email by its text, it is downloaded without
+    // that text, and the list says there is nothing more.
+    it.each([
+      ['with the index', () => {}, false], ['without the index', () => breakFtsIndex(db), false],
+      ['with the index, as conversations', () => {}, true], ['without the index, as conversations', () => breakFtsIndex(db), true],
+    ])('is in the results and the total, in date order, %s', (_how, arrange, collapseThreads) => {
+      arrange();
+      const query: SearchQuery = { query: 'invoice', scope: 'mailbox', collapseThreads };
+      expect(ids(repo.search(query))).toEqual(['e5', 'e1']);
+      const found: SearchQuery = { ...query, serverMatchIds: ['headers-only', 'e1'] };
+      expect(ids(repo.search(found))).toEqual(['headers-only', 'e5', 'e1']);
+      expect(repo.count(found)).toBe(3);
+      expect(ids(repo.search({ ...found, limit: 1, offset: 1 }))).toEqual(['e5']);
+      // Asking for the best match first has no meaning over both: newest first.
+      expect(ids(repo.search({ ...found, sortBy: 'relevance' }))).toEqual(['headers-only', 'e5', 'e1']);
+    });
+
+    // Breaks: a search that found nothing here at all stays empty.
+    it('is the whole answer when nothing else matches', () => {
+      const found: SearchQuery = { query: 'zeppelin', serverMatchIds: ['headers-only'] };
+      expect(ids(repo.search(found))).toEqual(['headers-only']);
+      expect(ids(repo.search({ ...found, query: '見積書' }))).toEqual(['headers-only']);
+      expect(repo.count({ ...found, query: '見積書' })).toBe(1);
+    });
+
+    // Breaks: the words the server checked are checked again on the little that
+    // is here, so mail it matched by a display name or by its real size is lost.
+    it.each([{ from: 'Raj Verma' }, { to: 'Me Myself' }, { cc: 'boss' }, { subject: 'invoice' }, { sizeMin: 5_000_000 }])(
+      'takes %o on the word of the server', (words) => {
+        expect(repo.search({ query: '', ...words, serverMatchIds: undefined }).map((row) => row.id)).not.toContain('headers-only');
+        expect(ids(repo.search({ query: '', ...words, serverMatchIds: ['headers-only'] }))).toContain('headers-only');
+      });
+
+    // Breaks: what a server cannot check (place, tags, flags here, exact dates,
+    // "-word") is dropped, and mail that does not fit is listed.
+    it.each<Partial<SearchQuery>>([
+      { folderPath: 'Archive' }, { tags: ['vip'] }, { aiCategory: 'finance' }, { hasAttachments: true }, { isUnread: false }, { isFlagged: true },
+      { dateFrom: 7001 }, { dateTo: 6999 }, { doesntHave: 'call' }, { fromAddresses: ['me@my.test'] }, { toAddresses: ['other@my.test'] },
+    ])('still has to fit %o', (rest) => {
+      expect(ids(repo.search({ query: 'zeppelin', ...rest, serverMatchIds: ['headers-only', 'headers-trash'] }))).toEqual([]);
+      expect(repo.count({ query: 'zeppelin', ...rest, serverMatchIds: ['headers-only', 'headers-trash'] })).toBe(0);
+    });
+
+    // Breaks: a server that matches the middle of a word ("pan" in "company")
+    // buries the real results; or mail of another folder with the same number is taken.
+    it.each([
+      ['with the index', () => {}], ['without the index', () => breakFtsIndex(db)],
+      ['before the text lengths are stored', () => db.exec('DELETE FROM email_body_metrics_state; UPDATE emails SET clean_body_len = NULL, raw_body_len = NULL')],
+    ])(
+      'is taken on its word only where the text is not here, or has the words, %s', (_how, arrange) => {
+        arrange();
+        expect(repo.serverMatches('f-inbox', [10, 20, 70, 99], 'invoice')).toEqual(['headers-only', 'e1']);
+        // Nothing was asked of the text (larger:5m): the server's answer stands.
+        expect(repo.serverMatches('f-inbox', [10, 20, 70], undefined)).toEqual(['headers-only', 'e2', 'e1']);
+        expect(repo.serverMatches('f-inbox', [10, 20, 70], '見積書')).toEqual(['headers-only']);
+      });
   });
 
   // ── count() ────────────────────────────────────────────────────────────────
@@ -1065,6 +1334,30 @@ describe('SearchRepository', () => {
       expect(terms).toContain('invoice');
       expect(terms.every((t) => t.startsWith('inv'))).toBe(true);
       expect(terms.length).toBeLessThanOrEqual(10);
+    });
+
+    // Breaks: the chips under the search box offer tracking ids and other scraps
+    // of mail ("2x5tbemhzumf…") instead of words.
+    it('offers words people type, the most used first, and no ids', () => {
+      const ID = 'inv3x5tbemhzumficntcd2n1uxsnq';
+      for (let index = 0; index < 6; index++) {
+        addEmail(db, { id: `s${index}`, subject: 'x', tags: '|INBOX|', date: 9100 + index,
+          body: `inventory ${index < 3 ? 'invitation' : ''} ${ID} bcdfghk inv2024 ${index === 0 ? 'invisible' : ''} ब invinvinvinvinvinvinvinvinv` });
+      }
+      const terms = repo.suggestTerms('inv');
+      expect(terms[0]).toBe('inventory');
+      expect(terms).toContain('invitation');
+      for (const junk of [ID, 'inv2024', 'invisible', 'inv', 'invinvinvinvinvinvinvinvinv']) expect(terms).not.toContain(junk);
+      expect(repo.suggestTerms('bcd')).toEqual([]);
+    });
+
+    // Breaks: someone typing "Mün" gets no suggestion, because the index holds
+    // the word without its accent.
+    it('suggests for a prefix typed with an accent', () => {
+      for (const id of ['u1', 'u2']) addEmail(db, { id, subject: 'München', body: 'बैठक की बैठक', tags: '|INBOX|', date: 9200 });
+      expect(repo.suggestTerms('Mün')).toEqual(['munchen']);
+      // A Hindi token is a piece of a word, so none is offered.
+      expect(repo.suggestTerms('ठक')).toEqual([]);
     });
 
     it('returns [] for a prefix nothing matches, and when the index is missing', () => {
@@ -1177,6 +1470,50 @@ describe('SearchRepository', () => {
       const rows = repo.search({ query: 'invoice' });
       expect(rows.every(row => typeof row.relevanceScore === 'number')).toBe(true);
       expect(repo.search({ query: '' }).every(row => row.relevanceScore === undefined)).toBe(true);
+    });
+  });
+
+  describe("the user's own addresses (from:me, to:me)", () => {
+    const me = ['me@sarv.example', 'Alias+work@sarv.example'];
+    beforeEach(() => {
+      const mail = (id: string, from: string, to: string, cc: string | null = null) => {
+        addEmail(db, { id, subject: 'Ownproof', from, to, body: 'ownproof', tags: '|Archive|read|', folderId: 'f-arch', date: 9000 });
+        db.prepare('UPDATE emails SET cc_address = ? WHERE id = ?').run(cc, id);
+      };
+      mail('own-sent', 'ME@Sarv.example', 'raj@partner.example');
+      mail('own-alias', 'alias+work@sarv.example', 'raj@partner.example');
+      mail('not-mine', 'some@sarv.example', 'raj@partner.example');
+      mail('james', 'james@merit.example', 'Raj <raj@partner.example>, Me <me@sarv.example>');
+      mail('copied', 'raj@partner.example', 'some@sarv.example', 'Work <alias+work@sarv.example>');
+      mail('near-miss', 'raj@partner.example', 'some@sarv.example, me@sarv.example.org');
+    });
+
+    // Breaks: "From me" lists everybody with the letters "me" in the name
+    // (James, some@…) instead of the mail the user sent.
+    it('finds mail sent from exactly these addresses, whatever their case', () => {
+      const query = { query: 'ownproof', fromAddresses: me };
+      expect(sortedIds(repo.search(query))).toEqual(['own-alias', 'own-sent']);
+      expect(repo.count(query)).toBe(2);
+      expect(sortedIds(repo.search({ ...query, collapseThreads: true }))).toEqual(['own-alias', 'own-sent']);
+    });
+
+    // Breaks: "to:me" misses mail the user is only copied on, or takes
+    // some@sarv.example and me@sarv.example.org for the user.
+    it('finds mail addressed or copied to one of them, in a list of recipients too', () => {
+      expect(sortedIds(repo.search({ query: 'ownproof', toAddresses: me }))).toEqual(['copied', 'james']);
+      expect(repo.count({ query: 'ownproof', toAddresses: me })).toBe(2);
+    });
+
+    // Breaks: an account whose addresses are not known lists every email as
+    // the user's own.
+    it('matches nothing when there is no address to look for', () => {
+      expect(repo.search({ query: '', fromAddresses: [] })).toEqual([]);
+      expect(repo.count({ query: '', toAddresses: [] })).toBe(0);
+    });
+
+    // Breaks: a character that means something in a pattern matches other people.
+    it('takes a pattern character in an address as itself', () => {
+      expect(repo.search({ query: 'ownproof', toAddresses: ['*@sarv.example', '[a-z]e@sarv.example'] })).toEqual([]);
     });
   });
 

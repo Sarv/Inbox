@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 
-import { actionableEmailIds, selectedEmailIdsFor, selectedStarTargetIdsFor } from '../../../../../src/components/email-list/bulk-selection';
+import {
+  mailViewOf, messagesFor, selectedMessagesFor, type MailView, type MessageAction,
+} from '../../../../../src/components/email-list/bulk-selection';
 
 /**
  * What a bulk action in the list acts on.
@@ -21,6 +23,30 @@ import { actionableEmailIds, selectedEmailIdsFor, selectedStarTargetIdsFor } fro
  */
 
 type Row = { id: string; tags: string };
+
+// These cases were written against `selectedEmailIdsFor`, `actionableEmailIds`
+// and `selectedStarTargetIdsFor`, which took flags instead of a view and an
+// action. They keep their words and their expected ids; only the call changed.
+interface OldInput {
+  visibleThreads: never[];
+  selectedThreadIds: Set<string>;
+  viewIsDrafts: boolean;
+  trashFolderPaths?: string[];
+  conversationFolders?: { draftPaths: string[]; sentPaths: string[] } | null;
+}
+const viewOf = ({ viewIsDrafts, trashFolderPaths, conversationFolders }: Omit<OldInput, 'visibleThreads' | 'selectedThreadIds'>): MailView => ({
+  ...mailViewOf({}),
+  kind: trashFolderPaths ? 'trash' : viewIsDrafts ? 'drafts' : 'folder',
+  paths: trashFolderPaths ?? (viewIsDrafts ? conversationFolders?.draftPaths ?? ['Drafts'] : ['INBOX']),
+  ...(trashFolderPaths ? { trashPaths: trashFolderPaths } : {}),
+  conversationFolders: conversationFolders ?? null,
+});
+const idsFor = (action: MessageAction, input: OldInput) =>
+  selectedMessagesFor(action, input.visibleThreads, input.selectedThreadIds, viewOf(input)).map((row) => row.id);
+const selectedEmailIdsFor = (input: OldInput) => idsFor('delete', input);
+const selectedStarTargetIdsFor = (input: OldInput, starring: boolean) => idsFor(starring ? 'star' : 'unstar', input);
+const actionableEmailIds = (emails: never[], viewIsDrafts: boolean, conversationFolders?: OldInput['conversationFolders'], trashFolderPaths?: string[]) =>
+  messagesFor('delete', emails, viewOf({ viewIsDrafts, conversationFolders, trashFolderPaths })).map((row) => row.id);
 const email = (id: string, tags: string) => ({ id, tags }) as never;
 const thread = (threadId: string, emails: Row[]) =>
   ({ threadId, emails: emails.map((e) => email(e.id, e.tags)) }) as never;
@@ -37,7 +63,9 @@ const draftThread = thread('t1', [
 describe('selectedEmailIdsFor — outside Drafts', () => {
   // Narrowing here would leave a thread's older messages unread while the row
   // showed as read — the bug the thread-wide rule was introduced to fix.
-  it('acts on every message in a selected thread', () => {
+  // The answer still being written is the one exception: deleting mail must not
+  // throw away text nobody has sent.
+  it('acts on every message in a selected thread, but not on an unsent answer', () => {
     expect(
       selectedEmailIdsFor({
         visibleThreads: [draftThread],
@@ -45,7 +73,7 @@ describe('selectedEmailIdsFor — outside Drafts', () => {
         viewIsDrafts: false,
         conversationFolders: DRAFT_FOLDERS,
       }),
-    ).toEqual(['received-1', 'draft-1']);
+    ).toEqual(['received-1']);
   });
 
   it('ignores threads that are not selected', () => {
@@ -214,8 +242,8 @@ describe('actionableEmailIds — the rule both paths share', () => {
     { id: 'draft-1', tags: '|Drafts|draft|' },
   ].map((e) => email(e.id, e.tags));
 
-  it('takes the whole conversation outside Drafts', () => {
-    expect(actionableEmailIds(emails, false, DRAFT_FOLDERS)).toEqual(['received-1', 'draft-1']);
+  it('takes the conversation without its unsent answer outside Drafts', () => {
+    expect(actionableEmailIds(emails, false, DRAFT_FOLDERS)).toEqual(['received-1']);
   });
 
   // THE regression, at the row level: the hover trash icon on a draft row.

@@ -69,6 +69,20 @@ describe('bounded exact MIME header recovery for scanning', () => {
     expect((await attachmentScanNodes(client, 42, structure))[0].disposition?.params?.filename).toBe('Attachment 2');
   });
 
+  // Breaks: a scan that came without a file name is listed by the reader, but not
+  // here, so with a scanner on it can never be opened.
+  it('lists a nameless inline document under the name the reader gives it', async () => {
+    const { client, structure } = fixture({
+      '1.MIME': 'Content-Type: text/plain\r\n\r\n',
+      '2.MIME': 'Content-Type: application/pdf\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n',
+    });
+    structure.parts = [
+      { type: 'text', subtype: 'plain', part: '1' },
+      { type: 'application', subtype: 'pdf', part: '2', disposition: { type: 'inline', params: {} } },
+    ] as unknown as BodyStructure[];
+    expect((await attachmentScanNodes(client, 42, structure)).map(n => [n.part, n.disposition?.params?.filename])).toEqual([['2', 'Attachment 2.pdf']]);
+  });
+
   it('preserves distinct duplicate filenames so the download preflight can reject ambiguity', async () => {
     const { client, structure } = fixture({
       '2.MIME': 'Content-Disposition: attachment; filename="same.pdf"\r\n\r\n',

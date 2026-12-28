@@ -26,13 +26,17 @@ import { failureCause, folderLogLabel, accountLogLabel, buildStandardFolderAlias
 import { getStorage, getSyncEngine, getAllAccountRuntimes, getCurrentAccountId, sendToWindow } from '../shared';
 
 import { maybeBackfillBulk } from './bulk-backfill';
-import { isConnectionRecentlyUnstable } from './connection-health';
+import { createChurnWait } from './connection-health';
+import { isArchiveExcludedFolder } from './older-mail-folders';
 import { recordThreadRepairPass, threadRepairWindowStart } from './thread-repair-watermark';
 
 const logger = createLogger('backfill-scheduler');
+const mustWaitFor = createChurnWait(logger, 'Backfill');
 
 const FIRST_DELAY_MS = 30_000;
 const IDLE_INTERVAL_MS = 30 * 60_000;
+/** How soon a tick follows a wake-up. */
+const KICK_DELAY_MS = 1_000;
 // How often to run the deferred FULL deletion reconcile for a large folder.
 const DELETION_RECONCILE_MS = 15 * 60_000;
 
@@ -50,6 +54,10 @@ const FAST_CHUNKS_PER_TICK = 24;    // sweep all folders, big chunks
 let timer: NodeJS.Timeout | null = null;
 let inFlight = false;
 let stopped = false;
+/** Everything was complete at the last tick, so the next one is IDLE_INTERVAL_MS away. */
+let asleep = false;
+/** Woken while a tick was running, which had listed its accounts already: one more follows. */
+let kickedDuringTick = false;
 let unsubscribeEvents: (() => void) | null = null;
 // Wall-clock of the last "activity" (new mail landing). Foreground sync is
 // covered separately by the engine's per-chunk isSyncing() bail. Seeded to now at
@@ -82,6 +90,28 @@ const gmailLabelsRepaired = new WeakSet<object>();
 // drainFolderChunk computes the real gap live and reports `done`.
 const drainDoneByStorage = new WeakMap<object, Set<string>>();
 
+// Work on a folder that could not be done several times in a row (a name the server
+// lists but does not open, say) rests, longer each time. It used to be tried again
+// every few seconds for good, and on a background account the watch on the Inbox
+// shares that one connection. storage -> what was tried -> how that went.
+const REST_AFTER_FAILURES = 3;
+const REST_MAX_MS = 5 * 60_000;
+let failures = new WeakMap<object, Map<string, { count: number; until: number }>>();
+
+function isResting(storage: object, work: string): boolean {
+  return (failures.get(storage)?.get(work)?.until ?? 0) > Date.now();
+}
+
+/** Record how a piece of work went; `ran` false = it could not be done. */
+function noteAttempt(storage: object, work: string, ran: boolean): void {
+  let perWork = failures.get(storage);
+  if (!perWork) { perWork = new Map(); failures.set(storage, perWork); }
+  if (ran) { perWork.delete(work); return; }
+  const count = (perWork.get(work)?.count ?? 0) + 1;
+  const rest = count < REST_AFTER_FAILURES ? 0 : Math.min(GENTLE_INTERVAL_MS * 2 ** (count - REST_AFTER_FAILURES), REST_MAX_MS);
+  perWork.set(work, { count, until: Date.now() + rest });
+}
+
 /**
  * A fresh account backfills OLDER parents after their recent replies, so
  * conversations can fragment during download (a reply threaded standalone before
@@ -111,7 +141,7 @@ async function repairThreadsAfterBackfill(storage: any, accountId: string): Prom
       );
     }
   } catch (e) {
-    logger.warn(`[Backfill] Post-backfill thread repair failed (isolated): ${(e as Error).message}`);
+    logger.warn(`[Backfill] Post-backfill thread repair failed (isolated): ${failureCause(e)}`);
   }
 }
 
@@ -119,6 +149,7 @@ async function repairThreadsAfterBackfill(storage: any, accountId: string): Prom
 export function startBackfillScheduler(): void {
   if (timer) return;
   stopped = false;
+  asleep = false;
   lastActivityAt = Date.now(); // treat launch as recent activity — settle first
   logger.info('[Backfill] Starting (first tick in 30s)');
   timer = setTimeout(runTick, FIRST_DELAY_MS);
@@ -130,7 +161,7 @@ export function startBackfillScheduler(): void {
       if (event?.isNew) lastActivityAt = Date.now();
     });
   } catch (err) {
-    logger.warn('[Backfill] Could not subscribe to email:synced:', err);
+    logger.warn('[Backfill] Could not subscribe to email:synced:', failureCause(err));
   }
 }
 
@@ -138,13 +169,36 @@ export function startBackfillScheduler(): void {
  * Wake the backfill loop NOW instead of waiting out its interval (up to 30 min
  * when idle). Call after a (re)connect so downloading RESUMES promptly the moment
  * the connection is back, rather than sitting on a stale idle timer — the "it just
- * stays stuck when the connection comes back" case. No-op if a tick is already in
- * flight (it will pick up the now-connected accounts) or the loop hasn't started.
+ * stays stuck when the connection comes back" case. While a tick is in flight the
+ * wake-up is kept for its end: that tick listed its accounts before. No-op if the
+ * loop hasn't started.
  */
 export function kickBackfillScheduler(): void {
-  if (!timer || inFlight || stopped) return;
+  failures = new WeakMap(); // what failed on the old connection may work on this one
+  wake();
+}
+
+function wake(): void {
+  if (!timer || stopped) return;
+  if (inFlight) { kickedDuringTick = true; return; }
   clearTimeout(timer);
-  timer = setTimeout(runTick, 1_000);
+  timer = setTimeout(runTick, KICK_DELAY_MS);
+}
+
+/**
+ * Wake the loop for a mailbox that was just synced or connected, when it sleeps and
+ * older mail is still missing there. An account added after every other one was
+ * complete had its newest mail only, and the rest up to 30 minutes later. With
+ * nothing missing, or a tick due within seconds anyway, this reads the folder list
+ * and does no more. Never throws.
+ */
+export async function wakeBackfillIfBehind(storage: { getFolders?: () => Promise<unknown> } | null | undefined): Promise<void> {
+  try {
+    if (foldersWithOlderMail((await storage?.getFolders?.()) as any[] ?? []).length === 0) return;
+    if (asleep || inFlight) wake();
+  } catch (e) {
+    logger.warn(`[Backfill] Could not read whether older mail is missing (${failureCause(e)})`);
+  }
 }
 
 /** Stop the loop. Called on app shutdown. */
@@ -159,17 +213,6 @@ export function stopBackfillScheduler(): void {
     try { unsubscribeEvents(); } catch { /* ignore */ }
     unsubscribeEvents = null;
   }
-}
-
-/**
- * Folders the historical ARCHIVE skips: Trash/Spam hold deleted/junk mail, so
- * there is no point paging their back catalogue in for search.
- *
- * This is NOT the drain's rule. Archiving history and repairing holes are
- * different questions: see `drainableFolders` below, which keeps Trash.
- */
-function isArchiveExcludedFolder(folder: any): boolean {
-  return isTrashFolder(folder) || isSpamFolder(folder);
 }
 
 /**
@@ -199,6 +242,16 @@ function drainableFolders(all: any[], candidates: any[]): any[] {
 }
 
 /**
+ * The folders whose mail the app keeps complete, so that All Email and search
+ * have all of it: on Gmail the All Mail folder, which holds what every label has.
+ */
+export function foldersKeptComplete(all: any[]): any[] {
+  const folders = backfillableFolders(all);
+  const superset = folders.find(isAllMailSuperset);
+  return drainableFolders(folders, superset ? [superset] : folders);
+}
+
+/**
  * Drop mailboxes the server published twice (Sarv lists both `Sent` and
  * `Sent Mail` for one store). Backfilling an alias pages thousands of messages
  * that are already on disk under the canonical name, into a folder the sidebar
@@ -207,6 +260,14 @@ function drainableFolders(all: any[], candidates: any[]): any[] {
 function backfillableFolders(all: any[]): any[] {
   const aliases = buildStandardFolderAliasMap(all);
   return aliases.size === 0 ? all : all.filter((f) => !aliases.has(f.path));
+}
+
+/** The folders whose history is still being fetched (see {@link backfillAccount} for which count). */
+function foldersWithOlderMail(all: any[]): any[] {
+  const folders = backfillableFolders(all);
+  const superset = folders.find(isAllMailSuperset);
+  return (superset ? [superset] : folders)
+    .filter((f) => f.subscribed !== false && f.syncEnabled !== false && !isArchiveExcludedFolder(f) && !f.backfillComplete);
 }
 
 /**
@@ -219,7 +280,7 @@ async function backfillAccount(
   engine: any,
   chunksPerTick: number,
   sweepAllFolders: boolean,
-): Promise<{ remaining: number; inserted: number }> {
+): Promise<{ remaining: number; changed: string[] }> {
   const folders: any[] = backfillableFolders((await storage.getFolders?.()) ?? []);
   // Gmail-style accounts: an All-Mail superset means we only need to backfill that
   // one folder for complete search coverage (see isAllMailSuperset). Other
@@ -256,21 +317,23 @@ async function backfillAccount(
   // NOT the archive's: `drainableFolders` adds Trash back, including on a superset
   // account where nothing else covers it.
   let anyShort = false;
-  // Count rows inserted this tick so the caller can nudge the renderer to refresh
-  // the sidebar counts live. `recountPaths` = backfill-touched folders that need a
-  // scoped recount (drainFolderChunk recomputes its own counts; backfill does not).
-  let insertedTotal = 0;
+  // The folders whose mail changed this tick, so the caller can have the window read
+  // their lists and counts again. `recountPaths` = backfill-touched folders that need
+  // a scoped recount (drainFolderChunk recomputes its own counts; backfill does not).
+  const changed = new Set<string>();
   const recountPaths = new Set<string>();
   let touchedSuperset = false;
-  const drainable = drainableFolders(folders, candidates)
+  const drainable = foldersKeptComplete(folders)
     .filter((f) => !drainDone!.has(f.path))
     .sort((a, b) => (a.path === 'INBOX' ? -1 : b.path === 'INBOX' ? 1 : 0));
   for (const folder of drainable) {
     let progressedDrain = false;
+    if (isResting(storage, `drain:${folder.path}`)) { anyShort = true; continue; }
     for (let c = 0; c < chunksPerTick; c++) {
       const r = await engine.drainFolderChunk?.(folder.path);
+      noteAttempt(storage, `drain:${folder.path}`, !!r);
       if (!r) { anyShort = true; break; }                       // couldn't run; retry next tick
-      insertedTotal += r.inserted ?? 0;                         // drain recomputes its own scoped counts
+      if ((r.inserted ?? 0) > 0) changed.add(folder.path);      // drain recomputes its own scoped counts
       if (r.done || r.remaining === 0) { drainDone.add(folder.path); break; } // caught up
       anyShort = true;
       progressedDrain = true;
@@ -290,11 +353,13 @@ async function backfillAccount(
     });
   for (const folder of pending) {
     let progressed = false;
+    if (isResting(storage, `history:${folder.path}`)) continue;
     for (let c = 0; c < chunksPerTick; c++) {
       const r = await engine.backfillOlderChunk(folder.path);
+      noteAttempt(storage, `history:${folder.path}`, !!r);
       if (!r) break;   // couldn't run this folder this tick; try the next one
       if ((r.inserted ?? 0) > 0) {
-        insertedTotal += r.inserted;
+        changed.add(folder.path);
         recountPaths.add(folder.path);
         // Rows inserted into the All-Mail SUPERSET carry arbitrary INBOX/label
         // tags, so a recount scoped to the superset path alone leaves those label
@@ -320,7 +385,11 @@ async function backfillAccount(
   // candidate here is cheap and self-limiting.
   for (const folder of candidates) {
     if (folder.subscribed === false || folder.syncEnabled === false || isArchiveExcludedFolder(folder)) continue;
-    await maybeReconcileDeletions(storage, engine, folder);
+    if (await maybeReconcileDeletions(storage, engine, folder)) {
+      changed.add(folder.path);
+      recountPaths.add(folder.path);
+      if (isAllMailSuperset(folder)) touchedSuperset = true;
+    }
   }
 
   // Backfill inserts rows WITHOUT recomputing folder counts (unlike drain), so an
@@ -333,29 +402,32 @@ async function backfillAccount(
     else if (recountPaths.size > 0) await storage.recalculateFolderCounts([...recountPaths]);
   } catch { /* best-effort */ }
 
+  // Mail of the All-Mail superset is Inbox mail as well.
+  if (superset && changed.has(superset.path)) changed.add('INBOX');
+
   // Stay active while ANYTHING is behind: history still paging (backfillComplete=false)
   // OR messages still missing (anyShort). Only back off to idle once fully caught up.
-  const after: any[] = backfillableFolders((await storage.getFolders?.()) ?? []);
-  const afterSuperset = after.find(isAllMailSuperset);
-  const afterCandidates = afterSuperset ? [afterSuperset] : after;
-  const stillPending = afterCandidates.filter((f) => f.subscribed !== false && f.syncEnabled !== false && !isArchiveExcludedFolder(f) && !f.backfillComplete).length;
-  return { remaining: stillPending + (anyShort ? 1 : 0), inserted: insertedTotal };
+  const stillPending = foldersWithOlderMail((await storage.getFolders?.()) ?? []).length;
+  return { remaining: stillPending + (anyShort ? 1 : 0), changed: [...changed] };
 }
 
-/** Throttled deferred full deletion reconcile for LARGE folders only. */
-async function maybeReconcileDeletions(storage: any, engine: any, folder: any): Promise<void> {
-  if ((folder.serverMessageCount ?? 0) <= LARGE_MAILBOX_THRESHOLD) return; // small: hot path handles it
+/** Throttled deferred full deletion reconcile for LARGE folders only. True when
+ *  rows left the folder or changed their flags. */
+async function maybeReconcileDeletions(storage: any, engine: any, folder: any): Promise<boolean> {
+  if ((folder.serverMessageCount ?? 0) <= LARGE_MAILBOX_THRESHOLD) return false; // small: hot path handles it
   let perFolder = lastDeletionReconcile.get(storage);
   if (!perFolder) { perFolder = new Map(); lastDeletionReconcile.set(storage, perFolder); }
-  if (Date.now() - (perFolder.get(folder.path) ?? 0) < DELETION_RECONCILE_MS) return;
+  if (Date.now() - (perFolder.get(folder.path) ?? 0) < DELETION_RECONCILE_MS) return false;
   perFolder.set(folder.path, Date.now());
   try {
     const r = await engine.reconcileFolderDeletionsFull(folder.path);
     if (r && r.deleted > 0) {
       logger.info(`[Backfill] Deletion reconcile ${folderLogLabel(folder.path)}: ${r.deleted} removed, ${r.updated} flags updated`);
     }
+    return !!r && (r.deleted > 0 || r.updated > 0);
   } catch (e) {
     logger.warn(`[Backfill] Deletion reconcile ${folderLogLabel(folder.path)} failed (isolated): ${failureCause(e)}`);
+    return false;
   }
 }
 
@@ -393,9 +465,8 @@ async function runTick(): Promise<void> {
         // keeps dropping wastes the work and can provoke the next drop. A one-off
         // reconnect doesn't count as churn, so normal resume is unaffected. The
         // connection self-heals and the next tick picks it up.
-        if (isConnectionRecentlyUnstable(t.engine)) {
+        if (mustWaitFor(t.engine, accountLogLabel(t.accountId))) {
           drained = false; // still has work; just deferred until it settles
-          logger.info(`[Backfill] skipping ${accountLogLabel(t.accountId)} — connection churning, letting it settle`);
           continue;
         }
         // One-time bulk backfill (idempotent, self-throttled, fire-and-forget) so
@@ -403,11 +474,12 @@ async function runTick(): Promise<void> {
         // runs off this tick and never blocks the history backfill below.
         void maybeBackfillBulk(t.storage, t.engine, t.accountId);
 
-        const { remaining, inserted } = await backfillAccount(t.storage, t.engine, chunksPerTick, idle);
-        // Live sidebar counts: mail landed this tick (DB counts already refreshed
-        // above), so nudge the renderer to reload folders. The renderer coalesces
-        // this into one reload per flush window, so firing every tick is cheap.
-        if (inserted > 0) sendToWindow('folders:updated', { accountId: t.accountId });
+        const { remaining, changed } = await backfillAccount(t.storage, t.engine, chunksPerTick, idle);
+        // Mail came or went this tick (DB counts already refreshed above): name
+        // each folder, so an open list of it is read again and not only the
+        // sidebar's numbers. The renderer gathers these into one reload per flush
+        // window.
+        for (const folderPath of changed) sendToWindow('folders:updated', { accountId: t.accountId, folderPath });
         if (remaining > 0) {
           drained = false;
           backfillObserved.add(t.storage); // this account still has history to pull
@@ -424,18 +496,21 @@ async function runTick(): Promise<void> {
         }
       } catch (e) {
         // One account's failure must never stop the others.
-        logger.warn(`[Backfill] account tick failed (isolated): ${(e as Error).message}`);
+        logger.warn(`[Backfill] account tick failed (isolated): ${failureCause(e)}`);
         drained = false;
       }
     }
   } catch (err) {
-    logger.error('[Backfill] Tick failed:', err);
+    logger.error('[Backfill] Tick failed:', failureCause(err));
     drained = false;
   } finally {
     inFlight = false;
+    const kicked = kickedDuringTick;
+    kickedDuringTick = false;
+    asleep = drained && !kicked;
     if (!stopped) {
       // Fully archived → long sleep. Otherwise fast when idle, gentle when active.
-      const next = drained ? IDLE_INTERVAL_MS : (idle ? FAST_INTERVAL_MS : GENTLE_INTERVAL_MS);
+      const next = kicked ? KICK_DELAY_MS : drained ? IDLE_INTERVAL_MS : (idle ? FAST_INTERVAL_MS : GENTLE_INTERVAL_MS);
       timer = setTimeout(runTick, next);
     }
   }

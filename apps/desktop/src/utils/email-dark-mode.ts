@@ -34,8 +34,8 @@
  * CSS colour syntax including the 148 named ones. The one lossy step is
  * documented at `serializeDeclarations`.
  *
- * Pure and DOM-boundary-only on purpose — `SandboxedEmailBody` is the only
- * caller and it passes strings in and gets strings out.
+ * Pure and DOM-boundary-only on purpose — `SandboxedEmailBody` and the
+ * composer's `SignaturePreview` pass strings in and get strings out.
  */
 import {
   clampChroma,
@@ -670,12 +670,13 @@ const backgroundOf = (element: Element): ReturnType<typeof parseColor> => {
  * doctype must leave with one, or the frame silently re-renders the whole
  * message in quirks mode.
  */
-const serializeDocument = (document: Document, original: string): string => {
+export const serializeDocument = (document: Document, original: string): string => {
   if (/<html\b/i.test(original)) {
     const doctype = /<!doctype[^>]*>/i.exec(original);
     return `${doctype ? doctype[0] : ''}${document.documentElement.outerHTML}`;
   }
-  if (/<body\b/i.test(original)) return document.body.outerHTML;
+  // The parser put what stood before the <body> (its stylesheet) into the head.
+  if (/<body\b/i.test(original)) return `${document.head.innerHTML}${document.body.outerHTML}`;
   // A fragment: the parser will have hoisted a leading <style> into the head,
   // so the head comes back with it or the message loses its stylesheet.
   return `${document.head.innerHTML}${document.body.innerHTML}`;

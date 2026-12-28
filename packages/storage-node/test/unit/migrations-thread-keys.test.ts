@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createMigrationManager, emailThreadKeys } from '../../src/migrations';
 import { openTestDb } from '../../src/test-support/test-db';
-import { SQL_REPAIR_ROWS_SINCE, SQL_SUBJECT_CANDIDATES } from '../../src/thread-resolver';
+import { SQL_REPAIR_ROWS_PAGE, SQL_REPAIR_ROWS_SINCE, SQL_SUBJECT_CANDIDATES } from '../../src/thread-resolver';
 
 // v70 is a PERFORMANCE migration, and a performance regression here is not a
 // slow app — it is a frozen one. The thread resolver runs its subject fallback
@@ -194,6 +194,18 @@ describe('v70 email_thread_keys — the resolver query is a SEEK, not a SCAN', (
     expect(plan).toContain('idx_email_thread_keys_created_at');
     expect(plan).toMatch(/SEARCH k /); // `k` is the key table's alias in the query
     expect(plan).not.toMatch(/SCAN emails/);
+  });
+
+  // The full repair reads the mailbox a page at a time. Without the date index
+  // every page sorts the whole mailbox again, and the pass takes minutes.
+  it('seeks to each page of the full repair, without sorting', () => {
+    const plan = (db
+      .prepare(`EXPLAIN QUERY PLAN ${SQL_REPAIR_ROWS_PAGE}`)
+      .all({ date: 1_700_000_000, rowId: 5, limit: 100 }) as Array<{ detail: string }>)
+      .map((r) => r.detail)
+      .join(' | ');
+    expect(plan).toMatch(/SEARCH e USING INDEX idx_emails_date/);
+    expect(plan).not.toContain('TEMP B-TREE');
   });
 
   // A fresh install gets the table from schema.sql rather than the migration, so

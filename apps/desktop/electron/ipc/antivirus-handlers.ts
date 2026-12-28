@@ -73,7 +73,7 @@ export function registerAntivirusHandlers(): void {
       catch (error) { return ipcFailure(channel, error, fallback); }
     });
   };
-  // Which scanners Security → Attachment scanning shows. Asked before any
+  // Which scanners Security → Antivirus shows. Asked before any
   // scanner is set up (or when its code failed to load), so it needs only the
   // trusted frame, not a working, permitted extension.
   registerWarning('antivirus:listScanners', 'Could not load your scanners.', () =>

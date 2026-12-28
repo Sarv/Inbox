@@ -148,8 +148,10 @@ export interface EmailWorkflow {
 export type PipelineEvent =
   | EmailReceivedEvent
   | EmailSyncedEvent
+  | EmailSentCopyEvent
   | EmailBodyReadyEvent
   | EmailCalendarCandidateEvent
+  | EmailSpamByBodyEvent
   | EmailProcessedEvent
   | EmailLabeledEvent
   | EmailFlaggedEvent
@@ -179,6 +181,19 @@ export interface EmailSyncedEvent {
   timestamp: number;
 }
 
+/**
+ * A copy of the user's own sent mail that no `email:synced` was sent for: it came
+ * in with the history, or was written here at the send. Nothing in the app acts on
+ * it (no notification, no AI). An extension gets it as `email:synced`, once per
+ * message, because whom the user writes to is what it learns people from.
+ */
+export interface EmailSentCopyEvent {
+  type: 'email:sent-copy';
+  email: EmailRecord;
+  folder: string;
+  timestamp: number;
+}
+
 export interface EmailBodyReadyEvent {
   type: 'email:body-ready';
   emailId: string;
@@ -188,6 +203,13 @@ export interface EmailBodyReadyEvent {
 /** Calendar processing is independent of AI and also runs during backfill. */
 export interface EmailCalendarCandidateEvent {
   type: 'email:calendar-candidate';
+  emailId: string;
+  timestamp: number;
+}
+
+/** A message under the spam line until its body was read. It carries the mark; nobody has filed it. */
+export interface EmailSpamByBodyEvent {
+  type: 'email:spam-by-body';
   emailId: string;
   timestamp: number;
 }

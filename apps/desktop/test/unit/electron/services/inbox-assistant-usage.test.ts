@@ -1,6 +1,8 @@
 import type { AIProviderConfig } from '@sarvinbox/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { setPipelineSignals } from '../../../../electron/services/ai-pipeline-signals';
+import { inboxAgentFailureMessage } from '../../../../electron/services/inbox-assistant-failure';
 import { aggregateInboxAssistantUsage, callInboxAssistantAI, readInboxAssistantProviderUsage } from '../../../../electron/services/inbox-assistant-usage';
 import type { InboxAssistantAIUsage } from '../../../../src/types/inbox-assistant';
 
@@ -13,7 +15,7 @@ function call(over: Partial<InboxAssistantAIUsage> = {}): InboxAssistantAIUsage 
     attempts: 1, inputTokens: 10, outputTokens: 2, tokenSource: 'provider', usageComplete: true,
     estimatedCostUsd: 0.0000027, costComplete: true, ...over };
 }
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); setPipelineSignals(null); });
 
 describe('Inbox Agent provider usage accounting', () => {
   it('preserves provider auth/text and captures only reported counts, with cached standard-list cost labelled', async () => {
@@ -128,6 +130,39 @@ describe('Inbox Agent provider usage accounting', () => {
     expect(odd).toMatchObject({ status: 'failed', errorKind: 'unknown' });
     expect(odd).not.toHaveProperty('httpStatus');
     for (const usage of [offline, odd, await failedWith(refused(401))]) expect(JSON.stringify(usage)).not.toContain('PRIVATE');
+  });
+
+  // Breaks: with the AI server stopped the agent says "Check your internet connection".
+  it('leaves the error of a call that reached nobody as the AI provider\'s', async () => {
+    const down = async () => { throw new Error('net::ERR_CONNECTION_REFUSED'); };
+    const error: unknown = await callInboxAssistantAI(config(down), 'system', 'prompt').catch((cause: unknown) => cause);
+    expect(inboxAgentFailureMessage(error)).toMatch(/^Could not reach the AI provider/);
+  });
+
+  // Breaks: a model server on this computer is stopped, and the user is told to check the internet connection.
+  it('names a provider on this computer when it does not answer', async () => {
+    const down = async () => { throw new Error('net::ERR_CONNECTION_REFUSED'); };
+    const error: unknown = await callInboxAssistantAI(config(down, { type: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' }), 'system', 'prompt').catch((cause: unknown) => cause);
+    expect(inboxAgentFailureMessage(error)).toBe('Could not reach the AI provider on this computer. Check that it is running, then try again.');
+  });
+
+  // Breaks: the user asks the agent, it answers, and the banner still says "AI is inactive" while
+  // the mail of the outage waits up to ten more minutes to be sorted (LT-091).
+  it('tells the pipeline that its provider answers again, and only when it did', async () => {
+    const providerAnswered = vi.fn();
+    setPipelineSignals({ providerAnswered, sortWaitingMail: vi.fn() });
+    const saved = (fetcher: NonNullable<AIProviderConfig['fetchImpl']>) => config(fetcher, { providerId: 'p1' } as Partial<AIProviderConfig>);
+    await callInboxAssistantAI(saved(async () => { throw Object.assign(new Error('no'), { status: 401 }); }), 'system', 'prompt').catch(() => undefined);
+    await callInboxAssistantAI(saved(async () => { throw new Error('net::ERR_CONNECTION_REFUSED'); }), 'system', 'prompt').catch(() => undefined);
+    const stopped = new AbortController(); stopped.abort();
+    await callInboxAssistantAI(saved(async () => answer({})), 'system', 'prompt', stopped.signal).catch(() => undefined);
+    expect(providerAnswered).not.toHaveBeenCalled();
+    await callInboxAssistantAI(saved(async () => answer({ prompt_tokens: 3, completion_tokens: 1 })), 'system', 'prompt');
+    expect(providerAnswered).toHaveBeenCalledOnce();
+    expect(providerAnswered.mock.calls[0]![0]).toMatchObject({ providerId: 'p1' });
+    // Trouble in the sorting never costs the user the answer.
+    providerAnswered.mockImplementation(() => { throw new Error('the pipeline is closing'); });
+    expect(await callInboxAssistantAI(saved(async () => answer({})), 'system', 'prompt')).toBe('answer');
   });
 
   // Breaks: a completed call carries a stale failure class from a failed attempt

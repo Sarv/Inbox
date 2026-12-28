@@ -21,6 +21,7 @@ import type Database from 'better-sqlite3';
 import { applyFtsSchema, FTS_REBUILD_SQL, FTS_TRIGGERS } from './fts-schema';
 import { enqueueThreadsTaggedWith } from './read-model-dirty';
 import { rawBodyExpression } from './repositories/body-storage';
+import { createDepartedMailTable, DEPARTED_MAIL_TABLE } from './repositories/departed-mail';
 import { clearInlineImageCache, inflateInlineImages } from './repositories/inline-image-store';
 import { EMAIL_TAGS_TABLE, EMAIL_TAGS_TAG_INDEX, tagSplitRowsSql } from './repositories/tag-membership';
 import { hasSharedContacts, SHARED } from './shared-contacts';
@@ -123,15 +124,26 @@ export class MigrationManager {
     this.migrations.sort((a, b) => a.version - b.version);
   }
 
+  /**
+   * 0 is a NEW database, and nothing else: a version that cannot be read THROWS.
+   * It used to answer 0 for a damaged or locked file too, and every migration
+   * then ran again on a mailbox that had them all.
+   */
   getCurrentVersion(): number {
-    try {
-      const row = this.db
-        .prepare('SELECT MAX(version) as version FROM schema_version')
-        .get() as { version: number | null };
-      return row.version || 0;
-    } catch {
-      return 0;
-    }
+    const known = this.db
+      .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'schema_version'")
+      .get();
+    if (!known) return 0;
+    const row = this.db
+      .prepare('SELECT MAX(version) as version FROM main.schema_version')
+      .get() as { version: number | null };
+    return row.version || 0;
+  }
+
+  /** Whether this database exists already and has migrations still to run. */
+  needsUpgrade(): boolean {
+    const currentVersion = this.getCurrentVersion();
+    return currentVersion > 0 && this.migrations.some((m) => m.version > currentVersion);
   }
 
   migrate(): void {
@@ -4476,6 +4488,79 @@ export const outboxErrorText: Migration = {
   down: () => {},
 };
 
+/**
+ * v109: two facts about a message that had no column.
+ *
+ * `body_empty`: the message was read and has no text (a scan, a photo, a bare
+ * invitation). Until now that looked the same as a body not downloaded yet, so
+ * the reader could only show the message's source or a "could not load" text.
+ * `auto_reply`: a program sent it (a vacation notice, a bounce). Set when mail
+ * arrives; NULL on everything already here, because the headers it is read from
+ * were not kept and "not known" must not read as "a person wrote it".
+ *
+ * Only the columns: stored bodies that are really the message source are found
+ * by the background body check (`body-reheal-scheduler.ts`), because looking
+ * for them here would read every body in the mailbox before the window opens.
+ */
+export const emailEmptyBodyAndAutoReply: Migration = {
+  version: 109,
+  name: 'email_empty_body_and_auto_reply',
+  up: (db) => {
+    addColumnIfMissing(db, 'emails', 'body_empty', 'INTEGER NOT NULL DEFAULT 0');
+    addColumnIfMissing(db, 'emails', 'auto_reply', 'INTEGER');
+    // Mail already here was stored by the old rules: have the background check
+    // look at it once more (stored-body-recheck.ts). A second run keeps how far it got.
+    db.exec(`INSERT INTO email_body_metrics_state(key, value)
+             SELECT recheck.key, '' FROM (SELECT 'source_bodies_recheck' AS key UNION ALL SELECT 'inline_files_recheck') AS recheck
+              WHERE EXISTS (SELECT 1 FROM emails)
+             ON CONFLICT(key) DO NOTHING`);
+  },
+  // Cleared, not dropped: DROP COLUMN rewrites every row of the mailbox, and an
+  // older build never reads either column.
+  down: (db) => {
+    db.exec('UPDATE emails SET body_empty = 0, auto_reply = NULL WHERE body_empty <> 0 OR auto_reply IS NOT NULL');
+    db.exec("DELETE FROM email_body_metrics_state WHERE key IN ('source_bodies_recheck', 'inline_files_recheck')");
+  },
+};
+
+/**
+ * v110: what the app alone knows about mail that left a folder, kept for a week
+ * by Message-ID, so that mail moved in another mail program gets its labels,
+ * snooze and AI marks back instead of arriving as new (`departed-mail.ts`).
+ */
+export const departedMailState: Migration = {
+  version: 110,
+  name: 'departed_mail_state',
+  up: (db) => createDepartedMailTable(db),
+  down: (db) => {
+    db.exec(`DROP TABLE IF EXISTS ${DEPARTED_MAIL_TABLE}`);
+  },
+};
+
+/**
+ * v111: read the mail of all contacts for phone numbers once more.
+ *
+ * A Scan that ran before a message's text was downloaded noted "read, nothing
+ * found", and the contact was skipped until they wrote again. The mark is now
+ * only set when every text was there ({@link clearPhoneMiningWatermarks} says
+ * what it is). And what a contact's mail says about the people it quotes was
+ * not kept, so the next Scan, which skips that mail, took their numbers away
+ * again. It is kept now, but only from mail that is read with this version.
+ *
+ * And `trashed_spam`: which messages in Trash came there from Spam. In Trash
+ * nothing else says so, and their senders must not become contacts by it.
+ */
+export const remineQuotedNumbers: Migration = {
+  version: 111,
+  name: 'remine_quoted_numbers',
+  up: (db) => {
+    clearPhoneMiningWatermarks(db, 'v111');
+    db.exec('CREATE TABLE IF NOT EXISTS trashed_spam (message_id TEXT PRIMARY KEY) WITHOUT ROWID');
+  },
+  // The mark only says when we last looked (see v78).
+  down: (db) => { db.exec('DROP TABLE IF EXISTS trashed_spam'); },
+};
+
 export function createMigrationManager(
   db: Database.Database,
   context: MigrationContext = {},
@@ -4566,5 +4651,8 @@ export function createMigrationManager(
   manager.register(emailAiActions);
   manager.register(pendingOperationIdentity);
   manager.register(outboxErrorText);
+  manager.register(emailEmptyBodyAndAutoReply);
+  manager.register(departedMailState);
+  manager.register(remineQuotedNumbers);
   return manager;
 }

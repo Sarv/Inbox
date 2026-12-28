@@ -11,9 +11,11 @@ import { findPhoneNumbersInText } from 'libphonenumber-js';
 
 import { stripQuotedTail } from '../utils/quoted-text';
 
+import { isSiteOf, isSomeoneElsesSignature, mayNameCompany, type SignatureContext } from './attribution';
 import { contactLinkKind, normalizeContactUrl } from './contact-links';
 import { looksLikeDisclaimer, scoreCandidate } from './phone-scoring';
-import { TITLE_REGEX } from './titles';
+import { splitByAuthor } from './quote-attribution';
+import { looksLikeTitleLine, TITLE_REGEX } from './titles';
 
 export { stripQuotedTail } from '../utils/quoted-text';
 
@@ -34,6 +36,11 @@ export interface ExtractedSignals {
   websites: string[];      // non-social http(s) URLs
   signatureBlock: string | null; // best-effort signature slice for LLM context
   titleCandidates: string[];     // lines that look like a title line
+  /**
+   * The signature came from a free mailbox and holds neither the sender's
+   * address nor their name, so no employer may be read from it.
+   */
+  companyUnproven?: boolean;
 }
 
 // Default region for national-format numbers (no + prefix) found inside a
@@ -205,10 +212,32 @@ function ownProfileSignature(candidates: string[], ownText: string, fromAddress?
   return owned.find(block => !!self && block.toLowerCase().includes(self)) ?? owned[0] ?? null;
 }
 
+/** The numbers in a signature, national ones included. */
+function numbersIn(text: string): string[] {
+  return findPhoneNumbersInText(spaceOutDigitBoundaries(text), DEFAULT_PHONE_REGION).map((match) => match.number.number as string);
+}
+
+/**
+ * Whoever a quote header names wrote something in this mail too, also when the
+ * mail is not addressed to them. Converted HTML marks no quoted line, so their
+ * signature looks like one more signature of the sender.
+ */
+function withQuotedAuthors(context: SignatureContext, text: string, fromAddress: string): SignatureContext {
+  const quoted = splitByAuthor(text, fromAddress).filter(({ author }) => author !== null);
+  return { ...context, others: [...(context.others ?? []), ...quoted.map(({ author, authorName }) => ({ address: author, name: authorName }))] };
+}
+
+/**
+ * `known` says who else the signature could belong to: see
+ * {@link isSomeoneElsesSignature}. A signature that is somebody else's gives
+ * this sender nothing, its phone numbers included.
+ */
 export function extractSignals(
   plainText: string,
   fromAddress?: string,
+  known?: SignatureContext,
 ): ExtractedSignals {
+  const context = known && fromAddress ? withQuotedAuthors(known, plainText, fromAddress) : known;
   // Strip quoted/forwarded content first so we don't mis-attribute a
   // quoted user signature (with their phone number) to the contact.
   const text = stripQuotedTail(plainText || '');
@@ -243,6 +272,20 @@ export function extractSignals(
   }
   if (!sig) sig = extractSignatureBlock(text);
   if (signatureFragments.length === 0 && sig) signatureFragments = [sig];
+
+  // Numbers that only somebody else's signature shows. They are kept out of
+  // every zone below: a dropped signature is still part of the body.
+  const othersNumbers = new Set<string>();
+  let theirs: string[] = [];
+  if (fromAddress && context) {
+    theirs = signatureFragments.filter((fragment) => isSomeoneElsesSignature(fragment, fromAddress, context));
+    if (theirs.length > 0) {
+      signatureFragments = signatureFragments.filter((fragment) => !theirs.includes(fragment));
+      sig = signatureFragments.join('\n') || null;
+      for (const number of numbersIn(theirs.join('\n'))) othersNumbers.add(number);
+      for (const number of numbersIn(sig ?? '')) othersNumbers.delete(number);
+    }
+  }
 
   // If the surviving "signature" mentions only emails on a domain other
   // than the From: domain, it's likely a foreign signature that escaped
@@ -285,10 +328,12 @@ export function extractSignals(
   // scoring, but links/names/titles must never inherit those candidate semantics.
   if (signatureFragments.length === 0 && fromAddress) {
     const tail = tailZone(text);
-    if (tail.toLowerCase().includes(fromAddress.toLowerCase().trim()) && (TITLE_REGEX.test(tail) || URL_REGEX.test(tail))) signatureFragments.push(tail);
+    if (tail.toLowerCase().includes(fromAddress.toLowerCase().trim()) && (TITLE_REGEX.test(tail) || URL_REGEX.test(tail))
+      && !(context && isSomeoneElsesSignature(tail, fromAddress, context))) signatureFragments.push(tail);
     URL_REGEX.lastIndex = 0;
   }
   const profileSig = ownProfileSignature(signatureFragments, text, fromAddress);
+  const companyUnproven = !!profileSig && !!fromAddress && !mayNameCompany(profileSig, fromAddress, context);
   // PROXIMITY, not a blanket ban. Rejecting an entire body because it mentions
   // one outside address throws away the sender's own number too — the kind of
   // hard rule that loses far more than it protects. Instead, note where each
@@ -313,6 +358,12 @@ export function extractSignals(
   // region so bare national numbers are recognised; then the whole body, where
   // only internationally-prefixed numbers count.
   const tail = sig ? null : tailZone(text);
+  // A contact block with no sign-off above it is judged like a signature. Prose
+  // is not: "call me on 98290 12345" names nobody and is the sender's own.
+  if (tail && fromAddress && context && theirs.length === 0 && tail.split('\n').some(looksLikeTitleLine)
+    && isSomeoneElsesSignature(tail, fromAddress, context)) {
+    for (const number of numbersIn(tail)) othersNumbers.add(number);
+  }
   const sources = sig ? [sig, text] : [tail as string, text];
   const seenPhones = new Set<string>();
   const seenUrls = new Set<string>();
@@ -346,7 +397,7 @@ export function extractSignals(
     for (const match of detected) {
       const { number } = match;
       const e164 = number.number; // canonical E.164, e.g. "+919977553311"
-      if (!isLikelyPersonalPhone(e164, number.nationalNumber)) continue;
+      if (!isLikelyPersonalPhone(e164, number.nationalNumber) || othersNumbers.has(e164)) continue;
       // TAIL ZONE ONLY. A signature is trusted to contain phone numbers, so
       // anything there is kept. The tail is just "the end of some email" and
       // will happily surface an order or invoice number, so a BARE number
@@ -423,7 +474,9 @@ export function extractSignals(
     else if (cls === 'twitter') twitterUrls.push(url);
     else if (cls === 'github') githubUrls.push(url);
     else if (cls === 'other') otherSocials.push(url);
-    else websites.push(url);
+    // A company sender's website is their own company's; from a free mailbox it
+    // needs a signature that is provably the sender's.
+    else if (!companyUnproven && (!fromAddress || isSiteOf(url, fromAddress))) websites.push(url);
   }
 
   if (profileSig) {
@@ -447,6 +500,7 @@ export function extractSignals(
     signatureBlock: profileSig,
     phoneScores,
     titleCandidates,
+    ...(companyUnproven ? { companyUnproven } : {}),
   };
 }
 
@@ -468,7 +522,9 @@ export function mergeSignals(perEmail: ExtractedSignals[]): ExtractedSignals {
     websites: new Map(),
   };
   const titleCandidates = new Set<string>();
-  let signatureBlock: string | null = null;
+  // A signature that is provably the sender's stands before one that is not,
+  // whichever came first.
+  const signed = perEmail.find((s) => s.signatureBlock && !s.companyUnproven) ?? perEmail.find((s) => s.signatureBlock);
 
   const arrayKeys: Array<keyof typeof counts & keyof ExtractedSignals> = [
     'phones', 'urls', 'emails', 'linkedinUrls', 'twitterUrls',
@@ -484,7 +540,6 @@ export function mergeSignals(perEmail: ExtractedSignals[]): ExtractedSignals {
     for (const [k, v] of Object.entries(s.phoneScores || {})) {
       if (mergedScores[k] === undefined || v > mergedScores[k]) mergedScores[k] = v;
     }
-    if (!signatureBlock && s.signatureBlock) signatureBlock = s.signatureBlock;
   }
 
   const rankDesc = (m: Map<string, number>) =>
@@ -500,7 +555,8 @@ export function mergeSignals(perEmail: ExtractedSignals[]): ExtractedSignals {
     githubUrls: rankDesc(counts.githubUrls),
     otherSocials: rankDesc(counts.otherSocials),
     websites: rankDesc(counts.websites),
-    signatureBlock,
+    signatureBlock: signed?.signatureBlock ?? null,
     titleCandidates: [...titleCandidates],
+    ...(signed?.companyUnproven ? { companyUnproven: true } : {}),
   };
 }

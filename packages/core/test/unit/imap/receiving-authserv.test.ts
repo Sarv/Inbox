@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ImapFlowClient } from '../../../src/imap/imapflow-client';
-import { receivingAuthserv } from '../../../src/imap/receiving-authserv';
+import { receivingAuthserv, writesTopmostAuthResults } from '../../../src/imap/receiving-authserv';
 import type { IMAPMessage } from '../../../src/types/imap';
 
 /**
@@ -35,6 +35,22 @@ describe('receivingAuthserv', () => {
   });
 });
 
+describe('writesTopmostAuthResults', () => {
+  // Breaks: a signed mail on a Microsoft account never shows "Signed", because its server's own
+  // passing result, which carries no name, counts as one the sender typed.
+  it('knows the Microsoft servers, however the host was typed', () => {
+    expect(writesTopmostAuthResults('outlook.office365.com')).toBe(true);
+    expect(writesTopmostAuthResults(' IMAP-Mail.Outlook.com. ')).toBe(true);
+  });
+
+  // Breaks: a result a forger typed into his own mail is taken for the server's.
+  it('claims it for nobody else', () => {
+    for (const host of ['imap.gmail.com', 'imap.sarv.com', 'outlook.office365.com.evil.example', '', null, undefined]) {
+      expect(writesTopmostAuthResults(host)).toBe(false);
+    }
+  });
+});
+
 type Internals = { toIMAPMessage: (m: unknown) => IMAPMessage; connectedHost: string | null };
 
 const toMessage = (host: string | null) => {
@@ -60,5 +76,12 @@ describe('ImapFlowClient tags each message with its server\'s authserv-id', () =
   it('carries none for a provider it does not know, or before any connect', () => {
     expect(toMessage('imap.sarv.com')).not.toHaveProperty('authserv');
     expect(toMessage(null)).not.toHaveProperty('authserv');
+  });
+
+  // Breaks: the fact about Microsoft never reaches the message, and its signed mail stays unverified.
+  it('says so where the topmost result is the server\'s own', () => {
+    expect(toMessage('outlook.office365.com').topmostAuthIsServers).toBe(true);
+    expect(toMessage('imap.gmail.com')).not.toHaveProperty('topmostAuthIsServers');
+    expect(toMessage('imap.sarv.com')).not.toHaveProperty('topmostAuthIsServers');
   });
 });

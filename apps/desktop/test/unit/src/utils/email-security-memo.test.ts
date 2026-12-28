@@ -101,6 +101,15 @@ describe('assessMessageSecurity — decided once per message and content', () =>
     expect(decisions).toHaveBeenCalledTimes(2);
   });
 
+  // Breaks: right after "Not spam" the remembered "the spam filter flagged this" is shown again.
+  it('decides again when the user marks it Not spam', () => {
+    const filed = { fromAddress: 'a@acme.example', authStatus: PASS, html: HONEST, spamScore: 9, spamReasons: '[{"id":"x","points":9,"detail":"y"}]' };
+    expect(assessMessageSecurity('m1', filed).level).toBe('caution');
+    expect(assessMessageSecurity('m1', { ...filed, spamUserVerdict: 'ham' }).level).toBe('verified');
+    expect(assessMessageSecurity('m1', { ...filed, spamUserVerdict: 'spam' }).level).toBe('caution');
+    expect(decisions).toHaveBeenCalledTimes(2);
+  });
+
   // Breaks: a cache keyed on the body's LENGTH (the cheap identity) answers a
   // re-fetched message whose body changed with the old body's verdict.
   it('decides again for a body of the same length with different content', () => {

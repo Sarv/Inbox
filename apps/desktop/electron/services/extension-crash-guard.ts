@@ -28,6 +28,7 @@ import { mkdirSync, readFileSync } from 'fs';
 import { dirname } from 'path';
 
 import { createLogger, writePrivateFileAtomicSync } from '@sarvinbox/core';
+import type { App, AutoUpdater, BrowserWindow, PowerMonitor } from 'electron';
 
 const logger = createLogger('extension-crash-guard');
 
@@ -160,11 +161,15 @@ export function createExtensionCrashGuard(options: ExtensionCrashGuardOptions): 
   };
 }
 
-/** What `watchForCleanExit` listens to, so each way of ending can be tested. */
+/**
+ * What `watchForCleanExit` listens to. Electron's own types, so an event that
+ * object never emits does not compile.
+ */
 export interface CleanExitSources {
-  app: { on(event: string, listener: (...args: never[]) => void): unknown };
-  powerMonitor: { on(event: string, listener: () => void): unknown };
-  process: { on(event: 'exit', listener: (code: number) => void): unknown };
+  app: Pick<App, 'on'>;
+  autoUpdater: Pick<AutoUpdater, 'on'>;
+  powerMonitor: Pick<PowerMonitor, 'on'>;
+  process: Pick<NodeJS.Process, 'on'>;
 }
 
 /**
@@ -172,8 +177,9 @@ export interface CleanExitSources {
  * healthy user who does it twice in a minute loses their extensions.
  *
  *   before-quit            every quit, including a signal, which main routes to app.quit
- *   before-quit-for-update the macOS updater; the Windows and Linux ones go by before-quit
- *   session-end            Windows logging off or shutting down
+ *   before-quit-for-update an update restart, on the updater
+ *   session-end            Windows logging off or shutting down, on the main window
+ *                          (`watchWindowForCleanExit`)
  *   shutdown               macOS and Linux shutting down
  *   exit, code 0           `app.exit` and `process.exit`, as a relaunch ends. Not a nonzero
  *                          code, and a native crash never gets here at all
@@ -181,21 +187,25 @@ export interface CleanExitSources {
 export function watchForCleanExit(guard: ExtensionCrashGuard, sources: CleanExitSources): void {
   const safe = (): void => guard.markSafe();
   sources.app.on('before-quit', safe);
-  sources.app.on('before-quit-for-update', safe);
-  sources.app.on('session-end', safe);
+  sources.autoUpdater.on('before-quit-for-update', safe);
   sources.powerMonitor.on('shutdown', safe);
   sources.process.on('exit', (code) => {
     if (code === 0) safe();
   });
 }
 
-/** What the reader is told, naming what was held back. Short enough for a card. */
+/** The part of `watchForCleanExit` each main window has to be told of as it is created. */
+export function watchWindowForCleanExit(window: Pick<BrowserWindow, 'on'>): void {
+  window.on('session-end', () => current?.markSafe());
+}
+
+/** What the reader is told, naming what was held back. Short enough for a card, which cuts a long text at its end: what to do comes first. */
 export function heldBackNotice(names: readonly string[]): string {
   const shown = names.slice(0, 3).map((name) => (name.length > 24 ? `${name.slice(0, 24)}…` : name));
   const rest = names.length > shown.length ? ` and ${names.length - shown.length} more` : '';
   return (
-    `Sarv Inbox closed unexpectedly while starting extensions, so these did not start: ` +
-    `${shown.join(', ')}${rest}. Turn them back on in Settings, Extensions.`
+    `Turn them on again on the Extensions page. ` +
+    `Sarv Inbox closed unexpectedly while starting extensions, so these did not start: ${shown.join(', ')}${rest}.`
   );
 }
 

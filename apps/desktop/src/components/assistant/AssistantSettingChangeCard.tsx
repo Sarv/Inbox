@@ -39,6 +39,13 @@ function statusLine(change: InboxAgentSettingChange, now: number): string {
   }
 }
 
+/** What the setting does after this chat, while the card still stands for something: nothing once it is cancelled, expired or undone. */
+function lastingEffect(change: InboxAgentSettingChange, now: number): string {
+  const stands = change.status === 'applied' || (change.status === 'pending' && change.approveBy > now);
+  if (!stands) return '';
+  return change.kind === 'delete_filter' ? ' It stops acting on new mail.' : ' It keeps acting on new mail after this chat.';
+}
+
 export function AssistantSettingChangeCard({ change, busy, onDecision, undoOnly }: AssistantSettingChangeCardProps) {
   const headingId = useId();
   const optionId = useId();
@@ -58,14 +65,14 @@ export function AssistantSettingChangeCard({ change, busy, onDecision, undoOnly 
   const existing = change.existing;
 
   return (
-    <section aria-labelledby={headingId} className="assistant-surface assistant-review min-w-0 overflow-clip rounded-xl border border-border bg-background">
+    <section aria-labelledby={headingId} data-approval-card={undoOnly ? undefined : change.id} className="assistant-surface assistant-review min-w-0 overflow-clip rounded-xl border border-border bg-background">
       <div className="assistant-review-header">
         <div className="assistant-review-heading">
           <div className="min-w-0">
             <h3 id={headingId} className="assistant-review-title flex items-center gap-1.5"><SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />{change.summary}</h3>
             <p role="status" className="assistant-review-subtitle">{statusLine(change, now)}</p>
             {undoNote && <p className="mt-1 text-xs font-medium leading-5">{undoNote}</p>}
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">Setting for {change.accountEmail}. It keeps acting on new mail after this chat.</p>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">Setting for {change.accountEmail}.{lastingEffect(change, now)}</p>
           </div>
         </div>
       </div>

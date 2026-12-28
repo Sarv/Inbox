@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import {
   ConversationTab,
   clearCacheOutcome,
 } from '../../../../../../src/components/settings/ai/ConversationTab';
+import { isAutoChatViewEnabled, isBackgroundSplitEnabled } from '../../../../../../src/services/ai-features';
 import type { AIProvider } from '../../../../../../src/services/ai-service';
+import { useConfirmStore } from '../../../../../../src/store/confirm-service';
 import { render, settle, toggle, fire, act } from '../../../../../helpers/render';
 
 // The tab maps the failed account ids main reports to the addresses this
@@ -25,7 +27,7 @@ const AI_FEATURES_KEY = 'sarvinbox-ai-features';
 let setBackgroundSplitEnabled: ReturnType<typeof vi.fn>;
 let clearAllFirstSplits: ReturnType<typeof vi.fn>;
 let clearAllConversations: ReturnType<typeof vi.fn>;
-let confirmSpy: ReturnType<typeof vi.fn>;
+let confirmSpy: Mock<() => Promise<boolean>>;
 
 beforeEach(() => {
   localStorage.clear();
@@ -33,8 +35,8 @@ beforeEach(() => {
   clearAllFirstSplits = vi.fn(async () => ({ success: true, data: { cleared: 4, splits: 4, failedAccounts: [] } }));
   // The retired single-account IPC: present here only so a regression back to it is caught.
   clearAllConversations = vi.fn(async () => ({ success: true, data: 9 }));
-  confirmSpy = vi.fn(() => true);
-  vi.stubGlobal('confirm', confirmSpy);
+  confirmSpy = vi.fn(async () => true);
+  useConfirmStore.setState({ request: confirmSpy });
   (window as unknown as { electronAPI: unknown }).electronAPI = {
     ai: { setBackgroundSplitEnabled, clearAllFirstSplits, clearAllConversations },
   };
@@ -90,12 +92,11 @@ describe('ConversationTab pushes the background-split switch to main', () => {
   });
 });
 
-describe('ConversationTab — the conversation-mode cascade', () => {
-  // Breaks: conversation mode off while Auto Chat View / Auto Chat Extract stay
-  // stored ON — the sub-switches vanish from the page but keep acting (a thread
-  // auto-opening in chat, a background split spending AI) with no visible
-  // switch left to turn them off.
-  it('turning conversation mode off turns both sub-toggles off, and on again leaves them off', async () => {
+describe('ConversationTab — conversation mode and the two switches under it', () => {
+  // Breaks: switching AI Conversation Mode off and on again loses two other choices without
+  // a word; or, off, it still opens conversations in the chat view and pays for the
+  // background split, with no switch on the page to stop that.
+  it('off holds both sub-switches off, and on again they are as the user left them', async () => {
     localStorage.setItem(AI_FEATURES_KEY, JSON.stringify([
       { id: 'conversation-mode', enabled: true },
       { id: 'auto-chat-view', enabled: true },
@@ -109,12 +110,12 @@ describe('ConversationTab — the conversation-mode cascade', () => {
     await settle();
     expect(switches(view)).toHaveLength(1); // the sub-cards hide with the mode
     expect(storedEnabled('conversation-mode')).toBe(false);
-    expect(storedEnabled('auto-chat-view')).toBe(false);
-    expect(storedEnabled('auto-chat-extract')).toBe(false);
+    expect(isAutoChatViewEnabled()).toBe(false);
+    expect(isBackgroundSplitEnabled()).toBe(false);
 
     toggle(switches(view)[0]!);
     await settle();
-    expect(switches(view).map((input) => input.checked)).toEqual([true, false, false]);
+    expect(switches(view).map((input) => input.checked)).toEqual([true, true, true]);
     view.unmount();
   });
 
@@ -149,7 +150,7 @@ describe('ConversationTab — the conversation-mode cascade', () => {
     await settle();
     expect(storedEnabled('auto-chat-view')).toBe(false);
 
-    // Extract already off: turning the mode off saves only what is still on.
+    // Turning the mode off changes the mode only.
     toggle(switches(view)[2]!);
     await settle();
     toggle(switches(view)[0]!);
@@ -337,7 +338,7 @@ describe('ConversationTab — Clear Cache covers every account', () => {
 
   // Breaks: the destructive action running when the reader pressed Cancel.
   it('does nothing when the reader cancels the confirmation', async () => {
-    confirmSpy.mockReturnValueOnce(false);
+    confirmSpy.mockResolvedValueOnce(false);
     const view = render(<ConversationTab aiProviders={[PROVIDER]} />);
     await settle();
     fire(clearButton(view), 'click');

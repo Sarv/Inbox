@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
 import type { ConnectionSecurity } from '../../../../src/config/email-providers';
-import { EMAIL_PROVIDERS, defaultPort } from '../../../../src/config/email-providers';
+import { EMAIL_PROVIDERS, defaultPort, portForSecurity } from '../../../../src/config/email-providers';
 
 const byId = (id: string) => EMAIL_PROVIDERS.find((p) => p.id === id);
 
@@ -83,6 +83,22 @@ describe('EMAIL_PROVIDERS presets', () => {
       expect(p.imapPort).toBe(defaultPort('imap', p.imapSecurity));
       expect(p.smtpPort).toBe(defaultPort('smtp', p.smtpSecurity));
     }
+  });
+});
+
+// Breaks: choosing another connection security overwrites a port the user typed,
+// or leaves the old security's port behind (993 with STARTTLS).
+describe('portForSecurity', () => {
+  it('follows the new security from an empty port or the old one\'s default', () => {
+    expect(portForSecurity('imap', '', 'ssl', 'starttls')).toBe('143');
+    expect(portForSecurity('imap', ' 993 ', 'ssl', 'starttls')).toBe('143');
+    expect(portForSecurity('smtp', '587', 'starttls', 'ssl')).toBe('465');
+  });
+
+  it('keeps a port that is the user\'s own', () => {
+    expect(portForSecurity('imap', '10143', 'ssl', 'starttls')).toBe('10143');
+    // 465 is SSL's port, not STARTTLS's: with STARTTLS chosen it was typed.
+    expect(portForSecurity('smtp', '465', 'starttls', 'none')).toBe('465');
   });
 });
 

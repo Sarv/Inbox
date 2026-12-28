@@ -71,6 +71,58 @@ const innerOf = (message: Buffer) => {
   return { entity, body };
 };
 
+describe('encryptOutgoingMime with somebody in Bcc', () => {
+  let carol: Party;
+  let sealed: Buffer;
+  beforeAll(async () => {
+    carol = await party('carol@z.com');
+    sealed = await encryptOutgoingMime(raw, { encryptionKeys: [bob.pub, ann.pub], hiddenKeys: [carol.pub], signingKeys: [ann.priv] });
+  });
+  const keyIdsIn = async (message: Buffer) => {
+    const text = message.toString('latin1');
+    const armored = text.slice(text.indexOf('-----BEGIN PGP MESSAGE'), text.indexOf('-----END PGP MESSAGE-----') + 25);
+    return (await openpgp.readMessage({ armoredMessage: armored })).getEncryptionKeyIDs().map((id) => id.toHex());
+  };
+  const idsOf = (who: Party) => who.pub.getKeys().map((key) => key.getKeyID().toHex());
+
+  // Breaks (EXT-P5): THE regression. The key IDs in the message tell Bob that
+  // Carol got it too, though she is in Bcc.
+  it('does not name them to the others', async () => {
+    const ids = await keyIdsIn(sealed);
+    expect(ids).toHaveLength(3);
+    expect(ids.filter((id) => idsOf(carol).includes(id))).toEqual([]);
+    // Named first, so another program finds its own key before it has to try the unnamed one.
+    expect([idsOf(bob).includes(ids[0]!), idsOf(ann).includes(ids[1]!), ids[2]]).toEqual([true, true, '0'.repeat(16)]);
+  });
+
+  // Breaks: somebody of the three cannot open it.
+  it.each([['Bob', () => bob], ['the sender', () => ann], ['Carol', () => carol]])('opens for %s', async (_who, who) => {
+    const opened = await openPgpMime(sealed, { decryptionKeys: [who().priv], verificationKeys: [ann.pub] });
+    expect(opened).toMatchObject({ kind: 'encrypted', signature: { status: 'valid' } });
+    expect(opened.content).toMatchObject({ type: 'mime' });
+  });
+
+  it('opens a message with everybody in Bcc and no key of the sender', async () => {
+    const onlyHidden = await encryptOutgoingMime(raw, { encryptionKeys: [], hiddenKeys: [carol.pub] });
+    expect(await keyIdsIn(onlyHidden)).toEqual(['0'.repeat(16)]);
+    await expect(openPgpMime(onlyHidden, keysFor(carol))).resolves.toMatchObject({ wasEncrypted: true });
+  });
+
+  // Breaks: Carol, whose key is locked, is told there is no key for the message
+  // and never asked for the passphrase; or a stranger's message asks for one.
+  it('asks for a locked key that may be the one, and says no key when there is none', async () => {
+    const dan = await party('dan@w.com');
+    const none: PgpOpenKeys = { decryptionKeys: [], verificationKeys: [] };
+    await expect(openPgpMime(sealed, { ...none, lockedKeys: [carol.priv] })).rejects.toMatchObject({ code: 'locked' });
+    await expect(openPgpMime(sealed, { ...none, decryptionKeys: [dan.priv], lockedKeys: [carol.priv] })).rejects.toMatchObject({ code: 'locked' });
+    await expect(openPgpMime(sealed, none)).rejects.toMatchObject({ code: 'no-key' });
+    await expect(openPgpMime(sealed, { ...none, decryptionKeys: [dan.priv] })).rejects.toMatchObject({ code: 'bad-data' });
+    // A message that names Bob says so before any key is tried.
+    const forBob = await encryptOutgoingMime(raw, { encryptionKeys: [bob.pub] });
+    await expect(openPgpMime(forBob, { ...none, decryptionKeys: [dan.priv], lockedKeys: [carol.priv] })).rejects.toMatchObject({ code: 'no-key' });
+  });
+});
+
 describe('encryptOutgoingMime', () => {
   // Breaks: the recipient opens the message and gets a different (or truncated)
   // body than the one the composer built — attachments included.

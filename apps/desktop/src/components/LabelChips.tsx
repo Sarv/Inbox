@@ -1,10 +1,13 @@
+import { isUnderLabel } from '@sarvinbox/core/label-folders';
 import { X } from 'lucide-react';
 
 import { readableTextColor } from '../config/label-colors';
-import { useEmailStore } from '../store/email-store';
+import { useLabelsOf } from '../utils/account-labels';
 
 interface LabelChipsProps {
   tags?: string | null;
+  /** The account the mail is in: a label belongs to its account. Omit for the active one. */
+  accountId?: string | null;
   className?: string;
   /** When provided, each chip gets an X that calls this with the label name. */
   onRemove?: (name: string) => void;
@@ -19,14 +22,15 @@ interface LabelChipsProps {
 }
 
 /**
- * Renders colored chips for every user label present in an email's tags.
+ * Renders colored chips for every user label an email is under, by the label's
+ * name or by its folder on the server ("Show in webmail").
  * (Only names that exist in the labels registry render — folder/flag/category
  * tags are ignored.) Pass `onRemove` to make each chip removable (X button).
  */
-export function LabelChips({ tags, className, onRemove, variant = 'soft' }: LabelChipsProps) {
-  const labels = useEmailStore((s) => s.labels);
+export function LabelChips({ tags, accountId, className, onRemove, variant = 'soft' }: LabelChipsProps) {
+  const labels = useLabelsOf(accountId);
   if (!tags) return null;
-  const applied = labels.filter((l) => tags.includes('|' + l.name + '|'));
+  const applied = labels.filter((l) => isUnderLabel(tags, l));
   if (applied.length === 0) return null;
   const isSolid = variant === 'solid';
   return (

@@ -343,6 +343,23 @@ describe('buildCatalog', () => {
     });
   });
 
+  // Regression: older builds dropped an extension's panel page while installing it. The copy
+  // is at the latest version, so without this nothing would ever offer to put it right.
+  it('offers a copy with a missing file again, at the same version or a newer one', () => {
+    const state = (version: string, incomplete: boolean | undefined, appVersion = '1.1.1') => {
+      const found = buildCatalog({ entries, installed: [{ id: 'vip-scoring', version, enabled: true, incomplete }], appVersion })
+        .find((item) => item.id === 'vip-scoring')!;
+      return { state: found.state, incomplete: found.incomplete };
+    };
+    expect(state('2.0.0', true)).toEqual({ state: 'update-available', incomplete: true });
+    expect(state('1.5.0', true)).toEqual({ state: 'update-available', incomplete: true });
+    // A copy that is whole, one newer than the registry's (installing would take it back a
+    // version), and one this app cannot run are not offered for it.
+    expect(state('2.0.0', false)).toEqual({ state: 'installed', incomplete: undefined });
+    expect(state('3.0.0', true)).toEqual({ state: 'installed', incomplete: undefined });
+    expect(state('2.0.0', true, '1.0.0').state).not.toBe('update-available');
+  });
+
   // Regression: an extension needing a newer app must say so in the list.
   // Discovering it at install time means the user has already been asked to
   // approve permissions for something that was never going to run.

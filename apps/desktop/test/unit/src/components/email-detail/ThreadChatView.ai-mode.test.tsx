@@ -290,20 +290,17 @@ describe('ThreadChatView — the AI view', () => {
     expect(ids(view)).toEqual([]);
   });
 
-  // A body that failed to download: the bubble's retry clears the failure and
-  // fetches it again — for the bubble's own mail; a quote has none to fetch.
+  // A body that failed to download: the bubble's retry asks the reader's shared
+  // `retryBody` (useEmailDetail, tested there) — for the bubble's own mail; a
+  // quote has none to fetch.
   it('retries a failed body for the bubble\'s own mail only', () => {
-    storeState.fetchEmailBody.mockClear();
-    setStoreState.mockClear();
-    const view = mount(context(THREAD, { showAIView: false }, { chatRules: AUTO_RULES }));
+    const retryBody = vi.fn();
+    const view = mount(context(THREAD, { showAIView: false, retryBody }, { chatRules: AUTO_RULES }));
     toggle(view.container.querySelector('[data-retry-body="e2"]'));
-    expect(storeState.fetchEmailBody).toHaveBeenCalledWith('e2');
-    const update = setStoreState.mock.calls[0]![0] as (s: { failedBodies: Set<string> }) => { failedBodies: Set<string> };
-    expect(update({ failedBodies: new Set(['e2', 'x']) }).failedBodies).toEqual(new Set(['x']));
+    expect(retryBody.mock.calls).toEqual([['e2']]);
     const quote = ids(view).find((id) => id?.startsWith('e1#'))!;
-    storeState.fetchEmailBody.mockClear();
     toggle(view.container.querySelector(`[data-retry-body="${quote}"]`));
-    expect(storeState.fetchEmailBody).not.toHaveBeenCalled();
+    expect(retryBody).toHaveBeenCalledTimes(1);
   });
 
   // With something for AI to do, the pill is there, the selected half pressed.

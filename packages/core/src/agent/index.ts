@@ -3,7 +3,8 @@
 export { EmailAgent, type EmailAgentDeps } from './email-agent';
 export { BehaviorAnalyzer, type BehaviorAnalyzerConfig } from './behavior-analyzer';
 export { BehaviorIntelligence, type BehaviorIntelligenceDeps } from './behavior-intelligence';
-export { UnifiedPipeline, type UnifiedPipelineDeps, type UnifiedPipelineConfig, type PipelineResult } from './unified-pipeline';
+export { UnifiedPipeline, isLearnableAction, MIN_LEARNED_EMAILS, type LearnedHabit, type UnifiedPipelineDeps, type UnifiedPipelineConfig, type PipelineResult } from './unified-pipeline';
+export { greetingOf, signOffOf } from './reply-style-lines';
 export { ReplyStyleAnalyzer, type ReplyStyleProfile } from './reply-style-analyzer';
 export {
   AgentReplyDrafter,

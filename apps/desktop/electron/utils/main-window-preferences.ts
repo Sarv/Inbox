@@ -1,12 +1,16 @@
 import type { WebPreferences } from 'electron';
 
+import { clockArgument, type SystemClock } from '../../src/utils/clock';
+
 /**
  * The main window's webPreferences — its security boundary, kept in one
  * testable place (main.ts cannot be imported by a test).
  */
-export function mainWindowWebPreferences({ preload, isDev }: { preload: string; isDev: boolean }): WebPreferences {
+export function mainWindowWebPreferences({ preload, isDev, clock }: { preload: string; isDev: boolean; clock: SystemClock }): WebPreferences {
   return {
     preload,
+    // Read by the preload, which has no other way to know it before the first paint.
+    additionalArguments: [clockArgument(clock)],
     nodeIntegration: false,
     contextIsolation: true,
     // Chromium OS sandbox ON: a compromised renderer (e.g. via malicious email

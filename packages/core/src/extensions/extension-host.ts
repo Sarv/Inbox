@@ -44,7 +44,7 @@ import {
 import type { LoadedExtension } from './extension-loader';
 import type { ExtensionRegistry } from './extension-registry';
 import { panelRequestPermission, type PanelRequest, type PanelResponse } from './panel-bridge';
-import { ExtensionBridge } from './runtime/extension-bridge';
+import { ExtensionBridge, HOST_REQUEST_FAILED } from './runtime/extension-bridge';
 import { MAX_MESSAGE_BYTES, messageBytes } from './runtime/flood-budget';
 import { createInProcessChannelPair } from './runtime/in-process-channel';
 import { createNodeModuleLoader } from './runtime/node-module-loader';
@@ -108,7 +108,13 @@ export const SANDBOX_RESTART_FORGIVE_MS = 10 * 60 * 1000;
 /** The longest piece of an extension's own name shown in the app's voice. */
 export const MAX_NAME_ON_PROBLEM_CARD = 32;
 
-/** The line in Settings for an extension whose code was held back at launch. */
+/**
+ * How often an extension's own code has to fail before its row says so. One odd message can
+ * trip any extension; a mark after the first would be on most of them, and mean nothing.
+ */
+export const PROBLEMS_SHOWN_AFTER = 3;
+
+/** The line on the Extensions page for an extension whose code was held back at launch. */
 export const EXTENSION_HELD_BACK =
   'Not started: Sarv Inbox closed unexpectedly while starting extensions. Turn extensions back on above when you are ready.';
 
@@ -119,17 +125,17 @@ function nameOnCard(name: string): string {
 
 /** The card for an extension whose own code failed while starting. */
 export const EXTENSION_FAILED_TO_START =
-  'This extension could not start. Settings, Extensions has the details.';
+  'This extension could not start. The Extensions page has the details.';
 
 /**
  * What a panel is told when serving its request failed and the failure was
  * not worded for the user (CASA 6.2.1): a backend's error can quote a mail
  * server's reply, a path or a database table, so its message never goes back.
  */
-export const PANEL_REQUEST_FAILED = 'Sarv Inbox could not complete this request.';
+export const PANEL_REQUEST_FAILED = HOST_REQUEST_FAILED;
 
 /**
- * What Settings says when an extension could not start, or did not stop
+ * What the Extensions page says when an extension could not start, or did not stop
  * cleanly, and its error was not worded for the user (a release build, CASA
  * 6.2.1). The failure's one-word cause follows as a code: "This extension could
  * not start (code: timeout)."
@@ -203,7 +209,7 @@ export interface ExtensionHostOptions {
   createChannel?: (target: SandboxTarget) => ExtensionChannel | Promise<ExtensionChannel>;
 
   /**
-   * Whether an extension's failure is shown as its own text: in Settings, on
+   * Whether an extension's failure is shown as its own text: on the Extensions page, on
    * the card for a host that could not start it, and in a panel's "background
    * code is not running" refusal. For a development build only (the desktop
    * app passes `!isReleaseBundle()`), where the extension's author needs it.
@@ -268,6 +274,15 @@ export class ExtensionHost {
   /** Enabled extensions whose code was not started at launch. See `activateAll`. */
   private heldBack: Set<string> = new Set();
 
+  /** Extensions being started by an install, which tells the user itself. See `activate`. */
+  private installing: Set<string> = new Set();
+
+  /** Extensions whose last start ended in their own code failing. See `failedInItsOwnCode`. */
+  private ownFailures: Set<string> = new Set();
+
+  /** How often each running extension's own code has failed since it started. See `noteFailure`. */
+  private failures: Map<string, { count: number; lastAt: number }> = new Map();
+
   /** Contexts for panels of extensions whose code is not running. See `contextForPanel`. */
   private panelContexts: Map<string, ExtensionContextImpl> = new Map();
 
@@ -319,6 +334,7 @@ export class ExtensionHost {
         onSandboxClosed: (reason, details) =>
           this.handleSandboxLoss(extensionId, bridge, reason, details),
         onUnsupportedApi: (id, api) => this.reportProblem(id, unsupportedNodeApiMessage(api)),
+        onUncaughtError: (id) => this.noteFailure(id),
       },
     });
     this.bridges.set(extensionId, bridge);
@@ -345,7 +361,7 @@ export class ExtensionHost {
    *
    * An extension that stops working at startup, before any window exists, would
    * otherwise be noticed days later as something that quietly no longer happens.
-   * The line in Settings stays; the card is what makes anyone look. Once per problem
+   * The line on the Extensions page stays; the card is what makes anyone look. Once per problem
    * until it next starts: a workflow failing on every message would otherwise bring a
    * dismissed card back with each one.
    *
@@ -358,10 +374,13 @@ export class ExtensionHost {
       info.error = message;
       this.registry.setRuntimeInfo(extensionId, info);
     }
-    // Another attempt is on its way, so this may yet come to nothing. Settings has it.
+    // Another attempt is on its way, so this may yet come to nothing. The Extensions page has it.
     if (this.restarts.get(extensionId)?.timer) return;
     if (this.problemsShown.get(extensionId) === message) return;
     this.problemsShown.set(extensionId, message);
+    // The install says it, beside the button that was pressed, and may take the
+    // extension away again: a card would then point at something that is not there.
+    if (this.installing.has(extensionId)) return;
     const name = nameOnCard(info?.manifest.name ?? extensionId);
     try {
       this.uiBackend?.reportProblem?.(extensionId, {
@@ -372,6 +391,45 @@ export class ExtensionHost {
     } catch (error) {
       logger.warn(`Could not show a problem with ${extensionId}:`, errorDiagnostic(error));
     }
+  }
+
+  /**
+   * An extension that is running failed at something: it threw over a message, or in a
+   * timer nothing was waiting for.
+   *
+   * None of that stops it, so it went on showing green while it did nothing for any mail.
+   * After a few, its row on the Extensions page says so. No card: a card interrupts, and
+   * the next message may be fine. Logged once per start, because a workflow that fails
+   * fails for every message there is.
+   */
+  private noteFailure(extensionId: string, error?: unknown): void {
+    if (!this.activeExtensions.has(extensionId)) return;
+    const count = (this.failures.get(extensionId)?.count ?? 0) + 1;
+    const failure = { count, lastAt: Date.now() };
+    this.failures.set(extensionId, failure);
+    if (count < PROBLEMS_SHOWN_AFTER) return;
+    if (count === PROBLEMS_SHOWN_AFTER) {
+      logger.warn(
+        `Extension ${extensionId} keeps failing: ${count} times since it started` +
+          (error === undefined ? '' : ` (last: ${failureCause(error)})`)
+      );
+    }
+    const info = this.registry.getRuntimeInfo(extensionId);
+    if (!info) return;
+    info.problems = failure;
+    this.registry.setRuntimeInfo(extensionId, info);
+  }
+
+  /** One of an extension's workflows, reporting its failures here. */
+  private adapt(
+    fullId: string,
+    workflow: ExtensionWorkflow,
+    context: ExtensionContextImpl,
+    manifest: ExtensionManifest
+  ): ExtensionWorkflowAdapter {
+    return new ExtensionWorkflowAdapter(fullId, workflow, context, manifest, (error) =>
+      this.noteFailure(manifest.id, error)
+    );
   }
 
   /**
@@ -442,7 +500,7 @@ export class ExtensionHost {
       active.context.registerWorkflow(workflow);
       this.workflowAdapters.set(
         descriptor.fullId,
-        new ExtensionWorkflowAdapter(descriptor.fullId, workflow, active.context, active.manifest)
+        this.adapt(descriptor.fullId, workflow, active.context, active.manifest)
       );
       const info = this.registry.getRuntimeInfo(extensionId);
       if (info && !info.workflowIds.includes(descriptor.fullId)) {
@@ -635,25 +693,44 @@ export class ExtensionHost {
 
   /**
    * Activate a single extension
-   */
-  /**
+   *
    * @param options.afterCrash this start is one of the restarts planned after a crash
    *   (see `planRestart`): a sandbox that is too slow to start then gets the next
    *   attempt instead of ending the recovery.
+   * @param options.installing an install is starting it, and says itself what went wrong
+   *   with the extension's own code, so no card is shown for that
    */
   async activate(
     loaded: LoadedExtension,
     grantedPermissions: ExtensionPermission[],
-    options: { afterCrash?: boolean } = {}
+    options: { afterCrash?: boolean; installing?: boolean } = {}
+  ): Promise<void> {
+    if (!options.installing) return this.start(loaded, grantedPermissions, options);
+    const { id } = loaded.manifest;
+    this.installing.add(id);
+    try {
+      await this.start(loaded, grantedPermissions, options);
+    } finally {
+      this.installing.delete(id);
+    }
+  }
+
+  private async start(
+    loaded: LoadedExtension,
+    grantedPermissions: ExtensionPermission[],
+    options: { afterCrash?: boolean }
   ): Promise<void> {
     const { manifest, entryPoint } = loaded;
 
     if (this.activeExtensions.has(manifest.id)) {
-      logger.warn(`Extension ${manifest.id} is already active`);
+      // Nothing wrong: at the first start an extension is installed, which starts it, and then all of them are started.
+      logger.debug(`Extension ${manifest.id} is already active`);
       return;
     }
 
     this.problemsShown.delete(manifest.id);
+    this.ownFailures.delete(manifest.id);
+    this.failures.delete(manifest.id);
     this.heldBack.delete(manifest.id);
     this.panelContexts.delete(manifest.id);
     const restart = this.restarts.get(manifest.id);
@@ -741,13 +818,10 @@ export class ExtensionHost {
       // Create workflow adapters for registered workflows
       const workflows = context.getRegisteredWorkflows();
       for (const registered of workflows) {
-        const adapter = new ExtensionWorkflowAdapter(
+        this.workflowAdapters.set(
           registered.fullId,
-          registered.workflow,
-          context,
-          manifest
+          this.adapt(registered.fullId, registered.workflow, context, manifest)
         );
-        this.workflowAdapters.set(registered.fullId, adapter);
         info.workflowIds.push(registered.fullId);
       }
 
@@ -767,6 +841,9 @@ export class ExtensionHost {
       await this.revokeSecurity(manifest.id);
       this.activeExtensions.delete(manifest.id);
       await this.retireBridge(manifest.id);
+      if (sandboxStarted && !isTimeoutError(error) && !this.restarts.get(manifest.id)?.timer) {
+        this.ownFailures.add(manifest.id);
+      }
       const message = this.shownFailure(error, EXTENSION_COULD_NOT_START);
       info.state = ExtensionState.ERROR;
       this.registry.setRuntimeInfo(manifest.id, info);
@@ -781,14 +858,16 @@ export class ExtensionHost {
       }
       if (!sandboxStarted) {
         // The host refused or could not start it, and says why (in a release,
-        // only in words our code wrote: `shownFailure`).
+        // only in words our code wrote: `shownFailure`). True of whatever is installed
+        // on this computer, so it is worth its card during an install too.
+        this.installing.delete(manifest.id);
         this.reportProblem(manifest.id, message);
       } else if (!this.problemsShown.has(manifest.id)) {
         // Its own code threw, so the card keeps to the app's words: an extension must
         // not be able to put a sentence of its choosing on screen just by failing.
         this.reportProblem(manifest.id, EXTENSION_FAILED_TO_START);
       }
-      // Settings says what the error was: as it is in a development build, by
+      // The Extensions page says what the error was: as it is in a development build, by
       // its code in a release (`shownFailure`) — unless the host itself reported
       // the problem while it started (an unsupported Node API), whose sentence
       // is ours and says more.
@@ -801,10 +880,22 @@ export class ExtensionHost {
   }
 
   /**
+   * Whether an extension's last start ended in its own code failing: it threw, asked for
+   * something the sandbox does not have, or broke a limit. Starting the same version again
+   * ends the same way. A host that could not or would not start it, a crash another attempt
+   * is due for, and a start that ran out of time are none of them that, and answer false.
+   */
+  failedInItsOwnCode(extensionId: string): boolean {
+    return this.ownFailures.has(extensionId);
+  }
+
+  /**
    * Deactivate an extension
    */
   async deactivate(extensionId: string): Promise<void> {
     this.cancelRestart(extensionId);
+    this.ownFailures.delete(extensionId);
+    this.failures.delete(extensionId);
     this.heldBack.delete(extensionId);
     this.panelContexts.delete(extensionId);
     const active = this.activeExtensions.get(extensionId);
@@ -859,6 +950,7 @@ export class ExtensionHost {
         info.state = ExtensionState.DEACTIVATED;
         // A problem it had while running is not a problem with something switched off.
         info.error = undefined;
+        info.problems = undefined;
         info.workflowIds = [];
         this.registry.setRuntimeInfo(extensionId, info);
       }
@@ -1165,7 +1257,7 @@ export class ExtensionHost {
           const name = String(params.name);
           const callable = context.exports[name];
           if (!this.activeExtensions.has(extensionId)) {
-            // Why, only in a development build: in a release Settings says it.
+            // Why, only in a development build: in a release the Extensions page says it.
             const why = this.showErrorDetails ? this.registry.getRuntimeInfo(extensionId)?.error : undefined;
             return refuse(`${extensionId}'s background code is not running${why ? `: ${why}` : ''}`);
           }
@@ -1366,7 +1458,9 @@ export class ExtensionWorkflowAdapter implements EmailWorkflow {
     fullId: string,
     workflow: ExtensionWorkflow,
     context: ExtensionContextImpl,
-    manifest: ExtensionManifest
+    manifest: ExtensionManifest,
+    /** Told each time the extension's own code throws. The mail pipeline carries on either way. */
+    private readonly onFailure?: (error: unknown) => void
   ) {
     this.id = fullId;
     this.name = workflow.name;
@@ -1390,6 +1484,7 @@ export class ExtensionWorkflowAdapter implements EmailWorkflow {
       return await this.workflow.shouldProcess(email);
     } catch (error) {
       logger.error(`Error in shouldProcess for ${this.id}:`, errorDiagnostic(error));
+      this.onFailure?.(error);
       return false;
     }
   }
@@ -1416,6 +1511,8 @@ export class ExtensionWorkflowAdapter implements EmailWorkflow {
 
       return standardResult;
     } catch (error) {
+      // Stopped on purpose is not a failure of the extension's.
+      if (!context.abortSignal?.aborted) this.onFailure?.(error);
       return {
         success: false,
         error: error as Error,

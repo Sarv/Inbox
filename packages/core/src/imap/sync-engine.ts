@@ -7,6 +7,7 @@ import { getEventBus, createEvent } from '../pipeline/event-bus';
 import { IMAPError, type IMAPConfig, type IIMAPClient, type IMAPFolder, type IMAPMessage, type SearchCriteria } from '../types/imap';
 import type { EmailRecord, FolderRecord } from '../types/models';
 import type { IEmailStorage } from '../types/storage';
+import { listedPartName } from '../utils/attachment-parts';
 import { createDeferredFetchError, createQueueFullError } from '../utils/deferred-fetch-error';
 import { errorDiagnostic, failureCause } from '../utils/error-diagnostic';
 import {
@@ -15,8 +16,11 @@ import {
   withFiledCounts,
   type MidSyncRecountGate,
 } from '../utils/folder-counts';
+import { originalMessageId, SYNTHESIZED_MESSAGE_ID_PREFIX } from '../utils/id';
+import { isLabelTag } from '../utils/label-folders';
 import { folderLogLabel } from '../utils/log-labels';
 import { logger } from '../utils/logger';
+import { messageIdKey, messageIdSearchValue } from '../utils/message-id';
 import { parseMail } from '../utils/parse-mail';
 import { detectProvider, type EmailProvider } from '../utils/provider';
 import { withStallTimeout, isTimeoutError } from '../utils/timeout';
@@ -34,20 +38,39 @@ import { poolIdleTimeoutForHost } from './connection-budget';
 import { ConnectionManager } from './connection-manager';
 import { IMAPConnectionPool, PoolConnectionParkedError, type ConnectionPoolConfig } from './connection-pool';
 import { mapEnvelopeFields } from './envelope-mapper';
+import type { FetchedBody } from './fetch-body-queued';
+import { flattenFolders } from './flatten-folders';
 import { isFolderSyncEnabled, folderHeadersOnly } from './folder-sync-policy';
 import { FolderSyncer, type FolderSyncResult } from './folder-syncer';
 import type { AutocryptSink } from './header-stage';
-import { getSuggestedBackoffMs, isSecurityRefusalError } from './imap-errors';
+import { getSuggestedBackoffMs, isSecurityRefusalError, isServerRefusal } from './imap-errors';
 import { fetchPaceFor, fetchSizeAfterFailure, nextFetchSize, type FetchPace } from './incremental-fetch';
 import { isSarvHost } from './label-strategy';
-import { MessageProcessor, isExpectedMessage, type IngestServerActions } from './message-processor';
-import { OperationQueue, type OperationResult } from './operation-queue';
+import { isServerMessageId, uidsByStoredId } from './message-lookup';
+import { MessageProcessor, isExpectedMessage, rowsWithoutUid, type IngestServerActions } from './message-processor';
+import { OperationQueue, type ActionHooks, type OperationResult } from './operation-queue';
 import { applyQresyncVanished } from './qresync-reconcile';
 import { attachmentBytesFromSource } from './raw-mime-part';
 import { RealtimeManager, type RealtimeMode, type RealtimeEvent } from './realtime-manager';
 import type { ReputationLookup } from './reputation-stage';
 import { SyncStateManager, type SyncStatus, type SyncState } from './sync-state';
 import { withFolderSelected } from './with-folder';
+
+/** How a sync ended. `complete: false`: mail the server has could not be fetched
+ *  (a batch, a gap, a whole folder), and the next sync looks for it. */
+export interface SyncOutcome {
+  complete: boolean;
+}
+
+/** An account's server and way of signing in as saved: all that is known of them before the first connection. */
+export interface SavedMailServer {
+  host: string;
+  authMethod?: string;
+}
+
+/** What a category chosen by hand is refused with on Gmail with an app password: its category API takes a Google sign-in only. */
+export const GMAIL_CATEGORIES_NEED_GOOGLE_MESSAGE =
+  'Gmail lets the app change categories only for an account that signs in with Google. This account uses a password.';
 
 /**
  * Sync engine options
@@ -154,6 +177,11 @@ export class SyncEngine {
 
   // Connection pool for parallel sync
   private connectionPool: IMAPConnectionPool | null = null;
+  /** The pool this account is to have, once there is a connection. Null: none
+   *  (a background account). See planPool. */
+  private poolPlan: Partial<ConnectionPoolConfig> | null = null;
+  /** Whether the actions waiting on disk have been read since the app started. */
+  private savedActionsLoaded = false;
   // In-flight pool init, shared by concurrent initializePool() callers so a
   // second call can't build (and leak) a second pool + socket.
   private poolInitInFlight: Promise<void> | null = null;
@@ -207,6 +235,8 @@ export class SyncEngine {
   // session while genuinely-missing newer holes stayed undownloaded. Session-only,
   // size-capped, safe to lose.
   private drainTriedUids = new Map<string, Set<number>>();
+  /** Incomplete rows whose message the server has shown whole this session (see repairIncompleteEmails). */
+  private repairAsked = new Set<string>();
   /**
    * Per-folder size of the drain's header FETCH, following how long this
    * server took for the last one (incremental-fetch.ts). DRAIN_FETCH_BATCH was
@@ -220,6 +250,8 @@ export class SyncEngine {
   // scan. A quiet poll over N folders with nothing new used to fire N unconditional
   // ~120-230ms synchronous main-thread recounts (macOS beachball); this gates them.
   private syncDidMutateCounts = false;
+  /** Whether the running sync has left out mail the server has. */
+  private syncMissedMail = false;
   // Full raw RFC822 source per email, captured for free during the body fetch
   // (which downloads it anyway) so "Show Original" needs no second fetch.
   // Session-only, LRU-capped — least-recently-used eviction handled by lru-cache.
@@ -253,6 +285,8 @@ export class SyncEngine {
   // loop that spammed logs and held teardown open (a stuck Ctrl+C on quit). While
   // stopped, requeue/process are no-ops; a fresh connect() clears it.
   private bodyFetchStopped = false;
+  // A connect() was asked for and has not got through yet (see finishConnect).
+  private connectUnfinished = false;
   // Set when IMAP auth fails (invalid credentials / expired app password).
   // Stops the body-fetch queue from hammering the server with retries that
   // will all fail until the user re-enters credentials. Cleared on a
@@ -277,6 +311,9 @@ export class SyncEngine {
     this.messageProcessor = new MessageProcessor();
     this.realtimeManager = new RealtimeManager();
     this.operationQueue = new OperationQueue();
+    // Before any connection, so an action taken offline from the start is kept.
+    this.operationQueue.attachStorage(storage);
+    storage.setServerKeepsCategories?.(() => this.serverKeepsCategories());
 
     // Make every syncFlags pass (full sync, incremental, IDLE poll, on-demand)
     // skip UIDs that have a pending local flag op, so the server-wins
@@ -286,6 +323,23 @@ export class SyncEngine {
     this.messageProcessor.setPendingUidsProvider(pendingUids);
     this.folderSyncer.setPendingUidsProvider(pendingUids);
     this.realtimeManager.setPendingUidsProvider(pendingUids);
+    const pendingMessageIds = (folderPath?: string) => this.operationQueue.getPendingMessageIds(folderPath);
+    this.messageProcessor.setPendingMessageIdsProvider(pendingMessageIds);
+    this.folderSyncer.setPendingMessageIdsProvider(pendingMessageIds);
+    this.realtimeManager.setPendingMessageIdsProvider(pendingMessageIds);
+    // A folder's mail changed without a per-message event: the open list has to
+    // be read again.
+    const folderChanged = (folderPath: string) => this.syncState.emitFolderChanged(folderPath);
+    this.messageProcessor.setOnFolderChanged(folderChanged);
+    this.folderSyncer.setOnFolderChanged(folderChanged);
+    this.realtimeManager.setOnFolderChanged(folderChanged);
+    this.operationQueue.setOnFolderChanged(folderChanged);
+    this.folderSyncer.setOnFolderRenamed((from, to) => this.operationQueue.followFolderRename(from, to));
+    this.operationQueue.setOnActionFailed(() => this.syncState.emitActionFailed());
+    this.operationQueue.setOnMailMissing((folderPath, messageId) => {
+      this.downloadMessage(folderPath, messageId)
+        .catch((error) => logger.warn('Could not bring back a message of a discarded action:', errorDiagnostic(error)));
+    });
 
     // What ingest decides locally — the spam filter's re-file, a rule's move,
     // read or star — is mirrored on the server through the same persisted
@@ -370,7 +424,7 @@ export class SyncEngine {
         try {
           await this.connectionPool.close();
         } catch (err) {
-          logger.warn('Pool close after quota error failed (ignored):', err);
+          logger.warn('Pool close after quota error failed (ignored):', errorDiagnostic(err));
         }
       }
     });
@@ -384,15 +438,19 @@ export class SyncEngine {
       // logs its own attempts), so don't spam a WARN + stack for each one.
       // Non-connection errors (e.g. auth) stay visible.
       if (this.connectionManager.isConnectionError(err)) {
-        logger.debug(`ConnectionManager connection error (reconnecting): ${(err as Error)?.message ?? err}`);
+        logger.debug(`ConnectionManager connection error (reconnecting): ${failureCause(err)}`);
       } else {
-        logger.warn('ConnectionManager error event:', err);
+        logger.warn('ConnectionManager error event:', errorDiagnostic(err));
       }
     });
 
     this.connectionManager.on('reconnected', async () => {
       // Re-initialize components with the new client
       this.initializeComponents();
+      // The app may have been started while the server was away: then this is
+      // the first connection, and what waits on disk was never read.
+      if (this.connectUnfinished) await this.finishConnect();
+      else if (!this.savedActionsLoaded) await this.loadSavedActions();
 
       // Restart realtime monitoring with the new client
       try {
@@ -431,6 +489,8 @@ export class SyncEngine {
         logger.info(`Resuming ${this.bodyFetchQueue.length} pending body fetches after reconnect`);
         this.processBodyFetchQueue();
       }
+
+      await this.openPlannedPool();
     });
 
     // Sync state events -> Progress callback
@@ -457,7 +517,8 @@ export class SyncEngine {
     this.realtimeManager.initialize({
       client,
       storage: this.storage,
-      onSyncRequest: (folders) => this.syncAll({ folders }),
+      onSyncRequest: async (folders) => { await this.syncAll({ folders }); },
+      isSyncing: () => this.syncState.isSyncing(),
     });
 
     this.operationQueue.initialize({
@@ -473,6 +534,9 @@ export class SyncEngine {
         if (!pool) return null;
         try { return await pool.acquire(); } catch { return null; }
       },
+      // Not awaited: an action is done when the server did it. A running sync puts the
+      // connection back itself.
+      onConnectionFree: () => { if (!this.isSyncing()) void this.reselectMonitoredFolder(); },
     });
   }
 
@@ -507,14 +571,50 @@ export class SyncEngine {
    * Connect to IMAP server
    */
   async connect(config: IMAPConfig): Promise<void> {
+    this.connectUnfinished = true;
     await this.connectionManager.connect(config);
+    this.initializeComponents();
+    await this.finishConnect();
+  }
+
+  /**
+   * What a connect does once the connection stands. Also run when the reconnect
+   * ladder brings up a connection whose own connect() had failed: until then the
+   * actions waiting in storage were never loaded, and after a sleep no body was
+   * fetched on demand.
+   */
+  private async finishConnect(): Promise<void> {
+    this.connectUnfinished = false;
     // Fresh connection — lift the body-fetch stop latch set by a prior
     // disconnect so on-demand fetches resume (reconnect / account switch-back).
     this.bodyFetchStopped = false;
-    this.initializeComponents();
+    await this.loadSavedActions();
+  }
 
-    // Load pending operations from storage
-    await this.operationQueue.loadFromStorage();
+  /** Read the actions that wait on disk: taken offline, or left by the last run. */
+  private async loadSavedActions(): Promise<void> {
+    this.savedActionsLoaded = await this.operationQueue.loadFromStorage();
+  }
+
+  /**
+   * The pool this account is to have. Said BEFORE connecting: when that first
+   * connect fails, whichever reconnect succeeds later opens the pool, instead of
+   * leaving the account on one connection until the next start. A background
+   * account has no pool, so nothing is planned for it.
+   */
+  planPool(poolConfig: Partial<ConnectionPoolConfig>): void {
+    this.poolPlan = poolConfig;
+  }
+
+  /** Open the planned pool if there is none yet. */
+  private async openPlannedPool(): Promise<void> {
+    const config = this.connectionManager.imapConfig;
+    if (this.connectionPool || this.poolInitInFlight || !this.poolPlan || !config) return;
+    try {
+      await this.initializePool(config, this.poolPlan);
+    } catch (err) {
+      logger.warn('Reconnect: the pool could not be opened (one connection does the work):', errorDiagnostic(err));
+    }
   }
 
   /**
@@ -522,9 +622,20 @@ export class SyncEngine {
    * server" from the label dialog), so it shows in the provider's webmail.
    * Returns true if the folder exists after the call, false if not connected /
    * rejected. Best-effort — a false result leaves the label local-only.
+   *
+   * The folder is known here at once. Until some later sync read the list, the
+   * label would open without a look at what other devices put into its folder.
    */
   async createServerLabel(name: string): Promise<boolean> {
-    return this.operationQueue.createServerLabel(name);
+    const isThere = await this.operationQueue.createServerLabel(name);
+    if (isThere) {
+      try {
+        await this.onSpareConnection(async (client) => this.folderSyncer.syncFolderList(await client.listFolders(), this.storage, client));
+      } catch (error) {
+        logger.warn(`[labels] the folder list was not read after a label was made, the next sync does it: ${failureCause(error)}`);
+      }
+    }
+    return isThere;
   }
 
   /**
@@ -542,6 +653,7 @@ export class SyncEngine {
     // waits. Set here (not just on the pool) because the reconnect ladder was the
     // last path that ignored the shared park — the "stuck reconnecting" deadlock.
     this.connectionManager.setConnectBackoffHooks(poolConfig?.connectGate, poolConfig?.onConnectError);
+    if (poolConfig) this.poolPlan = poolConfig;
 
     if (this.poolInitInFlight) return this.poolInitInFlight;
     this.poolInitInFlight = (async () => {
@@ -598,6 +710,7 @@ export class SyncEngine {
       await this.connectionPool.close();
       this.connectionPool = null;
     }
+    this.poolPlan = null;
 
     // Disconnect main connection
     await this.connectionManager.disconnect();
@@ -682,6 +795,26 @@ export class SyncEngine {
     return this.connectionManager.isConnecting();
   }
 
+  /** See ConnectionManager.hasWorkedWith. */
+  hasWorkedWith(config: IMAPConfig): boolean | null {
+    return this.connectionManager.hasWorkedWith(config);
+  }
+
+  /** See ConnectionManager.isReconnecting. */
+  isReconnecting(): boolean {
+    return this.connectionManager.isReconnecting();
+  }
+
+  /**
+   * See ConnectionManager.keepReconnecting. `connectGate` / `onConnectError`:
+   * the account's shared back-off (see initializePool), which a first connect
+   * that failed has not handed over yet.
+   */
+  keepReconnecting({ fresh, connectGate, onConnectError }: { fresh?: boolean } & Pick<ConnectionPoolConfig, 'connectGate' | 'onConnectError'> = {}): boolean {
+    if (connectGate) this.connectionManager.setConnectBackoffHooks(connectGate, onConnectError);
+    return this.connectionManager.keepReconnecting({ fresh });
+  }
+
   /** See ConnectionManager.isForceReconnecting. */
   isForceReconnecting(): boolean {
     return this.connectionManager.isForceReconnecting();
@@ -732,6 +865,8 @@ export class SyncEngine {
    * the latched one, for the primary and the rebuilt pool alike.
    */
   async forceReconnect(config?: IMAPConfig): Promise<void> {
+    // Only a pool from before is dead; one the 'reconnected' handler opens is new.
+    const oldPool = this.connectionPool;
     await this.connectionManager.forceReconnect(undefined, config);
 
     // Clear the body-fetch failure ledger. Emails that hit 5 timeouts
@@ -754,20 +889,21 @@ export class SyncEngine {
     // Pool's old connections are dead too — tear it down and let the
     // next sync rebuild it (or proactively rebuild here if the pool
     // is in use immediately by the caller).
-    if (this.connectionPool && this.connectionManager.imapConfig) {
+    if (oldPool && oldPool === this.connectionPool && this.connectionManager.imapConfig) {
       try {
-        await this.connectionPool.close();
+        await oldPool.close();
       } catch (err) {
-        logger.debug('forceReconnect: pool close error (ignored):', err);
+        logger.debug('forceReconnect: pool close error (ignored):', errorDiagnostic(err));
       }
       try {
-        await this.initializePool(this.connectionManager.imapConfig, {
+        // As it was asked for: the account's own size and its connection back-off.
+        await this.initializePool(this.connectionManager.imapConfig, this.poolPlan ?? {
           maxConnections: 4,
           connectionTimeout: 60000,
           idleTimeout: 120000,
         });
       } catch (err) {
-        logger.warn('forceReconnect: pool re-init failed (sync will fall back to single connection):', err);
+        logger.warn('forceReconnect: pool re-init failed (sync will fall back to single connection):', errorDiagnostic(err));
       }
     }
   }
@@ -782,7 +918,9 @@ export class SyncEngine {
    */
   async repairIncompleteEmails(limit = 200): Promise<number> {
     if (!this.isConnected()) return 0;
-    const incomplete = await this.storage.getIncompleteEmails(limit);
+    // A mail that has no To, no subject or no id on the server either stays
+    // "incomplete" for good: once asked is enough for this session.
+    const incomplete = (await this.storage.getIncompleteEmails(limit)).filter((email) => !this.repairAsked.has(email.id));
     if (incomplete.length === 0) return 0;
 
     const folders = await this.storage.getFolders();
@@ -823,9 +961,7 @@ export class SyncEngine {
         fetchBodyStructure: false,
       }));
 
-    const messages = this.connectionPool?.isInitialized()
-      ? await this.connectionPool.withConnection(fetchViaClient)
-      : await fetchViaClient(this.connectionManager.client);
+    const messages = await this.onSpareConnection(fetchViaClient);
 
     let repaired = 0;
     for (const msg of messages) {
@@ -855,13 +991,14 @@ export class SyncEngine {
       }
       if (fields.replyTo) updates.replyTo = fields.replyTo;
       if (msg.envelope.date) updates.date = Math.floor(msg.envelope.date.getTime() / 1000);
+      // A whole answer (it names a sender and a date): what it lacks, the mail lacks.
+      if (fields.fromAddress && msg.envelope.date) this.repairAsked.add(record.id);
 
       // Replace a synthesized id with the real Message-ID when the server now
       // provides one — but only if it doesn't collide with an existing row.
       if (
-        record.messageId.startsWith('<missing-') &&
-        msg.envelope.messageId &&
-        !msg.envelope.messageId.startsWith('<missing-')
+        record.messageId.startsWith(SYNTHESIZED_MESSAGE_ID_PREFIX) &&
+        isServerMessageId(msg.envelope.messageId)
       ) {
         const clash = await this.storage.getEmailByMessageId(msg.envelope.messageId);
         if (!clash) updates.messageId = msg.envelope.messageId;
@@ -879,7 +1016,7 @@ export class SyncEngine {
   /**
    * Sync all folders
    */
-  async syncAll(options: SyncEngineOptions = {}): Promise<void> {
+  async syncAll(options: SyncEngineOptions = {}): Promise<SyncOutcome> {
     const opts = { ...DEFAULT_OPTIONS, ...options };
 
     // Check if already syncing. isSyncing() auto-recovers from a
@@ -899,6 +1036,7 @@ export class SyncEngine {
 
     // Store progress callback
     this.onProgressCallback = opts.onProgress || null;
+    this.syncMissedMail = false;
 
     try {
       // Ensure connection
@@ -931,8 +1069,10 @@ export class SyncEngine {
           }
         }
       }
+      return { complete: !this.syncMissedMail };
     } catch (error) {
       this.syncState.setError(error as Error);
+      void this.reselectMonitoredFolder(); // a pass that broke off may have left it in another folder
       throw error;
     }
   }
@@ -945,7 +1085,7 @@ export class SyncEngine {
 
     // Get folder list
     const folders = await client.listFolders();
-    await this.folderSyncer.syncFolderList(folders, this.storage);
+    await this.folderSyncer.syncFolderList(folders, this.storage, client);
 
     // Get selectable folders
     let selectableFolders = this.getSelectableFolders(folders);
@@ -1048,8 +1188,11 @@ export class SyncEngine {
     }
 
     // Get folder list
-    const folders = await this.connectionPool.withConnection(client => client.listFolders());
-    await this.folderSyncer.syncFolderList(folders, this.storage);
+    const folders = await this.connectionPool.withConnection(async (client) => {
+      const listed = await client.listFolders();
+      await this.folderSyncer.syncFolderList(listed, this.storage, client);
+      return listed;
+    });
 
     // Get selectable folders
     let selectableFolders = this.getSelectableFolders(folders);
@@ -1131,16 +1274,25 @@ export class SyncEngine {
           this.noteCountMutation(result);
           this.syncState.completeFolder(folder.path);
         } else {
-          this.syncState.setFolderError(folder.path, result.error || new Error('Sync failed'));
+          this.noteFolderFailed(folder.path, result.error || new Error('Sync failed'));
         }
       } catch (error) {
         logger.error(`Parallel sync error for ${folderLogLabel(folder.path)}:`, errorDiagnostic(error));
-        this.syncState.setFolderError(folder.path, error as Error);
+        this.noteFolderFailed(folder.path, error as Error);
       }
     });
 
-    // Execute in parallel
-    await this.connectionPool.parallel(tasks, concurrency);
+    // Execute in parallel, counting the folders that got a connection at all.
+    let started = 0;
+    await this.connectionPool.parallel(
+      tasks.map((task) => (client: IIMAPClient, touch?: () => void) => { started++; return task(client, touch); }),
+      concurrency,
+    );
+    // A folder the pool could open no connection for was not synced. Not told as
+    // trouble: the planned pause after the server's connection limit (the next
+    // tick syncs it, and mail still arrives live), and a pool closed meanwhile.
+    const pool = this.connectionPool;
+    if (started < tasks.length && pool?.isInitialized() && pool.remainingParkMs() === 0) this.syncMissedMail = true;
 
     // Recalculate folder counts from local DB — only when the pass actually
     // changed something (see syncAllSequential for the rationale).
@@ -1199,7 +1351,7 @@ export class SyncEngine {
             // batch that triggered it. The renderer re-reads the folder list on
             // its own progress gate and picks up whatever this wrote.
             recountInFlight = true;
-            void refreshCountsForFolders(this.storage, [folder.path], `mid-sync ${folder.path}`)
+            void refreshCountsForFolders(this.storage, [folder.path], `mid-sync ${folderLogLabel(folder.path)}`)
               .finally(() => { recountInFlight = false; });
           }
           this.emitProgress();
@@ -1210,15 +1362,26 @@ export class SyncEngine {
         this.noteCountMutation(result);
         this.syncState.completeFolder(folder.path);
       } else {
-        this.syncState.setFolderError(folder.path, result.error || new Error('Sync failed'));
+        this.noteFolderFailed(folder.path, result.error || new Error('Sync failed'));
       }
     } catch (error) {
       if (this.connectionManager.isConnectionError(error)) {
         this.syncState.setError(new Error('Connection lost during sync'));
         throw error;
       }
-      this.syncState.setFolderError(folder.path, error as Error);
+      this.noteFolderFailed(folder.path, error as Error);
     }
+  }
+
+  /**
+   * A folder's sync failed as a whole: its new mail is still on the server, so
+   * this sync left mail out. Not so for a folder the server refuses for good (one
+   * that may not be read): another try changes nothing, and the account would
+   * show "Sync issue" for ever. The Inbox counts either way.
+   */
+  private noteFolderFailed(path: string, error: Error): void {
+    this.syncState.setFolderError(path, error);
+    if (path.toUpperCase() === 'INBOX' || !isServerRefusal(error)) this.syncMissedMail = true;
   }
 
   /**
@@ -1227,6 +1390,7 @@ export class SyncEngine {
    * updates or deletions can move a folder count — a skipped/no-op batch cannot.
    */
   private noteCountMutation(result: Partial<FolderSyncResult>): void {
+    if (result.incomplete) this.syncMissedMail = true;
     if (
       (result.messagesInserted ?? 0) > 0 ||
       (result.flagsUpdated ?? 0) > 0 ||
@@ -1267,15 +1431,7 @@ export class SyncEngine {
         );
       }
       if (this.isSyncing()) return null;   // share the primary socket politely
-      const r = await this.messageProcessor.repairGmailLabels(
-        this.connectionManager.client,
-        folder,
-        this.storage,
-      );
-      // The repair SELECTed another mailbox on the primary connection — put IDLE
-      // back on the monitored folder.
-      await this.reselectMonitoredFolder();
-      return r;
+      return await this.onWatchingConnection((client) => this.messageProcessor.repairGmailLabels(client, folder, this.storage));
     } catch (error) {
       logger.warn(`[GmailLabels] repair of ${folderLogLabel(folderPath)} failed (isolated): ${failureCause(error)}`);
       return null;
@@ -1306,10 +1462,7 @@ export class SyncEngine {
       // No pool (e.g. background accounts): the backfill shares the single PRIMARY
       // socket, so it MUST yield to a foreground sync to avoid contending it.
       if (this.isSyncing()) return null;
-      const r = await this.folderSyncer.backfillChunk(this.connectionManager.client, folder, this.storage);
-      // Backfill SELECTed the target folder on the primary connection — restore
-      // the monitored folder so IDLE keeps watching the right mailbox.
-      await this.reselectMonitoredFolder();
+      const r = await this.onWatchingConnection((client) => this.folderSyncer.backfillChunk(client, folder, this.storage));
       return { fetched: r.fetched, inserted: r.inserted, done: r.done };
     } catch (error) {
       if (this.connectionManager.isConnectionError(error)) {
@@ -1347,9 +1500,7 @@ export class SyncEngine {
       }
       // No pool → shared primary socket → yield to a foreground sync.
       if (this.isSyncing()) return null;
-      const r = await this.folderSyncer.reconcileDeletionsFull(this.connectionManager.client, folder, this.storage);
-      await this.reselectMonitoredFolder();
-      return r;
+      return await this.onWatchingConnection((client) => this.folderSyncer.reconcileDeletionsFull(client, folder, this.storage));
     } catch (error) {
       if (!this.connectionManager.isConnectionError(error)) {
         logger.warn(`Background deletion reconcile ${folderLogLabel(folderPath)} failed: ${failureCause(error)}`);
@@ -1376,10 +1527,15 @@ export class SyncEngine {
     const folder = await this.storage.getFolderByPath(folderPath);
     if (!folder) return null;
     if (typeof this.storage.getEmailUidsInFolder !== 'function') return null;
+    // Per UID space: after a re-key the same numbers are other messages.
+    const triedKey = `${folderPath}|${folder.uidValidity ?? ''}`;
 
     const doDrain = async (client: IIMAPClient, touch?: () => void): Promise<{ inserted: number; remaining: number; done: boolean }> => {
       if (typeof client.fetchAllUIDs !== 'function') return { inserted: 0, remaining: 0, done: true };
-      const serverUids = await withFolderSelected(client, folderPath, () => client.fetchAllUIDs!(folderPath));
+      const serverUids = await withFolderSelected(client, folderPath, async () =>
+        (await this.folderSyncer.noteUidSpace(client, folderPath, this.storage) ? null : client.fetchAllUIDs!(folderPath)));
+      // Numbered anew: every message is to be read again, by the next call, which knows the new numbering.
+      if (!serverUids) return { inserted: 0, remaining: 1, done: false };
       if (serverUids.length === 0) return { inserted: 0, remaining: 0, done: true };
       const localRows = await this.storage.getEmailUidsInFolder!(folder.id);
       const localSet = new Set(localRows.map((r) => r.uid));
@@ -1389,7 +1545,7 @@ export class SyncEngine {
         .sort((a, b) => a - b); // OLDEST missing first — the foreground addition-reconcile
                                 // takes newest-first, so the two streams work opposite ends
                                 // of the gap with no overlap (≈2× combined throughput).
-      if (missing.length === 0) { this.drainTriedUids.delete(folderPath); return { inserted: 0, remaining: 0, done: true }; }
+      if (missing.length === 0) { this.drainTriedUids.delete(triedKey); return { inserted: 0, remaining: 0, done: true }; }
 
       // Tag-aware convergence (crucial for Gmail): a message can belong to a folder by
       // TAG without its primary folder_id being this folder — Gmail's "All Mail" superset
@@ -1401,16 +1557,24 @@ export class SyncEngine {
       let genuinelyMissing = missing.length;
       if (typeof this.storage.countEmailsWithFolderTag === 'function') {
         const tagCount = await this.storage.countEmailsWithFolderTag(folderPath).catch(() => null);
-        if (typeof tagCount === 'number') genuinelyMissing = Math.max(0, serverExists - tagCount);
+        if (typeof tagCount === 'number') {
+          // Rows filed here without a server UID count as present by their tag,
+          // and still need their number (see the addition reconcile).
+          const uidless = await rowsWithoutUid(this.storage, folder.id, localSet.size);
+          // A label's tag is on mail of other folders too: every UID without a row
+          // here is looked at once (see the addition reconcile).
+          const byTag = client.supportsGmailLabels?.() || !await isLabelTag(this.storage, folderPath);
+          genuinelyMissing = byTag ? Math.max(0, serverExists - tagCount, Math.min(uidless, missing.length)) : missing.length;
+        }
       }
-      if (genuinelyMissing === 0) { this.drainTriedUids.delete(folderPath); return { inserted: 0, remaining: 0, done: true }; }
+      if (genuinelyMissing === 0) { this.drainTriedUids.delete(triedKey); return { inserted: 0, remaining: 0, done: true }; }
 
       // Exclude UIDs already fetched this session that made no folder_id progress
       // (present-elsewhere no-ops). Without this the oldest-first drain re-fetched
       // the SAME 300 no-ops every call, and — because it counted those relinks as
       // "progress" — computed remaining=0 and marked the folder `done`, skipping it
       // for the whole session while genuinely-missing newer holes never downloaded.
-      const tried = this.drainTriedUids.get(folderPath) ?? new Set<number>();
+      const tried = this.drainTriedUids.get(triedKey) ?? new Set<number>();
       const drainable = missing.filter((u) => !tried.has(u));
       if (drainable.length === 0) {
         // Every candidate tried this session; the residual gap is present-elsewhere
@@ -1457,7 +1621,7 @@ export class SyncEngine {
         pace.size = nextFetchSize(size, Date.now() - started, bounds);
         i += sub.length;
         if (fetched.length > 0) {
-          const r = await this.messageProcessor.processBatch(fetched, folder, this.storage, undefined, { quiet: true });
+          const r = await this.messageProcessor.processBatch(fetched, folder, this.storage, undefined, { quiet: true, client });
           inserted += r.inserted;
           // Mark tried ONLY the UIDs the server RETURNED and we ACCOUNTED FOR
           // (stored/matched/permanently-unprocessable) — never a transiently-errored
@@ -1469,7 +1633,7 @@ export class SyncEngine {
         touch?.(); // progress heartbeat — keep stuck-eviction from reclaiming this connection mid-drain
       }
       if (tried.size > DRAIN_TRIED_CAP) tried.clear();
-      this.drainTriedUids.set(folderPath, tried);
+      this.drainTriedUids.set(triedKey, tried);
 
       // remaining = UNtried candidates left + any requested UID this call that was
       // NOT accounted for (server dropped it from a partial response, or it errored
@@ -1489,8 +1653,7 @@ export class SyncEngine {
       } else {
         // No pool → shared primary socket → yield to a foreground sync.
         if (this.isSyncing()) return null;
-        result = await doDrain(this.connectionManager.client);
-        await this.reselectMonitoredFolder();
+        result = await this.onWatchingConnection((client) => doDrain(client));
       }
       if (result.inserted > 0) {
         try { await this.storage.recalculateFolderCounts([folderPath]); } catch { /* recount best-effort */ }
@@ -1506,6 +1669,43 @@ export class SyncEngine {
   }
 
   /**
+   * The mail the server put into a folder since somebody last asked: the UIDs
+   * from `fromUid` up to `uidNext`, headers only, {@link DRAIN_FETCH_BATCH} of
+   * them per call. For the folder check, which finds it by the folder's UIDNEXT,
+   * so one FETCH does: no list of the folder's mail, no flags, no deletions.
+   *
+   * Quiet, like the drain: it was filed there on another device or by a rule on
+   * the server. It did not come into the Inbox, so there is no notification.
+   *
+   * `stored`: the messages that are new here, or new in this folder. `nextUid`:
+   * where the next call goes on. Null when nothing could be asked.
+   */
+  async fetchNewMail(folderPath: string, fromUid: number, uidNext: number): Promise<{ stored: number; nextUid: number } | null> {
+    if (!this.isConnected()) return null;
+    const folder = await this.storage.getFolderByPath(folderPath);
+    // Without a pool there is one connection, and a sync that runs has it.
+    if (!folder || (!this.connectionPool?.isInitialized() && this.isSyncing())) return null;
+    const upTo = Math.min(uidNext, fromUid + DRAIN_FETCH_BATCH);
+    const done = await this.onSpareConnection(async (client) => {
+      if (typeof client.fetchMessagesByUidRange !== 'function') return null;
+      const messages = await withFolderSelected(client, folderPath, async () =>
+        // Numbered anew: these UIDs are other mail now, and the next check asks again.
+        (await this.folderSyncer.noteUidSpace(client, folderPath, this.storage) ? null
+          : client.fetchMessagesByUidRange!(fromUid, upTo - 1, { fetchHeaders: true, fetchBody: false, fetchBodyStructure: true })));
+      if (!messages) return null;
+      const fresh = messages.filter((message) => message.uid >= fromUid && message.uid < upTo);
+      const result = await this.messageProcessor.processBatch(fresh, folder, this.storage, undefined, { quiet: true, client });
+      // One that failed for the moment is asked for again.
+      return { stored: result.inserted + result.updated, nextUid: Math.min(upTo, ...result.erroredUids) };
+    });
+    if (done && done.stored > 0) {
+      try { await this.storage.recalculateFolderCounts([folderPath]); } catch { /* recount best-effort */ }
+      logger.info(`Folder check ${folderLogLabel(folderPath)}: ${done.stored} new message(s)`);
+    }
+    return done;
+  }
+
+  /**
    * Server-side search — the escalation path behind the renderer's local-first
    * search. Runs an IMAP UID SEARCH in `folderPath`, then downloads (header-only)
    * the newest matches the local DB is MISSING, so the ordinary local search then
@@ -1518,12 +1718,14 @@ export class SyncEngine {
    * DRAIN_FETCH_BATCH sub-batches — so a query matching thousands of old mails
    * can't stall the event loop or hammer a slow server. Returns null when it
    * can't run (disconnected / no folder / no pool while a sync holds the socket).
+   * `withUids` also returns the newest matching UIDs (at most `maxFetch`, already
+   * local or not), for a caller that needs to know WHICH messages matched.
    */
   async serverSearch(
     folderPath: string,
     criteria: SearchCriteria,
-    options: { maxFetch?: number } = {},
-  ): Promise<{ matched: number; alreadyLocal: number; inserted: number } | null> {
+    options: { maxFetch?: number; withUids?: boolean } = {},
+  ): Promise<{ matched: number; alreadyLocal: number; inserted: number; uids?: number[] } | null> {
     if (!this.isConnected()) return null;
     const folder = await this.storage.getFolderByPath(folderPath);
     if (!folder) return null;
@@ -1533,9 +1735,14 @@ export class SyncEngine {
     const doSearch = async (
       client: IIMAPClient,
       touch?: () => void,
-    ): Promise<{ matched: number; alreadyLocal: number; inserted: number }> => {
-      const matchedUids = await withFolderSelected(client, folderPath, () => client.search(criteria));
-      if (matchedUids.length === 0) return { matched: 0, alreadyLocal: 0, inserted: 0 };
+    ): Promise<{ matched: number; alreadyLocal: number; inserted: number; uids?: number[] }> => {
+      const matchedUids = await withFolderSelected(client, folderPath, async () => {
+        await this.folderSyncer.noteUidSpace(client, folderPath, this.storage);
+        return client.search(criteria);
+      });
+      const newest = options.withUids
+        ? { uids: [...matchedUids].sort((first, second) => second - first).slice(0, maxFetch) } : {};
+      if (matchedUids.length === 0) return { matched: 0, alreadyLocal: 0, inserted: 0, ...newest };
 
       // UIDs the DB already holds are already searchable locally — never re-fetch
       // them; count them only so the UI can distinguish "found new mail" from
@@ -1553,7 +1760,7 @@ export class SyncEngine {
         .filter((u) => !localSet.has(u))
         .sort((first, second) => second - first)
         .slice(0, maxFetch);
-      if (missing.length === 0) return { matched: matchedUids.length, alreadyLocal, inserted: 0 };
+      if (missing.length === 0) return { matched: matchedUids.length, alreadyLocal, inserted: 0, ...newest };
 
       let inserted = 0;
       for (let i = 0; i < missing.length; i += DRAIN_FETCH_BATCH) {
@@ -1568,23 +1775,22 @@ export class SyncEngine {
             fetchBodyStructure: true,
           }));
         if (fetched.length > 0) {
-          const result = await this.messageProcessor.processBatch(fetched, folder, this.storage, undefined, { quiet: true });
+          const result = await this.messageProcessor.processBatch(fetched, folder, this.storage, undefined, { quiet: true, client });
           inserted += result.inserted;
         }
         touch?.(); // heartbeat — keep stuck-eviction from reclaiming the connection mid-search
       }
-      return { matched: matchedUids.length, alreadyLocal, inserted };
+      return { matched: matchedUids.length, alreadyLocal, inserted, ...newest };
     };
 
     try {
-      let result: { matched: number; alreadyLocal: number; inserted: number };
+      let result: { matched: number; alreadyLocal: number; inserted: number; uids?: number[] };
       if (this.connectionPool?.isInitialized()) {
         result = await this.connectionPool.withConnection(doSearch);
       } else {
         // No pool → shared primary socket → yield to a foreground sync.
         if (this.isSyncing()) return null;
-        result = await doSearch(this.connectionManager.client);
-        await this.reselectMonitoredFolder();
+        result = await this.onWatchingConnection((client) => doSearch(client));
       }
       if (result.inserted > 0) {
         try { await this.storage.recalculateFolderCounts([folderPath]); } catch { /* recount best-effort */ }
@@ -1597,6 +1803,12 @@ export class SyncEngine {
       }
       return null;
     }
+  }
+
+  /** Bring one message the server has in `folderPath` here, so its list shows it again. */
+  private async downloadMessage(folderPath: string, messageId: string): Promise<void> {
+    const found = await this.serverSearch(folderPath, { header: [{ name: 'Message-ID', value: messageIdSearchValue(originalMessageId(messageId)) }] }, { maxFetch: 5 });
+    if (found && found.inserted > 0) this.syncState.emitFolderChanged(folderPath);
   }
 
   /**
@@ -1644,25 +1856,34 @@ export class SyncEngine {
    *
    * Returns the whole message rather than one extracted field precisely so a
    * third column added later costs no new round-trip and no new method.
+   * `bodyStructure` adds the MIME structure, for the one-time check for files
+   * that older builds never listed (stored-body-recheck.ts).
    *
    * Same isolation rules as classifyBulkUids: runs ONLY on a pool connection
    * (no IDLE/selection race with the primary), and returns an empty map when no
    * pool is available so the caller simply retries later.
+   *
+   * With `throwOnFailure` an empty map means only that the server has none of
+   * these messages. No connection, a timeout or "not now" throws a deferred
+   * error (`isDeferredFetchError`); the server's refusal throws as it came.
    *
    * @returns uid → the fetched message. A uid ABSENT from the map was not
    *   returned by the server this time (connection trouble, or expunged) and
    *   must stay NULL for the next pass. A uid PRESENT whose `authHeaders` is
    *   undefined is a real answer: the server recorded no verdict.
    */
-  async fetchHeaderMessages(folderPath: string, uids: number[]): Promise<Map<number, IMAPMessage>> {
+  async fetchHeaderMessages(folderPath: string, uids: number[], options: { bodyStructure?: boolean; throwOnFailure?: boolean } = {}): Promise<Map<number, IMAPMessage>> {
     const out = new Map<number, IMAPMessage>();
-    if (!this.isConnected() || uids.length === 0) return out;
-    if (!this.connectionPool?.isInitialized()) return out; // pool-only for safety
+    if (uids.length === 0) return out;
+    if (!this.isConnected() || !this.connectionPool?.isInitialized()) { // pool-only for safety
+      if (options.throwOnFailure) throw createDeferredFetchError('no pooled connection');
+      return out;
+    }
     const doFetch = async (client: IIMAPClient): Promise<Map<number, IMAPMessage>> => {
       const msgs = await withFolderSelected(client, folderPath, () => client.fetchMessagesByUID(uids, {
         fetchHeaders: true,
         fetchBody: false,
-        fetchBodyStructure: false,
+        fetchBodyStructure: options.bodyStructure === true,
       }));
       const map = new Map<number, IMAPMessage>();
       for (const m of msgs) if (typeof m.uid === 'number') map.set(m.uid, m);
@@ -1671,6 +1892,7 @@ export class SyncEngine {
     try {
       return await this.connectionPool.withConnection(doFetch);
     } catch (error) {
+      if (options.throwOnFailure) throw isServerRefusal(error) ? error : createDeferredFetchError(failureCause(error));
       if (!this.connectionManager.isConnectionError(error)) {
         logger.warn(`[HeaderBackfill] fetch ${folderLogLabel(folderPath)} failed: ${failureCause(error)}`);
       }
@@ -1739,11 +1961,39 @@ export class SyncEngine {
     const folder = this.realtimeManager.getMonitoredFolder();
     if (!folder || this.realtimeManager.getMode() !== 'idle') return;
     if (!this.connectionManager.isConnected()) return;
+    const { client } = this.connectionManager;
+    // Still open: a SELECT would only put off the next IDLE.
+    if (client.getCurrentMailboxState?.()?.path === folder) return;
     try {
-      await this.connectionManager.client.selectFolder(folder);
+      await client.selectFolder(folder);
+      // What came while another folder was open is not announced any more.
+      void this.realtimeManager.noticeUnannouncedMail();
     } catch (err) {
       logger.debug('Re-select of monitored folder failed (ignored):', errorDiagnostic(err));
     }
+  }
+
+  /**
+   * Run `work` on the PRIMARY connection, the one that waits for new mail, and
+   * put it back on the folder it watches, whatever came of the work. The server
+   * announces only what arrives in the folder that is open: left in another one,
+   * the account says "Live" while its new mail stays unseen. Every job that uses
+   * this connection for want of a pool goes through here; the operation queue, which
+   * moves mail over it even where there is one, says so itself (`onConnectionFree`).
+   */
+  private async onWatchingConnection<T>(work: (client: IIMAPClient) => Promise<T>): Promise<T> {
+    try {
+      return await work(this.connectionManager.client);
+    } finally {
+      await this.reselectMonitoredFolder();
+    }
+  }
+
+  /** Run `work` on a connection of the pool, or on the watching one where there is no pool. */
+  onSpareConnection<T>(work: (client: IIMAPClient) => Promise<T>): Promise<T> {
+    return this.connectionPool?.isInitialized()
+      ? this.connectionPool.withConnection((client) => work(client))
+      : this.onWatchingConnection(work);
   }
 
   /**
@@ -1796,13 +2046,22 @@ export class SyncEngine {
   }
 
   /**
+   * Discard failed actions, all or the one with this id, and show their messages
+   * as the server has them ({@link OperationQueue.discardFailed}). Answers how
+   * many were discarded.
+   */
+  async discardFailedOperations(id?: number): Promise<number> {
+    return this.operationQueue.discardFailed(id);
+  }
+
+  /**
    * Mark as read (with boolean toggle for compatibility)
    */
-  async markAsRead(folderPath: string, uid: number, read: boolean = true): Promise<OperationResult> {
+  async markAsRead(folderPath: string, uid: number, read: boolean = true, emailId?: string): Promise<OperationResult> {
     if (read) {
-      return this.operationQueue.markAsRead(folderPath, uid);
+      return this.operationQueue.markAsRead(folderPath, uid, emailId);
     } else {
-      return this.operationQueue.markAsUnread(folderPath, uid);
+      return this.operationQueue.markAsUnread(folderPath, uid, emailId);
     }
   }
 
@@ -1816,33 +2075,57 @@ export class SyncEngine {
   /**
    * Mark as starred (with boolean toggle for compatibility)
    */
-  async markAsStarred(folderPath: string, uid: number, starred: boolean = true): Promise<OperationResult> {
+  async markAsStarred(folderPath: string, uid: number, starred: boolean = true, emailId?: string): Promise<OperationResult> {
     if (starred) {
-      return this.operationQueue.star(folderPath, uid);
+      return this.operationQueue.star(folderPath, uid, emailId);
     } else {
-      return this.operationQueue.unstar(folderPath, uid);
+      return this.operationQueue.unstar(folderPath, uid, emailId);
     }
   }
 
-  /** Capability preflight only; no token resolution or network request. */
-  assertManualCategorySync(slug: string): void {
+  private isGmailAccount(host: string): boolean {
+    return detectProvider(host) === 'gmail' || !!this.connectionManager.client.supportsGmailLabels?.();
+  }
+
+  /**
+   * Whether this account's server can keep a category chosen by hand on the
+   * message itself. An ordinary IMAP server cannot (only a copy in a folder),
+   * so the choice stays on this computer there. Before the first connection of
+   * a run (offline, a sign-in that waits) the server is the one `saved` for the
+   * account. False only when that is known: with neither it answers true and is
+   * refused below.
+   */
+  serverKeepsCategories(saved?: SavedMailServer | null): boolean {
+    const host = this.connectionManager.imapConfig?.host || saved?.host;
+    return !host || isSarvHost(host) || this.isGmailAccount(host);
+  }
+
+  /** The mark a sent reply or forward leaves on the message it is about ({@link OperationQueue.markAnswered}). */
+  async markAnswered(folderPath: string, uid: number, how: 'replied' | 'forwarded'): Promise<OperationResult> {
+    return this.operationQueue.markAnswered(folderPath, uid, how);
+  }
+
+  /**
+   * Capability preflight only; no token resolution or network request. A change
+   * made before the first connection waits in the queue for it.
+   */
+  assertManualCategorySync(slug: string, saved?: SavedMailServer | null): void {
     if (slug === 'important') return;
     const config = this.connectionManager.imapConfig;
-    if (!config) throw new IMAPError('Connect this email account before changing server categories', 'ACCOUNT_NOT_CONNECTED');
-    const gmail = detectProvider(config.host) === 'gmail' || this.connectionManager.client.supportsGmailLabels?.();
-    if (gmail) {
-      if (config.authMethod !== 'oauth2' || !config.resolveBearer) {
-        throw new IMAPError('Sign in with Gmail OAuth to sync categories', 'GMAIL_CATEGORY_OAUTH_REQUIRED');
-      }
+    const host = config?.host || saved?.host;
+    if (!host) throw new IMAPError('Connect this email account before changing server categories', 'ACCOUNT_NOT_CONNECTED');
+    if (this.isGmailAccount(host)) {
+      const signsInWithGoogle = config ? config.authMethod === 'oauth2' && !!config.resolveBearer : saved?.authMethod === 'oauth2';
+      if (!signsInWithGoogle) throw new UserFacingError(GMAIL_CATEGORIES_NEED_GOOGLE_MESSAGE, { code: 'GMAIL_CATEGORY_OAUTH_REQUIRED' });
       return;
     }
-    if (!isSarvHost(config.host)) throw new IMAPError('This server cannot sync category changes in place', 'CATEGORY_SYNC_NOT_SUPPORTED');
+    if (!isSarvHost(host)) throw new IMAPError('This server cannot sync category changes in place', 'CATEGORY_SYNC_NOT_SUPPORTED');
   }
 
   /** Persist one complete manual selection before any server category mutation. */
   async setCategorySelection(folderPath: string, uid: number,
-    data: Parameters<OperationQueue['setCategorySelection']>[2]): Promise<OperationResult> {
-    for (const category of [...data.apply, ...data.remove]) this.assertManualCategorySync(category.slug);
+    data: Parameters<OperationQueue['setCategorySelection']>[2], saved?: SavedMailServer | null): Promise<OperationResult> {
+    for (const category of [...data.apply, ...data.remove]) this.assertManualCategorySync(category.slug, saved);
     return this.operationQueue.setCategorySelection(folderPath, uid, data);
   }
 
@@ -1879,41 +2162,41 @@ export class SyncEngine {
   /**
    * Move to folder
    */
-  async move(sourcePath: string, uid: number, destPath: string, emailId?: string): Promise<OperationResult> {
-    return this.operationQueue.move(sourcePath, uid, destPath, emailId);
+  async move(sourcePath: string, uid: number, destPath: string, emailId?: string, hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.move(sourcePath, uid, destPath, emailId, hooks);
   }
 
   /**
    * Copy to folder (source copy stays; message ends up in BOTH folders).
    */
-  async copy(sourcePath: string, uid: number, destPath: string, emailId?: string): Promise<OperationResult> {
-    return this.operationQueue.copy(sourcePath, uid, destPath, emailId);
+  async copy(sourcePath: string, uid: number, destPath: string, emailId?: string, hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.copy(sourcePath, uid, destPath, emailId, hooks);
   }
 
   /** Bulk copy many UIDs to a destination folder in one IMAP COPY. */
-  async bulkCopy(sourcePath: string, uids: number[], destPath: string): Promise<OperationResult> {
-    return this.operationQueue.bulkCopy(sourcePath, uids, destPath);
+  async bulkCopy(sourcePath: string, uids: number[], destPath: string, emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkCopy(sourcePath, uids, destPath, emailIds, hooks);
   }
 
   /**
    * Move to trash
    */
-  async moveToTrash(folderPath: string, uid: number, emailId?: string): Promise<OperationResult> {
-    return this.operationQueue.moveToTrash(folderPath, uid, emailId);
+  async moveToTrash(folderPath: string, uid: number, emailId?: string, hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.moveToTrash(folderPath, uid, emailId, hooks);
   }
 
   /**
    * Move to spam
    */
-  async moveToSpam(folderPath: string, uid: number, emailId?: string): Promise<OperationResult> {
-    return this.operationQueue.moveToSpam(folderPath, uid, emailId);
+  async moveToSpam(folderPath: string, uid: number, emailId?: string, hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.moveToSpam(folderPath, uid, emailId, hooks);
   }
 
   /**
    * Archive
    */
-  async archive(folderPath: string, uid: number, emailId?: string): Promise<OperationResult> {
-    return this.operationQueue.archive(folderPath, uid, emailId);
+  async archive(folderPath: string, uid: number, emailId?: string, hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.archive(folderPath, uid, emailId, hooks);
   }
 
   /**
@@ -1925,40 +2208,40 @@ export class SyncEngine {
 
   // ========== Bulk Operations ==========
 
-  async bulkMarkAsRead(folderPath: string, uids: number[]): Promise<OperationResult> {
-    return this.operationQueue.bulkMarkAsRead(folderPath, uids);
+  async bulkMarkAsRead(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkMarkAsRead(folderPath, uids, emailIds, hooks);
   }
 
-  async bulkMarkAsUnread(folderPath: string, uids: number[]): Promise<OperationResult> {
-    return this.operationQueue.bulkMarkAsUnread(folderPath, uids);
+  async bulkMarkAsUnread(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkMarkAsUnread(folderPath, uids, emailIds, hooks);
   }
 
-  async bulkStar(folderPath: string, uids: number[]): Promise<OperationResult> {
-    return this.operationQueue.bulkStar(folderPath, uids);
+  async bulkStar(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkStar(folderPath, uids, emailIds, hooks);
   }
 
-  async bulkUnstar(folderPath: string, uids: number[]): Promise<OperationResult> {
-    return this.operationQueue.bulkUnstar(folderPath, uids);
+  async bulkUnstar(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkUnstar(folderPath, uids, emailIds, hooks);
   }
 
-  async bulkMoveToTrash(folderPath: string, uids: number[], emailIds?: string[]): Promise<OperationResult> {
-    return this.operationQueue.bulkMoveToTrash(folderPath, uids, emailIds);
+  async bulkMoveToTrash(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkMoveToTrash(folderPath, uids, emailIds, hooks);
   }
 
-  async bulkMoveToSpam(folderPath: string, uids: number[], emailIds?: string[]): Promise<OperationResult> {
-    return this.operationQueue.bulkMoveToSpam(folderPath, uids, emailIds);
+  async bulkMoveToSpam(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkMoveToSpam(folderPath, uids, emailIds, hooks);
   }
 
-  async bulkMove(sourcePath: string, uids: number[], destPath: string, emailIds?: string[]): Promise<OperationResult> {
-    return this.operationQueue.bulkMove(sourcePath, uids, destPath, emailIds);
+  async bulkMove(sourcePath: string, uids: number[], destPath: string, emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkMove(sourcePath, uids, destPath, emailIds, hooks);
   }
 
-  async bulkArchive(folderPath: string, uids: number[], emailIds?: string[]): Promise<OperationResult> {
-    return this.operationQueue.bulkArchive(folderPath, uids, emailIds);
+  async bulkArchive(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkArchive(folderPath, uids, emailIds, hooks);
   }
 
-  async bulkDelete(folderPath: string, uids: number[]): Promise<OperationResult> {
-    return this.operationQueue.bulkDelete(folderPath, uids);
+  async bulkDelete(folderPath: string, uids: number[], emailIds?: string[], hooks?: ActionHooks): Promise<OperationResult> {
+    return this.operationQueue.bulkDelete(folderPath, uids, emailIds, hooks);
   }
 
   // ========== Body Fetching ==========
@@ -1971,7 +2254,7 @@ export class SyncEngine {
     folderPath: string,
     uid: number,
     opts?: { onStart?: () => void }
-  ): Promise<{ rawBody: string; cleanBody: string; contentType: string; source: string } | null> {
+  ): Promise<FetchedBody | null> {
     // Skip emails that have failed too many times (e.g. persistent timeout).
     // DEFERRED, not a verdict: these strikes were counted for timeouts and
     // connection errors, which say nothing about whether the message exists.
@@ -1989,7 +2272,7 @@ export class SyncEngine {
     // DEFERRED: a `NO SELECT` is very often the server being busy, and this is
     // FOLDER-level, so resolving null marked every email in it un-fetchable.
     if (this.unselectableFolders.has(folderPath)) {
-      throw createDeferredFetchError(`folder "${folderPath}" would not open`);
+      throw createDeferredFetchError(`folder "${folderLogLabel(folderPath)}" would not open`);
     }
 
     // Auth-paused: credentials known bad. Don't queue — surface the
@@ -2106,7 +2389,7 @@ export class SyncEngine {
 
         const promises = batch.map(async (item) => {
           try {
-            let result: { rawBody: string; cleanBody: string; contentType: string; source: string } | null;
+            let result: { rawBody: string; cleanBody: string; contentType: string; bodyEmpty?: boolean; source: string } | null;
 
             // A body fetch downloads a whole RFC822 message, so its duration is
             // a function of the message's SIZE — which means it cannot be given
@@ -2281,7 +2564,7 @@ export class SyncEngine {
               // message, and some servers word it in a way the renderer reads as
               // "gone from the server" ("mailbox not found"). One folder-level
               // hiccup must not be re-broadcast as a per-message verdict.
-              const deferred = createDeferredFetchError(`folder "${item.folderPath}" would not open`);
+              const deferred = createDeferredFetchError(`folder "${folderLogLabel(item.folderPath)}" would not open`);
               for (const l of item.listeners) l.reject(deferred);
               item.listeners.length = 0;
               for (let i = this.bodyFetchQueue.length - 1; i >= 0; i--) {
@@ -2334,6 +2617,8 @@ export class SyncEngine {
       }
     } finally {
       this.bodyFetchInProgress = false;
+      // Without a pool the bodies came over the watching connection.
+      if (!this.connectionPool?.isInitialized()) await this.reselectMonitoredFolder();
     }
   }
 
@@ -2457,7 +2742,7 @@ export class SyncEngine {
       });
 
       if (messages.length === 0) {
-        throw new Error(`Message not found: UID ${uid} in ${folderPath}`);
+        throw new Error(`Message not found: UID ${uid} in ${folderLogLabel(folderPath)}`);
       }
 
       const message = messages[0];
@@ -2474,7 +2759,7 @@ export class SyncEngine {
         throw new Error('No attachments found in message');
       }
 
-      const attachment = parsed.attachments.find(a => a.filename === filename);
+      const attachment = parsed.attachments.find(a => a.filename === filename || listedPartName(a) === filename);
       if (!attachment) {
         // No file name: the name comes from the mail, and the attachment IPC
         // handlers write this error to app.log as it is.
@@ -2495,11 +2780,7 @@ export class SyncEngine {
       };
     });
 
-    if (this.connectionPool?.isInitialized()) {
-      return this.connectionPool.withConnection(doFetch);
-    } else {
-      return doFetch(this.connectionManager.client);
-    }
+    return this.onSpareConnection(doFetch);
   }
 
   /**
@@ -2522,8 +2803,7 @@ export class SyncEngine {
     });
     if (this.connectionPool?.isInitialized()) return this.connectionPool.withConnection(run);
     if (this.isSyncing()) throw new Error('Mailbox is syncing. Try scanning again shortly');
-    try { return await run(this.connectionManager.client); }
-    finally { await this.reselectMonitoredFolder(); }
+    return this.onWatchingConnection(run);
   }
 
   async fetchAttachmentScanPart(folderPath: string, uid: number, partId: string, expectedName: string, maxBytes: number, signal?: AbortSignal, onProgress?: (transferredBytes: number) => void): Promise<Buffer> {
@@ -2553,8 +2833,7 @@ export class SyncEngine {
     });
     if (this.connectionPool?.isInitialized()) return this.connectionPool.withConnection(run);
     if (this.isSyncing()) throw new Error('Mailbox is syncing. Try scanning again shortly');
-    try { return await run(this.connectionManager.client); }
-    finally { await this.reselectMonitoredFolder(); }
+    return this.onWatchingConnection(run);
   }
 
   async fetchAttachmentPart(
@@ -2583,9 +2862,7 @@ export class SyncEngine {
     try {
       if (this.connectionPool?.isInitialized()) return await this.connectionPool.withConnection(doFetch);
       if (this.isSyncing()) return null; // don't fight the primary/IDLE socket
-      const r = await doFetch(this.connectionManager.client);
-      await this.reselectMonitoredFolder(); // we SELECTed off the monitored folder
-      return r;
+      return await this.onWatchingConnection(doFetch);
     } catch (err) {
       // The email and UID, not the file name (it comes from the mail), and the
       // error's class and code, not its message (an IMAP error quotes the
@@ -2643,7 +2920,7 @@ export class SyncEngine {
       // A failed REPAIR must never fail the fetch: the decoded bytes are wrong,
       // but returning them still opens the attachment, and throwing here would
       // take down an open that used to work.
-      logger.warn(`${context} — the undecoded re-fetch failed: ${(error as Error)?.message ?? error}`);
+      logger.warn(`${context} — the undecoded re-fetch failed: ${failureCause(error)}`);
       return decoded;
     }
 
@@ -2713,7 +2990,7 @@ export class SyncEngine {
       }));
       const message = messages[0];
       if (!message?.body) {
-        throw new Error(`Raw source unavailable: UID ${uid} in ${folderPath}`);
+        throw new Error(`Raw source unavailable: UID ${uid} in ${folderLogLabel(folderPath)}`);
       }
       if (!isExpectedMessage(message, expectedMessageId)) {
         throw new Error(
@@ -2723,9 +3000,7 @@ export class SyncEngine {
       }
       return message.body;
     };
-    const src = this.connectionPool?.isInitialized()
-      ? await this.connectionPool.withConnection(doFetch)
-      : await doFetch(this.connectionManager.client);
+    const src = await this.onSpareConnection(doFetch);
     this.setRawSourceCache(emailId, src);
     return src;
   }
@@ -2825,8 +3100,9 @@ export class SyncEngine {
    * "reconnecting" (retry) state instead of sitting on "disconnected"
    * for the whole self-healing window.
    */
-  onReconnecting(callback: (attempt: number, maxAttempts: number) => void): void {
+  onReconnecting(callback: () => void): void {
     this.connectionManager.on('reconnecting', callback);
+    this.connectionManager.on('reconnect-paused', callback);
   }
 
   /**
@@ -2862,22 +3138,15 @@ export class SyncEngine {
     return this.connectionManager.client;
   }
 
-  /**
-   * Fetch UID by message ID
-   */
+  /** The UID a stored mail has in a folder, by the id it is stored under (see `uidsByStoredId`). */
   async fetchUidByMessageId(folderPath: string, messageId: string): Promise<number | null> {
     if (!this.isConnected()) {
       return null;
     }
 
     try {
-      const client = this.connectionManager.client;
-      const uids = await withFolderSelected(client, folderPath, () => client.search({
-        // Search by message ID header
-        header: [{ name: 'Message-ID', value: messageId }],
-      }));
-
-      return uids.length > 0 ? uids[0] : null;
+      return await this.onWatchingConnection((client) => withFolderSelected(client, folderPath, async () =>
+        (await uidsByStoredId(client, this.storage, folderPath, [messageId])).get(messageIdKey(messageId))?.[0] ?? null));
     } catch (error) {
       logger.error('Failed to fetch UID by message ID:', errorDiagnostic(error));
       return null;
@@ -2897,7 +3166,6 @@ export class SyncEngine {
       return 0;
     }
 
-    const client = this.connectionManager.client;
     // QRESYNC fast-path for OFFLINE deletions: a resynchronising SELECT makes the
     // server report `VANISHED (EARLIER)` — messages expunged while we were away —
     // which we apply directly and authoritatively (no whole-folder UID diff). The
@@ -2910,7 +3178,7 @@ export class SyncEngine {
     // re-select of the IDLE folder lands in the middle and the reconcile either
     // aborts (MAILBOX_MISMATCH) or, worse, applies another folder's flags.
     // `select: false` — applyQresyncVanished performs the specialised select itself.
-    const result = await withFolderSelected(client, folderPath, async () => {
+    const result = await this.onWatchingConnection((client) => withFolderSelected(client, folderPath, async () => {
       const { selected } = await applyQresyncVanished(
         client, folder, this.storage,
         (id) => this.syncState.emitEmailDeleted(id, folderPath),
@@ -2921,10 +3189,7 @@ export class SyncEngine {
         await client.selectFolder(folderPath);
       }
       return this.messageProcessor.syncFlags(client, folder, this.storage);
-    }, { select: false });
-
-    // Restore the IDLE-watched folder
-    await this.reselectMonitoredFolder();
+    }, { select: false }));
 
     return result.updated;
   }
@@ -2942,14 +3207,7 @@ export class SyncEngine {
    * Get selectable folders from folder tree
    */
   private getSelectableFolders(folders: IMAPFolder[]): IMAPFolder[] {
-    const result: IMAPFolder[] = [];
-    const flatten = (folder: IMAPFolder) => {
-      if (folder.selectable) {
-        result.push(folder);
-      }
-      folder.children?.forEach(flatten);
-    };
-    folders.forEach(flatten);
+    const result = flattenFolders(folders).filter((folder) => folder.selectable);
 
     // Prefer SUBSCRIBED folders only. Some servers (e.g. this one) expose an
     // unsubscribed `[Gmail]/*` compatibility namespace with duplicate special-
@@ -2996,7 +3254,7 @@ export class SyncEngine {
       stored = await this.storage.getFolders();
     } catch (error) {
       logger.warn(
-        `Could not read stored folders; not collapsing duplicate mailboxes: ${(error as Error).message}`,
+        `Could not read stored folders; not collapsing duplicate mailboxes: ${failureCause(error)}`,
       );
       return unchanged;
     }
@@ -3039,7 +3297,7 @@ export class SyncEngine {
       } catch (error) {
         // Deciding on a stale count is still better than not deciding.
         logger.warn(
-          `Could not recount folders sharing a role (${contested.map((p) => folderLogLabel(p)).join(', ')}): ${(error as Error).message}`,
+          `Could not recount folders sharing a role (${contested.map((p) => folderLogLabel(p)).join(', ')}): ${failureCause(error)}`,
         );
       }
     }
@@ -3103,7 +3361,7 @@ export class SyncEngine {
         }
       } catch (error) {
         logger.warn(
-          `Could not re-file local rows from ${folderLogLabel(aliasPath)} to ${folderLogLabel(canonicalPath)}: ${(error as Error).message}`,
+          `Could not re-file local rows from ${folderLogLabel(aliasPath)} to ${folderLogLabel(canonicalPath)}: ${failureCause(error)}`,
         );
       }
     }

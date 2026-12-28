@@ -49,6 +49,16 @@ describe('what Approve for me covers', () => {
     expect(ACTION_MODE_DESCRIPTION.review).toContain('changes nothing until you approve');
   });
 
+  // Breaks: the user is not told when this mode acts without a click and when it still asks.
+  // Changed on purpose: it used to say that a mere question can change mail too, which is
+  // no longer so (asksToChangeMail).
+  it('says that it acts only when the message asks for a change', () => {
+    const words = ACTION_MODE_DESCRIPTION.approve_for_me;
+    expect(words).toContain('when your message asks for a change to mail');
+    expect(words).toContain('without asking you');
+    expect(words).toContain('When you only ask a question, or it is not sure that you asked for a change, the change waits for your approval.');
+  });
+
   // Breaks: the saved scope depends on something other than the list and the
   // cap, so it changes (resetting every chat) or stays (keeping old consent) by accident.
   it('derives the scope from the list and the cap alone', () => {

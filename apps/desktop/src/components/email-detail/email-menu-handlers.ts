@@ -1,6 +1,10 @@
-import { useEmailStore } from '../../store/email-store';
+import { conversationFoldersOf } from '@sarvinbox/core/conversation-membership';
 
-import type { EmailMenuHandlers } from './EmailMenu';
+import { useEmailStore } from '../../store/email-store';
+import { isDraftEmail } from '../../utils/thread-utils';
+import { detachedMailView, isOpenInTrash } from '../email-list/bulk-selection';
+
+import type { EmailMenuHandlers, EmailMenuLabels } from './EmailMenu';
 import type { ReplyActionHandlers } from './ReplyActionsBar';
 import type { EmailDetailContext } from './types';
 
@@ -49,7 +53,29 @@ export type EmailMenuContext = Pick<
   | 'handleFilterLikeThis'
   | 'handleTranslate'
   | 'handleDetectSignature'
->;
+> & Partial<Pick<EmailDetailContext, 'isInTrash' | 'threadMessageTotal' | 'selectedEmail'>>;
+
+/**
+ * What the items that take mail away are called, where "Delete" alone would not
+ * say what goes: the whole conversation, or a message for good. An open draft is
+ * the only message its conversation's Delete takes, so nothing is added there.
+ */
+function menuLabels(ctx: EmailMenuContext, email: { tags?: string | null }, scope: ActionScope): EmailMenuLabels {
+  const state = useEmailStore.getState();
+  const folders = state.folders ?? [];
+  const wholeConversation = scope === 'thread' && (ctx.threadMessageTotal ?? 0) > 1
+    && !(ctx.selectedEmail && isDraftEmail(ctx.selectedEmail, conversationFoldersOf(folders)));
+  const inTrash = scope === 'thread' ? ctx.isInTrash === true : isOpenInTrash(email, detachedMailView(state));
+  return {
+    ...(wholeConversation && {
+      Delete: 'Delete conversation',
+      Archive: 'Archive conversation',
+      'Mark as unread': 'Mark conversation as unread',
+      'Report spam': 'Report conversation as spam',
+    }),
+    ...(inTrash && { Delete: 'Delete forever' }),
+  };
+}
 
 /**
  * Reply, Reply all and Forward for one message. Reply and Reply all open inline
@@ -79,11 +105,12 @@ export function buildReplyHandlers(
  */
 export function buildEmailMenuHandlers(
   ctx: EmailMenuContext,
-  email: { id: string },
+  email: { id: string; tags?: string | null },
   { forward, scope }: EmailMenuWiring,
-): EmailMenuHandlers {
+): EmailMenuHandlers & { labels: EmailMenuLabels } {
   const answers = scope === 'thread' ? (ctx.latestThreadEmail ?? email) : email;
   return {
+    labels: menuLabels(ctx, email, scope),
     ...buildReplyHandlers(ctx, answers, forward),
     onDelete: scope === 'thread' ? () => ctx.handleDelete() : () => ctx.deleteEmail(email.id),
     onArchive: scope === 'thread' ? () => ctx.handleArchive() : () => ctx.archiveEmail(email.id),

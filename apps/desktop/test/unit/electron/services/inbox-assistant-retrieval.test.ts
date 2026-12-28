@@ -331,6 +331,25 @@ describe('Inbox Agent bounded retrieval priorities', () => {
     ]));
   });
 
+  // Breaks: a mail that is only a scan is downloaded again for every question, and
+  // the answer warns that its content could not be had.
+  it.each([
+    ['known to have no text', { rawBody: '\n', bodyEmpty: true }, 0],
+    ['found to have none once downloaded', { rawBody: '', hasBody: false }, 1],
+  ])('takes a message %s for read', async (_case, stored, downloads) => {
+    let current = sentEmail('scan', { cleanBody: '', subject: 'TCS quotation', attachmentNames: '["TCS-final.pdf"]', ...stored });
+    const primary = mailbox([current]);
+    vi.mocked(primary.storage.getEmail).mockImplementation(async () => current);
+    primary.fetchBody = vi.fn(async () => {
+      current = { ...current, rawBody: '\n', hasBody: true, bodyEmpty: true };
+      return { ...current, bodyEmpty: undefined };
+    });
+    const result = await researchInboxAssistant([ACCOUNTS[0]!], PLAN, { openMailbox: vi.fn(async () => primary), readAttachment: vi.fn(async ref => ready(ref, 'Final quotation INR 82,000.')) });
+    expect(primary.fetchBody).toHaveBeenCalledTimes(downloads);
+    expect(result.coverage[0]).toMatchObject({ reviewedMessages: 1, missingBodies: 0, attachmentsRead: 1 });
+    expect(result.evidence[0]?.text).not.toContain('only a preview');
+  });
+
   it('waits for a queued download that takes longer than the old twelve-second cutoff', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {

@@ -1,13 +1,80 @@
-import { Tag } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
+import { ChevronLeft, ChevronRight, Tag } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { useEmailStore } from '../../store/email-store';
+import { ALL_INBOXES, allInboxesAccountIds, inboxScopeOf } from '../../store/inbox-scope';
 import type { AICategoryCounts, AIBoxTab, CategoryDefinition } from '../aibox/types';
 import { ICON_MAP, COLOR_MAP } from '../aibox/types';
+import { IconButton } from '../Tooltip';
+
+import { cachedCategoryDefs, getCategoryDefsVersion, keepCategoryDefs, subscribeCategoryDefs } from './CategoryBadges';
+
+const logger = createLogger('CategoryFilterBar');
+
+/** Counting reads the whole mailbox, so not more often than this. */
+const REFRESH_MS = 30_000;
 
 interface CategoryPill extends AIBoxTab {
   color: string;
+}
+
+const pillsOf = (defs: readonly CategoryDefinition[] | null): CategoryPill[] =>
+  (defs ?? []).filter((def) => def.isEnabled).map((def) => ({
+    id: def.slug,
+    label: def.name,
+    icon: ICON_MAP[def.icon] || Tag,
+    category: def.slug,
+    color: def.color,
+  }));
+
+/**
+ * One line of pills, always: its height must not change with the numbers in it,
+ * or the list below moves. What does not fit is reached by scrolling or with the
+ * arrow that shows at the side where there is more.
+ */
+function PillStrip({ children }: { children: ReactNode }) {
+  const strip = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState({ before: false, after: false });
+  const measure = useCallback(() => {
+    const el = strip.current;
+    if (!el) return;
+    const before = el.scrollLeft > 1;
+    const after = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setMore((was) => (was.before === before && was.after === after ? was : { before, after }));
+  }, []);
+  // After every render: a number that arrives makes its pill wider.
+  useLayoutEffect(measure);
+  useEffect(() => {
+    window.addEventListener('resize', measure);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    if (strip.current) observer?.observe(strip.current);
+    return () => { window.removeEventListener('resize', measure); observer?.disconnect(); };
+  }, [measure]);
+  const step = (direction: 1 | -1) => {
+    const el = strip.current;
+    if (el) el.scrollLeft += direction * Math.max(80, el.clientWidth * 0.7);
+  };
+  const arrow = 'pointer-events-auto rounded-full border border-border bg-background text-muted-foreground hover:text-foreground';
+  return (
+    <div className="relative border-b border-border bg-muted/20 flex-shrink-0">
+      <div ref={strip} onScroll={measure} className="flex items-center gap-1.5 px-3 py-2 overflow-x-auto [scrollbar-width:none]">
+        {children}
+      </div>
+      {more.before && (
+        <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center bg-gradient-to-r from-background from-50% to-transparent pl-1.5 pr-6">
+          <IconButton size="xs" variant="bare" className={arrow} tooltip="Earlier categories" onClick={() => step(-1)} icon={<ChevronLeft className="h-3.5 w-3.5" />} />
+        </div>
+      )}
+      {more.after && (
+        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center bg-gradient-to-l from-background from-50% to-transparent pl-6 pr-1.5">
+          <IconButton size="xs" variant="bare" className={arrow} tooltip="More categories" onClick={() => step(1)} icon={<ChevronRight className="h-3.5 w-3.5" />} />
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function CategoryFilterBar() {
@@ -24,7 +91,7 @@ export function CategoryFilterBar() {
     loadImportantEmails,
     loadStarredEmails,
     loadSnoozedEmails,
-    refreshVirtualFolder,
+    selectUnifiedInbox,
     viewingSnoozed,
     aiCategoryCountsLastUpdate,
   } = useEmailStore(
@@ -39,65 +106,77 @@ export function CategoryFilterBar() {
       loadImportantEmails: s.loadImportantEmails,
       loadStarredEmails: s.loadStarredEmails,
       loadSnoozedEmails: s.loadSnoozedEmails,
-      refreshVirtualFolder: s.refreshVirtualFolder,
+      selectUnifiedInbox: s.selectUnifiedInbox,
       viewingSnoozed: s.viewingSnoozed,
       aiCategoryCountsLastUpdate: s.aiCategoryCountsLastUpdate,
     })),
   );
 
-  const [aiCategoryCounts, setAiCategoryCounts] = useState<AICategoryCounts>({});
-  const [categoryTabs, setCategoryTabs] = useState<CategoryPill[]>([]);
+  // Whose mail the tabs count: the accounts of All Inboxes, or a folder of the account on screen.
+  const scope = useEmailStore((s) => inboxScopeOf(s)?.key ?? JSON.stringify([s.activeAccountId, s.selectedFolderId, s.selectedVirtualFolder]));
+  // The bar is drawn behind the first-run setup too, where there is no mail to count yet.
+  const hasAccount = useEmailStore((s) => !!s.activeAccountId);
+  // The numbers with whose they are: those of one inbox are never shown on another.
+  const [counted, setCounted] = useState<{ scope: string; counts: AICategoryCounts }>({ scope: '', counts: {} });
+  const aiCategoryCounts = counted.scope === scope ? counted.counts : {};
+  // From the first paint: this bar goes and comes back with the list each time a mail is closed, and
+  // one that filled in a moment later moved the list below it and its restored place.
+  useSyncExternalStore(subscribeCategoryDefs, getCategoryDefsVersion);
+  const defs = hasAccount ? cachedCategoryDefs() : null;
+  const categoryTabs = useMemo(() => pillsOf(defs), [defs]);
 
-  // Load category definitions and build tabs
+  // Load category definitions, which the tabs are built from
   useEffect(() => {
+    if (!hasAccount) return;
     const loadDefs = async () => {
       try {
         const result = await window.electronAPI.ai.getCategoryDefinitions();
         if (result.success && result.data) {
-          const enabledDefs = (result.data as CategoryDefinition[]).filter(d => d.isEnabled);
-          const tabs: CategoryPill[] = enabledDefs.map(def => ({
-            id: def.slug,
-            label: def.name,
-            icon: ICON_MAP[def.icon] || Tag,
-            category: def.slug,
-            color: def.color,
-          }));
-          setCategoryTabs(tabs);
+          keepCategoryDefs(result.data as CategoryDefinition[]);
         }
       } catch (error) {
-        console.error('Failed to load category definitions:', error);
+        logger.error('Failed to load category definitions:', errorDiagnostic(error));
       }
     };
     loadDefs();
-  }, [aiCategoryCountsLastUpdate]);
+  }, [aiCategoryCountsLastUpdate, hasAccount]);
 
   // Load AI category counts scoped to the current view. On All Inboxes, sum the
   // counts across every opted-in account so the tab numbers match the unified
-  // list; otherwise scope to the active account's selected folder.
+  // list; otherwise scope to the active account's selected folder. Nothing is
+  // counted while nobody can see it; the numbers are read again on return.
   useEffect(() => {
+    if (!hasAccount) return;
+    let missed = false;
+    let left = false;
     const loadCounts = async () => {
+      missed = document.hidden;
+      if (missed) return;
       try {
         let counts: AICategoryCounts | undefined;
-        if (selectedVirtualFolder === 'virtual-unified') {
-          const accountIds = useEmailStore
-            .getState()
-            .accounts.filter((a) => a.includeInUnified !== false)
-            .map((a) => a.id);
-          const result = await window.electronAPI.accounts.unifiedCategoryCounts(accountIds);
+        if (selectedVirtualFolder === ALL_INBOXES) {
+          const result = await window.electronAPI.accounts.unifiedCategoryCounts(allInboxesAccountIds(useEmailStore.getState().accounts));
           if (result.success && result.data) counts = result.data as AICategoryCounts;
         } else {
           const result = await window.electronAPI.ai.getCategoryCounts(selectedFolderId ?? undefined);
           if (result.success && result.data) counts = result.data as AICategoryCounts;
         }
-        if (counts) setAiCategoryCounts(counts);
+        // An answer that comes after the user went to another inbox is that one's no more.
+        if (counts && !left) setCounted({ scope, counts });
       } catch (error) {
-        console.error('Failed to load AI category counts:', error);
+        logger.error('Failed to load AI category counts:', errorDiagnostic(error));
       }
     };
-    loadCounts();
-    const interval = setInterval(loadCounts, 30000);
-    return () => clearInterval(interval);
-  }, [aiCategoryCountsLastUpdate, selectedFolderId, selectedVirtualFolder]);
+    const onVisibility = () => { if (missed) void loadCounts(); };
+    void loadCounts();
+    const interval = setInterval(() => void loadCounts(), REFRESH_MS);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      left = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [aiCategoryCountsLastUpdate, hasAccount, scope, selectedFolderId, selectedVirtualFolder]);
 
   // Don't render if no categories defined
   if (categoryTabs.length === 0) {
@@ -113,8 +192,8 @@ export function CategoryFilterBar() {
     if (!searchQuery) {
       if (selectedFolderId) {
         selectFolder(selectedFolderId);
-      } else if (selectedVirtualFolder === 'virtual-unified') {
-        refreshVirtualFolder('unified');
+      } else if (selectedVirtualFolder === ALL_INBOXES) {
+        selectUnifiedInbox();
       } else if (selectedVirtualFolder === 'virtual-all') {
         loadAllEmails();
       } else if (selectedVirtualFolder === 'virtual-important') {
@@ -140,7 +219,7 @@ export function CategoryFilterBar() {
   const isAllActive = !viewingAICategory;
 
   return (
-    <div className="flex items-center gap-1.5 px-3 py-2 border-b border-border bg-muted/20 overflow-x-auto flex-shrink-0">
+    <PillStrip>
       {/* "All" pill */}
       <button
         onClick={handleAllClick}
@@ -182,6 +261,6 @@ export function CategoryFilterBar() {
           </button>
         );
       })}
-    </div>
+    </PillStrip>
   );
 }

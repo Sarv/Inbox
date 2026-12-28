@@ -1,3 +1,4 @@
+import { isUserFacingError } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -108,6 +109,21 @@ describe('complete', () => {
     const second = backend.complete!({ systemPrompt: 's', userPrompt: 'u' });
     reply({ requestId: lastRequestId(), success: false });
     await expect(second).rejects.toThrow('AI completion failed');
+  });
+
+  // Breaks: the extension bridge passes on only sentences marked as the app's
+  // own, so "choose an AI provider" or a timeout would reach the extension as
+  // the general "could not complete this request" (CASA 6.2.1, 1.5.5).
+  it('marks each of its failures as a sentence the extension may be told', async () => {
+    const backend = createExtensionAIBackend();
+    const marked = (pending: Promise<unknown>) => pending.then(() => 'resolved', (error: unknown) => isUserFacingError(error));
+    const refused = marked(backend.complete!({ systemPrompt: 's', userPrompt: 'u' }));
+    reply({ requestId: lastRequestId(), success: false, error: 'no provider configured' });
+    const late = marked(backend.complete!({ systemPrompt: 's', userPrompt: 'u' }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    h.window = null;
+    const closed = marked(backend.complete!({ systemPrompt: 's', userPrompt: 'u' }));
+    expect(await Promise.all([refused, late, closed])).toEqual([true, true, true]);
   });
 
   it('rejects a success whose result is not a string', async () => {

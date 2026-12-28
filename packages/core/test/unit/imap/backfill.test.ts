@@ -107,26 +107,54 @@ describe('FolderSyncer.backfillChunk', () => {
 
     expect(r.fetched).toBe(2);
     expect(r.inserted).toBe(2);
-    // The 5th arg MUST be { quiet: true } — that's what suppresses categorisation
+    // The 5th arg MUST be quiet — that's what suppresses categorisation
     // + the prefetch wake for historical mail.
     expect(processBatch).toHaveBeenCalledWith(
-      expect.any(Array), expect.any(Object), storage, undefined, { quiet: true },
+      expect.any(Array), expect.any(Object), storage, undefined, { quiet: true, client },
     );
   });
 
-  it('waits (not done) when the folder has never been synced', async () => {
+  // CHANGED on purpose: a never-read folder used to answer "not done" until a
+  // sync had read it. For a folder nobody opens that never came, so the scheduler
+  // asked every few seconds without end and new mail of a background account came
+  // up to 160 s late (its Inbox watch shares the connection).
+  const neverRead = (over = {}) => folder({ backfillOldestUid: null, lastSyncTime: null, lastSyncUid: null, serverMessageCount: 0, ...over });
+
+  it('is done with an empty folder that was never read, after asking the server once', async () => {
     const { fs } = makeSyncer();
-    const storage = makeStorage(null); // no local UID floor yet
-    const client = makeClient([]);
+    const storage = makeStorage(null);
+    const client = { ...makeClient([]), getFolderStatus: vi.fn(async () => ({ messages: 0, uidNext: 1 })) };
 
-    const r = await (fs as any).backfillChunk(
-      client,
-      folder({ backfillOldestUid: null, lastSyncTime: null, lastSyncUid: null, serverMessageCount: 1000 }),
-      storage,
-    );
+    const r = await (fs as any).backfillChunk(client, neverRead(), storage);
 
-    expect(r.done).toBe(false);
-    expect(storage.updateFolder).not.toHaveBeenCalled(); // must NOT mark complete
+    expect(r.done).toBe(true);
+    expect(storage.updateFolder).toHaveBeenCalledWith('f1', { backfillComplete: true });
+    expect(client.selectFolder).not.toHaveBeenCalled();
+  });
+
+  // Breaks: the history of a folder nobody has opened is never downloaded, so search does not find it.
+  it('reads a never-read folder that has mail, from the newest down', async () => {
+    const { fs, processBatch } = makeSyncer(1);
+    const storage = makeStorage(null);
+    const client = { ...makeClient([{ uid: 700 }]), getFolderStatus: vi.fn(async () => ({ messages: 1, uidNext: 701 })) };
+
+    const r = await (fs as any).backfillChunk(client, neverRead(), storage);
+
+    expect(client.fetchMessagesByUidRange).toHaveBeenCalledWith(Math.max(1, 701 - BACKFILL_UID_SPAN), 700, expect.any(Object));
+    expect(r).toMatchObject({ fetched: 1, inserted: 1 });
+    expect(processBatch.mock.calls[0]).toContainEqual({ quiet: true, client });
+  });
+
+  // Breaks: a server that could not say how much mail there is counts as an empty folder, and its history never comes.
+  it('does not take a missing answer for an empty folder', async () => {
+    const { fs } = makeSyncer();
+    const storage = makeStorage(null);
+    const failing = { ...makeClient([]), getFolderStatus: vi.fn(async () => { throw new Error('timeout'); }) };
+    await expect((fs as any).backfillChunk(failing, neverRead(), storage)).rejects.toThrow('timeout');
+
+    const unnumbered = { ...makeClient([]), getFolderStatus: vi.fn(async () => ({ messages: 5, uidNext: 0 })) };
+    expect((await (fs as any).backfillChunk(unnumbered, neverRead(), storage)).done).toBe(false);
+    expect(storage.updateFolder).not.toHaveBeenCalled();
   });
 
   it('completes a synced-but-empty folder', async () => {

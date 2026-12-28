@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { LocalCalendarAvailability } from '../../types/local-calendar';
 import { recheckDraftCalendarAvailability, usedCalendarSlots } from '../../utils/calendar-draft';
+import { currentTimeZoneName } from '../../utils/time-zone-names';
 
 export function CalendarDraftBanner({ proposal, body }: { proposal?: LocalCalendarAvailability; body: string }) {
   const [checking, setChecking] = useState(false);
@@ -31,7 +32,7 @@ export function CalendarDraftBanner({ proposal, body }: { proposal?: LocalCalend
     } finally { if (generation.current === current) setChecking(false); }
   };
   return <div aria-label="Meeting availability" className="shrink-0 space-y-1 border-b border-border bg-primary/5 px-3 py-2 text-xs">
-    <div className="flex items-start justify-between gap-3"><p className="flex items-center gap-2 font-medium"><CalendarCheck className="h-4 w-4 shrink-0 text-primary" />Local calendar checked · {proposal.timeZone}</p><button type="button" onClick={() => void check()} disabled={checking} className="flex shrink-0 items-center gap-1 text-primary hover:underline disabled:opacity-50">{checking ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}Recheck</button></div>
+    <div className="flex items-start justify-between gap-3"><p className="flex items-center gap-2 font-medium"><CalendarCheck className="h-4 w-4 shrink-0 text-primary" />Local calendar checked · {currentTimeZoneName(proposal.timeZone)}</p><button type="button" onClick={() => void check()} disabled={checking} className="flex shrink-0 items-center gap-1 text-primary hover:underline disabled:opacity-50">{checking ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}Recheck</button></div>
     <p className="text-muted-foreground">Only selected local calendars are included. These times are not reserved; recipient availability is unknown. Times still in your email are checked again before sending.</p>
     {message && <p role={failed ? 'alert' : 'status'} className={failed ? 'text-destructive' : 'text-foreground'}>{message}</p>}
   </div>;

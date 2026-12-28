@@ -1,4 +1,4 @@
-import { folderLogLabel } from '@sarvinbox/core/log-labels';
+import { folderLogLabel, labelLogLabel } from '@sarvinbox/core/log-labels';
 import { getLogLevel, setLogLevel, setLogSink } from '@sarvinbox/core/logger';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createStore } from 'zustand/vanilla';
@@ -12,7 +12,8 @@ vi.mock('../../../../../src/components/email-list/CategoryBadges', () => ({
 
 import { captureLogs } from '../../../../../../../packages/core/src/test-support/log-capture';
 import { getPageSizeForView } from '../../../../../src/store/helpers';
-import { buildEmailReplacementPatch, createEmailsSlice, sectionRowsPatch, selectLoadedEmailIds } from '../../../../../src/store/slices/emails-slice';
+import { sectionRowsPatch } from '../../../../../src/store/inbox-loader';
+import { buildEmailReplacementPatch, createEmailsSlice, selectLoadedEmailIds } from '../../../../../src/store/slices/emails-slice';
 import { createSearchAISlice } from '../../../../../src/store/slices/search-ai-slice';
 
 import { sliceOver } from './slice-over';
@@ -243,6 +244,35 @@ describe('search results as a first-class row holder', () => {
   });
 });
 
+describe('fetchBodiesForVisibleEmails — every copy of the message', () => {
+  afterEach(() => { delete (globalThis as any).window; });
+
+  // Breaks: a message that is only a scan shows as a blank page in the list, the
+  // conversation, a search result or the sectioned inbox until the next start;
+  // or an old "no text" goes on hiding the text that has arrived.
+  // Changed deliberately (LT-038): App hears `body:fetched` for as long as the window is
+  // open and hands it to the store; the fetch listened only while it ran.
+  it('takes the empty flag over with the body, both ways', async () => {
+    const rows = () => [row('scan'), row('letter', { bodyEmpty: true })];
+    const state: Record<string, any> = {
+      loadingBodies: new Set<string>(), failedBodies: new Set<string>(), emails: rows(), threadEmails: rows(), searchResults: rows(),
+      sectionData: { s1: { emails: rows() } },
+    };
+    (globalThis as any).window = { electronAPI: { emails: {
+      fetchBodiesBatch: async () => {
+        slice.noteStoredBody({ ...row('scan'), rawBody: '<p>&nbsp;</p>', cleanBody: '', contentType: 'html', bodyEmpty: true });
+        slice.noteStoredBody({ ...row('letter'), rawBody: 'Hello', cleanBody: 'Hello', contentType: 'text' });
+        return { success: true, data: ['scan', 'letter'] };
+      },
+    } } };
+    const slice: any = sliceOver(createEmailsSlice, (patch: Record<string, any>) => { Object.assign(state, patch); }, () => ({ ...slice, ...state }));
+    await slice.fetchBodiesForVisibleEmails(['scan', 'letter']);
+    for (const copy of [state.emails, state.threadEmails, state.searchResults, state.sectionData.s1.emails]) {
+      expect(copy.map((email: any) => [email.id, email.contentType, email.bodyEmpty])).toEqual([['scan', 'html', true], ['letter', 'text', false]]);
+    }
+  });
+});
+
 describe('fetchEmailBody — a defer must not park the email', () => {
   /**
    * `failedBodies` is a session-permanent skip list: `fetchEmailBody` returns
@@ -368,6 +398,7 @@ describe('loadAllSections — the click-resolution pool', () => {
         inboxSections: [section],
         pendingDeletes: [],
         activeInboxFilter: null,
+        folders: [{ id: 'f-inbox', path: 'INBOX' }],
         selectedFolderId: 'f-inbox',
         selectedVirtualFolder: null,
         viewingSnoozed: false,
@@ -404,12 +435,12 @@ describe('loadAllSections — the click-resolution pool', () => {
   // pool behind them does not, so no email can be opened any more.
   it('refills the pool when the rows are unchanged but selectFolder emptied it', async () => {
     const h = harness();
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
     expect(h.state.emails.map((e: any) => e.id)).toEqual(['e1', 'e2']);
 
     // What selectFolder does: pool cleared, sectionData deliberately kept.
     h.state.emails = [];
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
 
     expect(h.listCalls).toBe(2);
     expect(h.state.emails.map((e: any) => e.id)).toEqual(['e1', 'e2']);
@@ -420,13 +451,13 @@ describe('loadAllSections — the click-resolution pool', () => {
   // few seconds" beachball this guard exists to prevent).
   it('still skips the re-render when nothing changed and the pool is intact', async () => {
     const h = harness();
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
     const rendered = h.state.sectionData;
 
     // A spinner left on by an interrupted first load must still be cleared —
     // otherwise the skip hides a list that is already on screen behind it.
     h.state.loadingEmails = true;
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
 
     expect(h.listCalls).toBe(2);
     expect(h.state.sectionData).toBe(rendered); // same identities — no re-render
@@ -438,13 +469,13 @@ describe('loadAllSections — the click-resolution pool', () => {
   // every tick and re-render the list underneath the user.
   it('leaves a section drill-in page alone instead of treating it as a stale pool', async () => {
     const h = harness();
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
     const rendered = h.state.sectionData;
 
     // Drilled in: a flat page of its own, deliberately a different length.
     h.state.viewingSection = 'everything_else';
     h.state.emails = [row('e1')];
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
 
     expect(h.state.sectionData).toBe(rendered);
     expect(h.state.emails.map((e: any) => e.id)).toEqual(['e1']);
@@ -455,13 +486,13 @@ describe('loadAllSections — the click-resolution pool', () => {
   // new rows — it just must not write the pool over a page it does not own.
   it('does not overwrite a drill-in page when the sections do change', async () => {
     const h = harness();
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
 
     h.state.viewingSection = 'everything_else';
     h.state.emails = [row('e1')];
     serverRows.push(row('e3'));
     try {
-      await h.slice.loadAllSections('INBOX');
+      await h.slice.loadAllSections();
       // The rows behind the drill-in are refreshed (closing it restores from them)...
       expect(h.state.sectionData['sec-1'].emails.map((e: any) => e.id)).toEqual(['e1', 'e2', 'e3']);
       // ...but the page the user is reading is untouched.
@@ -475,9 +506,9 @@ describe('loadAllSections — the click-resolution pool', () => {
   // ownership rule has to hold everywhere section rows are written, or one of
   // them puts the pool back over the page the user is reading.
   it.each([
-    ['loadSectionEmails', (slice: any) => slice.loadSectionEmails('sec-1', 'everything_else', 'INBOX')],
-    ['loadMoreSectionEmails', (slice: any) => slice.loadMoreSectionEmails('sec-1', 'everything_else', 'INBOX')],
-    ['goToSectionPage', (slice: any) => slice.goToSectionPage('sec-1', 'everything_else', 0, 'INBOX')],
+    ['loadSectionEmails', (slice: any) => slice.loadSectionEmails('sec-1')],
+    ['loadMoreSectionEmails', (slice: any) => slice.loadMoreSectionEmails('sec-1')],
+    ['goToSectionPage', (slice: any) => slice.goToSectionPage('sec-1', 0)],
   ])('%s leaves a drill-in page alone', async (_name, run) => {
     const h = harness({
       viewingSection: 'everything_else',
@@ -509,7 +540,7 @@ describe('loadAllSections — the click-resolution pool', () => {
       },
     }, list as () => Promise<any>);
 
-    await h.slice.loadMoreSectionEmails('sec-1', 'everything_else', 'INBOX');
+    await h.slice.loadMoreSectionEmails('sec-1');
 
     expect(h.state.emails.map((e: any) => e.id)).toEqual(['e1']);
     // The section's own spinner is always released, whichever way it ended.
@@ -520,11 +551,11 @@ describe('loadAllSections — the click-resolution pool', () => {
   // derived from, not just get repaired when it is empty.
   it('replaces both the rows and the pool when the sections actually change', async () => {
     const h = harness();
-    await h.slice.loadAllSections('INBOX');
+    await h.slice.loadAllSections();
 
     serverRows.push(row('e3'));
     try {
-      await h.slice.loadAllSections('INBOX');
+      await h.slice.loadAllSections();
       expect(h.state.emails.map((e: any) => e.id)).toEqual(['e1', 'e2', 'e3']);
     } finally {
       serverRows.pop();
@@ -578,9 +609,10 @@ describe('goToEmailPage — paging past what the folder can actually show', () =
 
   interface PageHarness { state: Record<string, any>; slice: any; backfills: number; listed: number[] }
 
+  // `counted`: how many conversations main says the folder has on this computer.
   const harness = (
     listRows: (offset: number) => any[],
-    inserted = 0,
+    counted: (offset: number) => number | undefined = () => undefined,
   ): PageHarness => {
     const h: PageHarness = {
       state: {
@@ -607,11 +639,11 @@ describe('goToEmailPage — paging past what the folder can actually show', () =
         emails: {
           list: async (_id: string, _limit: number, offset: number) => {
             h.listed.push(offset);
-            return { success: true, data: listRows(offset) };
+            return { success: true, data: listRows(offset), total: counted(offset) };
           },
         },
         imap: {
-          backfillChunk: async () => { h.backfills += 1; return { success: true, data: { inserted } }; },
+          backfillChunk: async () => { h.backfills += 1; return { success: true, data: { inserted: 0 } }; },
         },
         // A backfill that inserted something re-reads the folder record before
         // re-listing the page, so the counts it just changed are the ones used.
@@ -629,37 +661,40 @@ describe('goToEmailPage — paging past what the folder can actually show', () =
   // Breaks: THE bug — an empty page 2 replaces the rows on screen with nothing
   // while the count still promises 1,718 more, so "next" keeps being clickable.
   it('stays on the page it was reading when the next one comes back empty', async () => {
-    const h = harness((offset) => (offset === 0 ? firstPage : []));
+    const h = harness((offset) => (offset === 0 ? firstPage : []), () => 1);
 
     await h.slice.goToEmailPage(1);
+    await vi.waitFor(() => expect(h.backfills).toBe(1)); // older mail was still asked for
 
-    expect(h.backfills).toBe(1);                 // the backfill was still asked
-    expect(h.state.emails).toBe(firstPage);      // …and the user kept their list
+    expect(h.state.emails).toEqual(firstPage);   // …and the user kept their list
     expect(h.state.emailsPage).toBe(0);
     expect(h.state.hasMoreEmails).toBe(false);   // "next" stops lying
-    expect(h.state.emailsTotal).toBe(pageSize);  // the count drops to what exists
+    expect(h.state.emailsTotal).toBe(1);         // the count drops to what exists
     expect(h.state.loadingMoreEmails).toBe(false);
   });
 
-  // Breaks: the clamp swallows a page the backfill DID produce, so a folder that
-  // is merely behind on syncing can never be paged through.
-  it('shows the page when the backfill fills it in', async () => {
-    const late = [row('e2')];
-    let filled = false;
-    const h = harness(
-      (offset) => (offset === 0 ? firstPage : filled ? late : []),
-      1,
-    );
+  // Breaks: the older mail the server still has never becomes reachable, so a
+  // folder that is merely behind on syncing can never be paged through.
+  it('offers the next page once the older mail has arrived', async () => {
+    const full = Array.from({ length: pageSize }, (_, i) => row(`p1-${i}`));
+    const late = [row('late')];
+    let here = pageSize;
+    const h = harness((offset) => (offset === 0 ? full : here > pageSize ? late : []), () => here);
+    h.state.loadFolders = vi.fn(async () => {});
     (globalThis as any).window.electronAPI.imap.backfillChunk = async () => {
-      filled = true;
+      h.backfills += 1;
+      if (h.backfills > 1) return { success: true, data: { inserted: 0 } };
+      here = pageSize + 1;
       return { success: true, data: { inserted: 1 } };
     };
 
-    await h.slice.goToEmailPage(1);
+    await h.slice.goToEmailPage(0);
+    await vi.waitFor(() => expect(h.state.hasMoreEmails).toBe(true));
+    expect(h.state.emailsTotal).toBe(pageSize + 1);
 
-    expect(h.state.emails).toBe(late);
+    await h.slice.goToEmailPage(1);
+    expect(h.state.emails).toEqual(late);
     expect(h.state.emailsPage).toBe(1);
-    expect(h.state.emailsTotal).toBe(1718);
   });
 
   // Breaks: an empty FIRST page (a folder that genuinely holds nothing, or one
@@ -682,7 +717,7 @@ describe('refreshVirtualFolder — a refresh must not leave the page window', ()
    * (growing the list past its window), and every static virtual view set
    * emailsTotal to 0 so the header showed no "of N" at all.
    */
-  const pageSize = 100; // All Email / All Inboxes are the fixed-100 firehose views
+  const pageSize = 100; // All Email is the fixed-100 firehose view
   const rows = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => row(`${prefix}${i}`));
 
   interface RefreshHarness { state: Record<string, any>; slice: any; offsets: number[] }
@@ -692,7 +727,7 @@ describe('refreshVirtualFolder — a refresh must not leave the page window', ()
     page?: number;
     emails?: any[];
     counts?: Record<string, number> | null;
-    unified?: { emails: any[]; total?: number; hasMore: boolean };
+    unified?: { emails: any[]; total: number };
     snoozed?: any[];
   }): RefreshHarness => {
     const h: RefreshHarness = {
@@ -728,14 +763,15 @@ describe('refreshVirtualFolder — a refresh must not leave the page window', ()
             (opts.counts === null ? { success: false } : { success: true, data: opts.counts ?? { all: 1718, starred: 42 } }),
         },
         accounts: {
-          unifiedInbox: async ({ offset }: { offset: number }) => {
+          unifiedSection: async ({ offset }: { offset: number }) => {
             h.offsets.push(offset);
-            return { success: true, data: opts.unified ?? { emails: [], total: 0, hasMore: false } };
+            return { success: true, data: opts.unified?.emails ?? [] };
           },
+          unifiedSectionCounts: async () => ({ success: true, data: { all: opts.unified?.total ?? 0 } }),
         },
         snooze: {
           list: async () => ({ success: true, data: opts.snoozed ?? [] }),
-          listEmails: async ({ offset }: { limit: number; offset: number }) => listing(0, offset),
+          listEmails: async ({ offset }: { limit: number; offset: number }) => ({ ...await listing(0, offset), total: opts.counts?.snoozed ?? 0 }),
         },
       },
     };
@@ -758,16 +794,17 @@ describe('refreshVirtualFolder — a refresh must not leave the page window', ()
     expect(h.offsets).toEqual([3 * pageSize]);
   });
 
-  // Breaks: THE symptom — "1–111" on a 100-row page. Fresh arrivals merge in,
+  // Breaks: THE symptom — "1–111" on a 100-row page. New mail comes in on top,
   // but the visible list must still be exactly one page.
   it('never leaves more rows on screen than the page holds', async () => {
     const onScreen = rows('old-', pageSize);
-    const h = harness({ fresh: () => [...rows('new-', 11), ...onScreen] });
+    const h = harness({ fresh: () => [...rows('new-', 11), ...onScreen].slice(0, pageSize) });
     h.state.emails = onScreen;
 
     await h.slice.refreshVirtualFolder('all');
 
     expect(h.state.emails).toHaveLength(pageSize);
+    expect(h.state.emails[0].id).toBe('new-0');
   });
 
   // Breaks: the header reads a bare "1–100" with no idea how much mail is
@@ -811,35 +848,33 @@ describe('refreshVirtualFolder — a refresh must not leave the page window', ()
 
   // Breaks: All Inboxes paged with no total (its merged array is a page window,
   // not the mailbox) and its refresh also snapped back to offset 0.
-  it('unified: pages at the current offset and takes the total from the merge', async () => {
-    const h = harness({
-      page: 2,
-      fresh: () => [],
-      unified: { emails: rows('u', pageSize), total: 5000, hasMore: true },
-    });
-    h.state.selectedVirtualFolder = 'virtual-unified';
+  it('All Inboxes: pages at the current offset and takes the total from the merge', async () => {
+    const size = getPageSizeForView({ virtualFolder: 'virtual-unified' });
+    const h = harness({ page: 2, fresh: () => [], unified: { emails: rows('u', size), total: 5000 } });
+    Object.assign(h.state, { selectedVirtualFolder: 'virtual-unified', inboxType: 'default' });
 
-    await h.slice.refreshVirtualFolder('unified');
+    await h.slice.refreshInboxView();
 
-    expect(h.offsets).toEqual([2 * pageSize]);
+    expect(h.offsets).toEqual([2 * size]);
+    expect(h.state.emailsPage).toBe(2);
     expect(h.state.emailsTotal).toBe(5000);
-    expect(h.state.emailsOffset).toBe(2 * pageSize + pageSize);
+    expect(h.state.emailsOffset).toBe(3 * size);
   });
 
-  it('does not paint an in-flight unified refresh into Trash', async () => {
+  it('does not paint an in-flight refresh of All Inboxes into Trash', async () => {
     const h = harness({ fresh: () => [] });
-    h.state.selectedVirtualFolder = 'virtual-unified';
+    Object.assign(h.state, { selectedVirtualFolder: 'virtual-unified', inboxType: 'default' });
     let resolve!: (value: unknown) => void;
-    (globalThis as any).window.electronAPI.accounts.unifiedInbox = vi.fn(() =>
+    (globalThis as any).window.electronAPI.accounts.unifiedSection = vi.fn(() =>
       new Promise((done) => { resolve = done; }));
 
-    const refreshing = h.slice.refreshVirtualFolder('unified');
+    const refreshing = h.slice.refreshInboxView();
     // selectFolder(Trash) clears the virtual selection and starts its own list.
     h.state.selectedVirtualFolder = null;
     h.state.selectedFolderId = 'trash';
     h.state.emails = rows('trash-', 1);
     h.state.emailsTotal = 1;
-    resolve({ success: true, data: { emails: rows('inbox-', 2), total: 200, hasMore: true } });
+    resolve({ success: true, data: rows('inbox-', 2) });
     await refreshing;
 
     expect(h.state.emails.map((email: any) => email.id)).toEqual(['trash-0']);
@@ -849,16 +884,16 @@ describe('refreshVirtualFolder — a refresh must not leave the page window', ()
   // Breaks: Snoozed refreshed itself with snooze RECORDS, which are not rows the
   // list can render, and called however many it got the total. It now takes the
   // same page-of-conversations path as every other virtual folder, with the
-  // total from the counter the sidebar badge reads.
-  it('snoozed: refreshes a page of emails and takes the counter as its total', async () => {
-    const h = harness({ page: 1, fresh: () => rows('s', 3), counts: { snoozed: 9 } });
-    h.state.selectedVirtualFolder = 'virtual-snoozed';
-
-    await h.slice.refreshVirtualFolder('snoozed');
-
+  // total main counts beside every page (mail leaves this list by itself).
+  it('snoozed: refreshes a page of emails and takes the total that comes with it', async () => {
     const snoozedSize = getPageSizeForView({ virtualFolder: 'virtual-snoozed' });
+    const h = harness({ page: 1, fresh: () => rows('s', 3), counts: { snoozed: snoozedSize + 3 } });
+    Object.assign(h.state, { selectedVirtualFolder: null, viewingSnoozed: true });
+
+    await h.slice.refreshInboxView();
+
     expect(h.offsets).toEqual([snoozedSize]); // the page the reader is on
-    expect(h.state.emailsTotal).toBe(9);
+    expect(h.state.emailsTotal).toBe(snoozedSize + 3);
     expect(h.state.emails.map((e: any) => e.id)).toEqual(['s0', 's1', 's2']);
   });
 });
@@ -923,10 +958,25 @@ describe('Promotions over All Inboxes stays category-scoped', () => {
     expect(h.state.emails.map((email: any) => email.id)).toEqual(['promo-1', 'promo-2']);
   });
 
-  it('does not let an unfiltered unified refresh overwrite Promotions', async () => {
+  // Breaks: a page that could not be read ends the category as if that were all
+  // of its mail, or stops every later try to read more.
+  it.each([
+    ['could not be read', { success: false }, true],
+    ['holds nothing more', { success: true, data: { emails: [], total: 1, hasMore: false } }, false],
+  ])('keeps the rows when the next page %s', async (_what, answer, hasMore) => {
+    const h = makeHarness();
+    h.unifiedInbox.mockResolvedValueOnce(answer as never);
+
+    await h.slice.loadMoreEmails();
+
+    expect(h.state.emails.map((email: any) => email.id)).toEqual(['promo-1']);
+    expect(h.state).toMatchObject({ hasMoreEmails: hasMore, loadingMoreEmails: false });
+  });
+
+  it('does not let an unfiltered refresh of All Inboxes overwrite Promotions', async () => {
     const h = makeHarness();
 
-    await h.slice.refreshVirtualFolder('unified');
+    await h.slice.refreshInboxView();
 
     expect(h.state.emails.map((email: any) => email.id)).toEqual(['promo-1']);
   });
@@ -937,13 +987,13 @@ describe('Promotions over All Inboxes stays category-scoped', () => {
     h.state.activeAccountId = 'acct-a';
     (globalThis as any).window.electronAPI.accounts.backgroundSync = vi.fn(async () => ({ success: true, data: { unread: 0 } }));
     h.state.loadAICategoryEmails = vi.fn(async () => {});
-    h.state.refreshVirtualFolder = vi.fn(async () => {});
+    h.state.refreshInboxView = vi.fn(async () => {});
     h.state.refreshUnreadSummary = vi.fn(async () => {});
 
     await h.slice.runBackgroundSyncCycle();
 
     expect(h.state.loadAICategoryEmails).toHaveBeenCalledWith('promotions');
-    expect(h.state.refreshVirtualFolder).not.toHaveBeenCalled();
+    expect(h.state.refreshInboxView).not.toHaveBeenCalled();
   });
 });
 
@@ -991,7 +1041,8 @@ describe('Starred/Important/All Email page in CONVERSATIONS, not messages', () =
           getVirtualFolderCounts: async () => ({ success: true, data: { starred: starredTotal, important: starredTotal, all: starredTotal, snoozed: starredTotal } }),
         },
         snooze: {
-          listEmails: async ({ offset }: { limit: number; offset: number }) => listing(0, offset),
+          // Main counts the conversations with the page: mail leaves this list by itself.
+          listEmails: async ({ offset }: { limit: number; offset: number }) => ({ ...await listing(0, offset), total: starredTotal }),
         },
       },
     };
@@ -1056,6 +1107,23 @@ describe('Starred/Important/All Email page in CONVERSATIONS, not messages', () =
     expect(h.state.hasMoreEmails).toBe(true);
   });
 
+  // Breaks: with an inbox type that has sections, All Email is read as the first
+  // rows of the inbox's sections: a mailbox of hundreds shows 15 mails and no
+  // way to the older ones.
+  it('reads All Email as one list with every inbox type', async () => {
+    const loadAllSections = vi.fn();
+    const h = harness(() => conversation(100, 1), 340, {
+      inboxType: 'priority_first', inboxSections: [{ id: 's1', filter: 'important_unread', maxItems: 15 }, { id: 's2', filter: 'everything_else', maxItems: 15 }],
+      loadAllSections,
+    });
+
+    await h.slice.loadAllEmails();
+
+    expect(loadAllSections).not.toHaveBeenCalled();
+    expect(h.state).toMatchObject({ emailsTotal: 340, emailsOffset: 100, hasMoreEmails: true, loadingEmails: false });
+    expect(h.state.emails).toHaveLength(100);
+  });
+
   // Breaks: All Email's own next-page math. goToEmailPage branches on
   // isThreadPagedView, so virtual-all joining that set is what makes the offset
   // a thread offset here.
@@ -1105,11 +1173,11 @@ describe('Starred/Important/All Email page in CONVERSATIONS, not messages', () =
     expect(h.state.hasMoreEmails).toBe(false);
   });
 
-  // Breaks: a background refresh capping at pageSize MESSAGES would cut a
+  // Breaks: a background refresh that counts the page in MESSAGES would cut a
   // conversation in half — the row renders missing its older mail.
-  it('a background refresh caps the window by conversation, never mid-thread', async () => {
+  it('a background refresh takes a page of whole conversations, never mid-thread', async () => {
     const onScreen = conversation(2, 3);
-    const h = harness(() => conversation(starredSize + 2, 3), 60, { emails: onScreen });
+    const h = harness(() => conversation(starredSize, 3), 60, { emails: onScreen });
     h.state.selectedVirtualFolder = 'virtual-starred';
 
     await h.slice.refreshVirtualFolder('starred');
@@ -1245,12 +1313,12 @@ describe('_reloadCurrentView — live AI category membership', () => {
   // Breaks: routing category refreshes must not prevent an ordinary folder from
   // refreshing its existing page through the folder list query.
   it('still refreshes the current page of an ordinary folder', async () => {
-    const h = harness({ viewingAICategory: null, inboxType: 'default', inboxSections: [] });
+    const h = harness({ viewingAICategory: null, folders: [{ id: 'projects', path: 'Projects' }], selectedFolderId: 'projects' });
 
     await h.store.getState()._reloadCurrentView();
 
-    const pageSize = getPageSizeForView({ folder: { path: 'INBOX' } });
-    expect(h.list).toHaveBeenCalledWith('inbox', pageSize, 2 * pageSize);
+    const pageSize = getPageSizeForView({ folder: { path: 'Projects' } });
+    expect(h.list).toHaveBeenCalledWith('projects', pageSize, 2 * pageSize);
     expect(h.getByCategory).not.toHaveBeenCalled();
     expect(h.store.getState().emailsPage).toBe(2);
   });
@@ -1316,6 +1384,25 @@ describe('loadFolders — Spam folders for the remote-image guard', () => {
 
     expect(isSpamFolderMail('|Indésirables|', 'acct-a')).toBe(true);
     expect(isSpamFolderMail('|Indésirables|', 'acct-b')).toBe(false);
+  });
+});
+
+// THE fault (LT-114). Breaks: a mailbox that could not be opened reads as one with
+// no folders yet, and the user waits for a sync that will not come.
+describe('loadFolders — a mailbox that cannot be read', () => {
+  afterEach(() => { delete (globalThis as any).window; });
+
+  it('is told from one without folders, until it can be read again', async () => {
+    const list = vi.fn(async (): Promise<unknown> => ({ success: true, data: [] }));
+    (globalThis as any).window = { electronAPI: { folders: { list } } };
+    const store = createStore<any>()(createEmailsSlice as any);
+    await store.getState().loadFolders();
+    expect(store.getState().foldersUnreadable).toBe(false);
+    list.mockResolvedValueOnce({ success: false, error: 'x' });
+    await store.getState().loadFolders();
+    expect(store.getState()).toMatchObject({ foldersUnreadable: true, folders: [], loadingFolders: false });
+    await store.getState().loadFolders();
+    expect(store.getState().foldersUnreadable).toBe(false);
   });
 });
 
@@ -1391,6 +1478,12 @@ describe('selectEmail — the view log line', () => {
 
   // Breaks: `view=<folder path>` wrote a folder the user named (a client's or
   // person's name) on every email opened in it; system folders stay readable.
+  it('logs the view of a label as its label', () => {
+    const { lines } = open('', 'e1', { selectedFolderId: null, selectedVirtualFolder: 'label:Sentinel Acme' });
+    expect(lines.find((text) => text.includes('[View] selectEmail'))).toContain(`view=${labelLogLabel('Sentinel Acme')}, pool=1 emails`);
+    for (const text of lines) expect(text).not.toContain('Sentinel');
+  });
+
   it('logs a user-named folder as its folder label', () => {
     const path = 'Clients/Sentinel Acme';
     const { lines } = open('', 'e1', { folders: [{ id: 'f1', path }] });
@@ -1461,6 +1554,36 @@ describe('runBackgroundSyncCycle — an account that cannot connect securely', (
     expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-b': 'PLAINTEXT_NOT_ALLOWED', 'acct-c': 'CERTIFICATE_UNTRUSTED' });
   });
 
+  // Breaks: an account whose password was changed elsewhere stops receiving
+  // mail with nothing saying so: only security refusals used to be marked.
+  it('marks an account whose sign-in the server refused, and keeps that through a network failure', async () => {
+    const h = makeCycle({ 'acct-b': { success: false, error: 'not accepted', retryable: false, code: 'AUTH_REFUSED' } });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-b': 'AUTH_REFUSED' });
+    // Offline says nothing about the password: still rejected.
+    h.backgroundSync.mockResolvedValue({ success: false, error: 'offline', code: 'NETWORK_UNREACHABLE' });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-b': 'AUTH_REFUSED' });
+    // It signs in again: the mark goes.
+    h.backgroundSync.mockResolvedValue({ success: true, data: { unread: 0 } });
+    await h.slice.runBackgroundSyncCycle();
+    expect(h.state.backgroundSecurityRefusals).toEqual({});
+  });
+
+  // Breaks: a password refused while the app runs is marked only at the next
+  // two-minute check, or a mark lands on the account on screen (which has its
+  // own banner) or on one that was removed.
+  it('takes main\'s word for an account not on screen, at once', () => {
+    const h = makeCycle({});
+    h.slice.noteBackgroundRefusal('acct-b', 'AUTH_REFUSED');
+    h.slice.noteBackgroundRefusal('acct-a', 'AUTH_REFUSED');
+    h.slice.noteBackgroundRefusal('acct-gone', 'AUTH_REFUSED');
+    expect(h.state.backgroundSecurityRefusals).toEqual({ 'acct-b': 'AUTH_REFUSED' });
+    h.slice.noteBackgroundRefusal('acct-b', null);
+    h.slice.noteBackgroundRefusal('acct-c', null);
+    expect(h.state.backgroundSecurityRefusals).toEqual({});
+  });
+
   // Breaks: a refusal of a new kind keeps the old reason (the user is sent to
   // the wrong setting), or an unknown code marks a healthy account.
   it('follows the latest kind of refusal and ignores a code that is not one', async () => {
@@ -1496,6 +1619,34 @@ describe('runBackgroundSyncCycle — an account that cannot connect securely', (
       expect(logs.containing('CERTIFICATE_UNTRUSTED')).not.toEqual([]);
     } finally {
       logs.stop();
+    }
+  });
+});
+
+// Breaks: every folder click while there is no network spins the sync mark and
+// spends a connect that is bound to fail; or a folder opened while the app is
+// only reconnecting is never checked for new mail.
+describe('opening a folder', () => {
+  it.each([
+    ['waiting', 0], ['disconnected', 0], ['reconnecting', 1], ['connected', 1],
+  ])('while %s asks the server %i time(s)', (connectionStatus, times) => {
+    installLocalStorage();
+    (globalThis as any).window = { electronAPI: {} };
+    const state: any = {
+      folders: [{ id: 'f1', path: 'Archive' }], syncing: false, syncingFolders: new Map(), connectionStatus,
+      inboxType: 'default', inboxSections: [], loadEmails: vi.fn(), syncSingleFolder: vi.fn(async () => {}),
+    };
+    const set = (patch: any) => Object.assign(state, typeof patch === 'function' ? patch(state) : patch);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      sliceOver(createEmailsSlice, set, () => state).selectFolder('f1');
+      // The list itself always opens: it comes from this computer.
+      expect(state.loadEmails).toHaveBeenCalledExactlyOnceWith('f1');
+      expect(state.syncSingleFolder).toHaveBeenCalledTimes(times);
+    } finally {
+      vi.restoreAllMocks();
+      delete (globalThis as any).window;
+      delete (globalThis as any).localStorage;
     }
   });
 });

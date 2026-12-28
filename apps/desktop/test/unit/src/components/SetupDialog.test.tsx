@@ -2,9 +2,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SetupDialog } from '../../../../src/components/SetupDialog';
-import { act, cleanup, fire, render } from '../../../helpers/render';
+import { act, cleanup, fire, render, typeInto } from '../../../helpers/render';
 
 const steps = ['Provider', 'Connect', 'Model'];
+/** A click with the mouse: it goes down and up in the same place. */
+const clickOn = (element: Element | null) => { fire(element, 'mousedown'); fire(element, 'click'); };
 afterEach(() => { cleanup(); document.body.innerHTML = ''; });
 
 describe('shared provider setup dialog', () => {
@@ -43,12 +45,56 @@ describe('shared provider setup dialog', () => {
     const close = vi.fn();
     const content = <><h2>Connect</h2><button>Connect</button></>;
     const view = render(<SetupDialog title="Add account" steps={steps} activeStep={1} onClose={close} closeDisabled>{content}</SetupDialog>);
-    fire(view.find('[role="dialog"]'), 'click'); fire(view.byLabel('Close setup'), 'click');
+    clickOn(view.find('[role="dialog"]')); fire(view.byLabel('Close setup'), 'click');
     fire(document.activeElement as HTMLElement, 'keydown', { key: 'Escape' });
     expect(close).not.toHaveBeenCalled();
     view.rerender(<SetupDialog title="Add account" steps={steps} activeStep={1} onClose={close}>{content}</SetupDialog>);
-    fire(view.find('h2'), 'click'); expect(close).not.toHaveBeenCalled();
-    fire(view.find('[role="dialog"]'), 'click'); fire(view.byLabel('Close setup'), 'click');
+    clickOn(view.find('h2')); expect(close).not.toHaveBeenCalled();
+    clickOn(view.find('[role="dialog"]')); fire(view.byLabel('Close setup'), 'click');
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  // THE fault (LT-111). Breaks: after a click on an empty place of the window the
+  // focus is outside it, and Escape and Tab go to the page behind.
+  it('goes on hearing the keyboard after a click beside its fields', () => {
+    const close = vi.fn();
+    const view = render(<SetupDialog title="Add account" steps={steps} activeStep={0} onClose={close}><h2>Provider</h2><p>Text</p></SetupDialog>);
+    const dialog = view.find('[role="dialog"]')!;
+    // What a browser does with such a click: the nearest thing that can take the focus.
+    (view.find('p')!.closest('[tabindex]') as HTMLElement).focus();
+    expect(document.activeElement).toBe(dialog);
+    fire(dialog, 'keydown', { key: 'Escape' });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  // THE fault (LT-109). Breaks: "Add account" opened from a composer is behind it.
+  it('is above a composer and below the app\'s own questions', () => {
+    const view = render(<SetupDialog title="Add account" steps={steps} activeStep={0} onClose={vi.fn()}><h2>Provider</h2></SetupDialog>);
+    const layer = Number(/z-\[(\d+)\]/.exec(view.find('[role="dialog"]')!.className)![1]);
+    expect(layer).toBeGreaterThan(50);
+    expect(layer).toBeLessThan(300);
+  });
+
+  // Breaks: selecting the text of a field and letting go beside the window
+  // closes "Add account" (and "Add AI provider") with everything typed in it.
+  it('stays open when a text selection ends beside it', () => {
+    const close = vi.fn();
+    const view = render(<SetupDialog title="Add account" steps={steps} activeStep={1} onClose={close}><h2>Connect</h2><input /></SetupDialog>);
+    // The browser reports the click on what holds both ends: the backdrop.
+    fire(view.find('input'), 'mousedown');
+    fire(view.find('[role="dialog"]'), 'click');
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  // Breaks: one click beside the window throws away a form already filled in.
+  it('does not close by a click beside it once something was typed; Close and Escape still do', () => {
+    const close = vi.fn();
+    const view = render(<SetupDialog title="Add provider" steps={steps} activeStep={1} onClose={close}><h2>Connect</h2><input /></SetupDialog>);
+    typeInto(view.find('input'), 'my model');
+    clickOn(view.find('[role="dialog"]'));
+    expect(close).not.toHaveBeenCalled();
+    clickOn(view.byLabel('Close setup'));
+    fire(view.find('input'), 'keydown', { key: 'Escape' });
     expect(close).toHaveBeenCalledTimes(2);
   });
 

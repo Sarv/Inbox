@@ -9,6 +9,7 @@ import {
   parseTags,
   removeTag,
   tagsToImapFlags,
+  undoTagChange,
 } from '../../../src/utils/tags';
 
 // The `|a|b|c|` encoding is not cosmetic: every folder/flag/category query is a
@@ -206,5 +207,32 @@ describe('FLAG_TAG_NAMES', () => {
     for (const name of FLAG_TAG_NAMES) {
       expect(tagsToImapFlags([name])).toHaveLength(1);
     }
+  });
+});
+
+// A move the mail server refuses is taken back long after the click, when the
+// user may have done more to the mail.
+describe('undoTagChange', () => {
+  it.each([
+    // Breaks: a refused move leaves the mail in both folders, or in none.
+    ['a move', '|Projects|read|', '|INBOX|read|', '|read|Projects|', '|read|INBOX|'],
+    ['a copy', '|INBOX|Projects|', '|INBOX|', '|INBOX|Projects|', '|INBOX|'],
+    // Breaks: the label, star or read mark set while the server was working is lost.
+    ['a copy, with a label set since', '|INBOX|Projects|Clients|', '|INBOX|', '|INBOX|Projects|', '|INBOX|Clients|'],
+    ['a move, starred since', '|read|Projects|starred|', '|INBOX|read|', '|read|Projects|', '|read|starred|INBOX|'],
+    // Breaks: what the user took off since comes back.
+    ['a copy, marked unread since', '|INBOX|Projects|', '|INBOX|read|', '|INBOX|read|Projects|', '|INBOX|'],
+    // Breaks: a tag the mail had before the change goes with it.
+    ['a copy to where it was already', '|INBOX|Projects|starred|', '|INBOX|Projects|', '|INBOX|Projects|', '|INBOX|Projects|starred|'],
+    ['a change that is gone already', '|Archive|', '|INBOX|', '|INBOX|Projects|', '|Archive|'],
+    ['the only tag there was', '|Projects|starred|', '||', '|Projects|', '|starred|'],
+    ['everything', '|Projects|', '||', '|INBOX|Projects|', '||'],
+  ])('takes back %s, and nothing else', (_what, now, before, after, expected) => {
+    expect(undoTagChange(now, before, after)).toBe(expected);
+  });
+
+  // Breaks: tags come back in another order, and the row counts as changed.
+  it('answers what it was, to the letter, when nothing else happened', () => {
+    expect(undoTagChange('|read|Projects|', '|INBOX|read|', '|read|Projects|')).toBe('|INBOX|read|');
   });
 });

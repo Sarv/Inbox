@@ -14,8 +14,14 @@
  *    background categorizers use). A 401 forces a fresh token and retries once.
  *
  * The URL comes from the renderer in both cases, which is why each check is
- * made here. Keys the user has just typed (onboarding, Settings tests) never
- * come here: the renderer already has those and sends them directly.
+ * made here. Keys the user has just typed (onboarding, Settings tests) do not
+ * come here: the renderer already has those and sends them directly, over HTTPS.
+ *
+ * One more kind does come: a request to a model server on THIS computer over
+ * plain HTTP (`local`), with the key being typed or none. The page's content
+ * security policy lets the window reach no http address at all, and it stays
+ * that way: main sends these, only to this computer and only to the three
+ * addresses the AI features use there (`LOCAL_REQUESTS`).
  *
  * What goes back to the window is never a caught error's text, nor a
  * provider's error body (CASA 6.2.1): those quote the request, the address, a
@@ -27,19 +33,20 @@ import {
   AI_KEY_ORIGIN_MISMATCH_MESSAGE,
   AI_KEY_REENTRY_MESSAGE,
   AI_KEY_UNAVAILABLE_MESSAGE,
+  AI_PROXY_NETWORK_MESSAGE,
   aiApiKeyHeaders,
   aiEndpointOrigin,
-  classifyAIError,
   createLogger,
   errorDiagnostic,
   fetchWithBearerRetry,
   isBearerUnavailableError,
+  isLocalAIEndpoint,
   isSignInRequiredError,
-  providerErrorCode,
+  providerErrorBody,
 } from '@sarvinbox/core';
 
-import { publicErrorMessage } from '../utils/ipc-failure';
-
+import { tellProviderAnswered } from './ai-pipeline-signals';
+import { aiProviderFailureSentence } from './ai-provider-failure';
 import { resolveAiKey } from './ai-secret-store';
 import { chromiumFetch } from './net-fetch';
 import { sarvAIBearerResolver } from './oauth-service';
@@ -65,6 +72,11 @@ export interface AiProviderFetchRequest {
    * never a token. Its presence selects the OAuth path.
    */
   oauth?: { provider: string; email: string };
+  /**
+   * A model server on this computer (`isLocalAIEndpoint`): the key the user is
+   * typing, '' for a server that needs none. Its presence selects that path.
+   */
+  local?: { apiKey: string };
 }
 
 export type AiProviderFetchResult =
@@ -104,31 +116,12 @@ const FORWARDED_RESPONSE_HEADERS = ['retry-after', 'x-request-id'] as const;
 
 const inFlight = new Map<string, AbortController>();
 
-/** The window's sentence for a request that never got an answer (offline, DNS, refused). */
-export const AI_PROXY_NETWORK_MESSAGE = 'Could not reach the AI provider. Check your connection and try again.';
+// Shared with the requests the window sends itself (`aiProviderFetch`).
+export { AI_PROXY_NETWORK_MESSAGE, providerErrorBody };
 /** A Sarv sign-in that only signing in again can fix (revoked, signed out). */
-export const AI_PROXY_SIGN_IN_REQUIRED_MESSAGE = 'Your Sarv sign-in has ended. Sign in with Sarv again in Settings → AI.';
+export const AI_PROXY_SIGN_IN_REQUIRED_MESSAGE = 'Your Sarv sign-in has ended. Sign in with Sarv again in AI → Providers.';
 /** A Sarv token that could not be refreshed right now (transient). */
 export const AI_PROXY_TOKEN_UNAVAILABLE_MESSAGE = 'Could not refresh your Sarv sign-in right now. Check your connection and try again.';
-
-/** Response bodies longer than this are not read for a code: one is never that long. */
-const MAX_ERROR_BODY_SCAN = 64 * 1024;
-
-/**
- * What the window gets in place of a provider's error body: a known error code
- * the body named (`providerErrorCode`: Sarv CAI's `insufficient_balance`,
- * OpenAI's `insufficient_quota`, …) and the AI classifier's fixed sentence for
- * the failure, as `{ error, error_description }` — the shape the window's
- * parser already reads. Nothing else of the body: it is the provider's text.
- */
-export function providerErrorBody(status: number, raw: string): string {
-  const scanned = raw.length > MAX_ERROR_BODY_SCAN ? raw.slice(0, MAX_ERROR_BODY_SCAN) : raw;
-  const code = providerErrorCode(scanned);
-  // Classified on the body's text (main-side only), so a credit or CAI verdict
-  // the provider spelled out keeps its own sentence.
-  const { reason } = classifyAIError(Object.assign(new Error(scanned), { status }));
-  return JSON.stringify({ ...(code ? { error: code } : {}), error_description: reason });
-}
 
 /** An `oauth` field the request may carry: a provider and a non-empty email. */
 function isOAuthRef(value: unknown): value is { provider: string; email: string } {
@@ -137,13 +130,22 @@ function isOAuthRef(value: unknown): value is { provider: string; email: string 
     && typeof v.email === 'string' && v.email.trim() !== '';
 }
 
+/** What a model server on this computer is asked, by method: its models, and one answer (OpenAI-style or Gemini-style). */
+const LOCAL_REQUESTS = { GET: /\/models$/, POST: /\/chat\/completions$|\/models\/[^/]+:generateContent$/ } as const;
+
+/** A `local` field the request may carry, for the address it names. */
+function isLocalRequest(req: AiProviderFetchRequest, method: 'GET' | 'POST'): boolean {
+  return typeof req.local?.apiKey === 'string' && isLocalAIEndpoint(req.url) && LOCAL_REQUESTS[method].test(new URL(req.url).pathname);
+}
+
 export async function proxyAiProviderFetch(req: AiProviderFetchRequest): Promise<AiProviderFetchResult> {
   const origin = aiEndpointOrigin(req?.url);
   const method = req?.method ?? 'POST';
   const usesOAuth = req?.oauth !== undefined;
+  const isLocal = req?.local !== undefined;
   if (
     !req?.requestId || !origin || (method !== 'GET' && method !== 'POST')
-    || (usesOAuth ? !isOAuthRef(req.oauth) : !req.providerId)
+    || (isLocal ? usesOAuth || !isLocalRequest(req, method) : usesOAuth ? !isOAuthRef(req.oauth) : !req.providerId)
   ) {
     return { ok: false, reason: 'invalid-request', error: 'Invalid AI provider request.' };
   }
@@ -169,7 +171,9 @@ export async function proxyAiProviderFetch(req: AiProviderFetchRequest): Promise
 
   try {
     let response: Response;
-    if (usesOAuth) {
+    if (isLocal) {
+      response = await send(req.local!.apiKey ? aiApiKeyHeaders(req.type, req.local!.apiKey) : {});
+    } else if (usesOAuth) {
       const { provider, email } = req.oauth!;
       // Refused before the token store is read.
       const resolveBearer = sarvAIBearerResolver(provider, email, req.url);
@@ -193,7 +197,7 @@ export async function proxyAiProviderFetch(req: AiProviderFetchRequest): Promise
         return { ok: false, reason: 'key-unavailable', error: AI_KEY_UNAVAILABLE_MESSAGE };
       }
       if (saved.status === 'none') {
-        return { ok: false, reason: 'no-key', error: 'No API key is saved for this AI provider. Enter it in Settings → AI.' };
+        return { ok: false, reason: 'no-key', error: 'No API key is saved for this AI provider. Enter it in AI → Providers.' };
       }
       if (saved.status === 'reentry-required') {
         return { ok: false, reason: 'key-reentry-required', error: AI_KEY_REENTRY_MESSAGE };
@@ -219,9 +223,14 @@ export async function proxyAiProviderFetch(req: AiProviderFetchRequest): Promise
         statusText: '',
         contentType: 'application/json',
         headers: forwarded,
-        body: providerErrorBody(response.status, raw),
+        // A server on this computer has no wallet: its sentence comes from the
+        // status and a known code, not from a draft it quotes ("billing").
+        body: providerErrorBody(response.status, raw, isLocalAIEndpoint(req.url), req.type),
       };
     }
+    // Only an answer of a model says that sorting works again: a list of models is also
+    // handed out without credit.
+    if (method === 'POST') tellProviderAnswered({ providerId: req.providerId, oauthProvider: req.oauth?.provider, oauthEmail: req.oauth?.email });
     return {
       ok: true,
       status: response.status,
@@ -246,7 +255,7 @@ export async function proxyAiProviderFetch(req: AiProviderFetchRequest): Promise
     // The class and code only: a fetch error can quote renderer text (an
     // invalid header value, which could forge app.log lines) or the address.
     logger.warn(`[AiProxy] request to ${origin} failed`, errorDiagnostic(error));
-    return { ok: false, reason: 'network', error: publicErrorMessage(error, AI_PROXY_NETWORK_MESSAGE) };
+    return { ok: false, reason: 'network', error: aiProviderFailureSentence(error, req.url) ?? AI_PROXY_NETWORK_MESSAGE };
   } finally {
     clearTimeout(timer);
     inFlight.delete(req.requestId);

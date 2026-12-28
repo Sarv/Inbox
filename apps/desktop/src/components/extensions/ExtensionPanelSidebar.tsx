@@ -1,11 +1,12 @@
 import type { AvailablePanel } from '@sarvinbox/core';
 import { PanelRightClose, Puzzle } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 
 import { Tooltip } from '../Tooltip';
 
 import { ExtensionPanelFrame } from './ExtensionPanelFrame';
+import { usePanelInset } from './panel-inset';
 import { RegistryImage } from './RegistryImage';
 
 /**
@@ -70,10 +71,13 @@ export function ExtensionPanelSidebar({
   }, [keyed, selectedKey]);
 
   const selected = keyed.find((entry) => entry.key === selectedKey);
+  const asideRef = useRef<HTMLElement>(null);
+  usePanelInset(asideRef, selected !== undefined);
   if (!selected) return null;
 
   return (
     <aside
+      ref={asideRef}
       className="h-full shrink-0 border-l border-border bg-card flex flex-col"
       style={{ width: widthFor(selected.available) }}
       aria-label="Extension panels"

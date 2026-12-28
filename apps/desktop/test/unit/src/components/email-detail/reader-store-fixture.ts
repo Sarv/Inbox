@@ -39,8 +39,8 @@ export const readerStoreState = (single: EmailRecord) => ({
   fetchEmailBody: action(),
   loadingBodies: new Set<string>(),
   failedBodies: new Set<string>(),
-  snoozeEmail: action(),
-  unsnoozeEmail: action(),
+  snoozeEmails: action(),
+  unsnoozeEmails: action(),
   markAsStarred: action(),
   setEmailLabel: action(),
   restoreDraft: null,
@@ -53,7 +53,6 @@ export const readerStoreState = (single: EmailRecord) => ({
   showPendingThreadMessages: action(),
   dismissPendingThreadMessages: action(),
   getNavigationThreads: () => [],
-  getNavigationTotalCount: () => 0,
   _accountIdFor: () => undefined,
 });
 

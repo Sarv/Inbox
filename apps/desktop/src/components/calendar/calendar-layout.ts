@@ -1,4 +1,5 @@
 import type { LocalCalendarOccurrence } from '../../types/local-calendar';
+import { clockTime, dateRange, formatDateTime } from '../../utils/clock';
 import { addLocalDays, dateInTimeZone, instantToWallClock, startOfLocalDate } from '../../utils/local-calendar';
 
 export { monthDates as calendarMonthDates } from './calendar-view';
@@ -14,17 +15,27 @@ export function wallMinute(ms: number, timeZone: string): number {
   return Number(wall.slice(11, 13)) * 60 + Number(wall.slice(14, 16));
 }
 
+/** A minute of the day as a time on the clock. */
+export const minuteLabel = (minute: number): string => clockTime(minute * 60_000, 'UTC');
+
+/** A time for a narrow place: "12 PM" for 12:00 PM. */
+const shortTime = (time: string): string => time.replace(/:00(?=\s?[AP]M$)/, '');
+
 /** Labels describe this visible day's portion; the hover retains the complete event. */
 export function calendarDayTime(occurrence: LocalCalendarOccurrence, day: string, timeZone: string) {
-  const time = (ms: number) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone }).format(ms);
-  const full = (ms: number) => new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short', timeZone: occurrence.event.allDay ? occurrence.event.timeZone : timeZone }).format(ms);
+  const time = (ms: number) => clockTime(ms, timeZone);
+  const full = (ms: number) => formatDateTime(ms, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short', timeZone: occurrence.event.allDay ? occurrence.event.timeZone : timeZone });
   const boundary = occurrence.event.allDay ? 0 : startOfLocalDate(day, timeZone);
   const continuesBefore = !occurrence.event.allDay && occurrence.startMs < boundary;
   const continuesAfter = !occurrence.event.allDay && occurrence.endMs > startOfLocalDate(addLocalDays(day, 1), timeZone);
-  const startLabel = occurrence.event.allDay ? 'All day' : continuesBefore ? wallMinute(boundary, timeZone) === 0 ? '00:00' : time(boundary) : time(occurrence.startMs);
-  const endLabel = occurrence.event.allDay ? '' : continuesAfter ? '24:00' : time(occurrence.endMs);
-  const monthLabel = occurrence.event.allDay ? 'All day' : continuesBefore && continuesAfter ? 'Continues' : continuesBefore ? `Until ${endLabel}` : `${startLabel}${continuesAfter ? ' →' : ''}`;
-  return { startLabel, endLabel, monthLabel, continuesBefore, continuesAfter, rangeLabel: occurrence.event.allDay ? 'All day' : `${startLabel} – ${endLabel}`, tooltip: `${full(occurrence.startMs)} – ${full(occurrence.endMs)}` };
+  const startLabel = occurrence.event.allDay ? 'All day' : continuesBefore ? time(boundary) : time(occurrence.startMs);
+  const endLabel = occurrence.event.allDay ? '' : continuesAfter ? minuteLabel(0) : time(occurrence.endMs);
+  const monthLabel = occurrence.event.allDay ? 'All day' : continuesBefore && continuesAfter ? 'Continues' : continuesBefore ? `Until ${shortTime(endLabel)}` : `${shortTime(startLabel)}${continuesAfter ? ' →' : ''}`;
+  // Two times of one day share their AM or PM; a span over midnight would be written with its dates.
+  const startMs = Math.max(boundary, occurrence.startMs);
+  const oneDay = !continuesAfter && dateInTimeZone(startMs, timeZone) === dateInTimeZone(occurrence.endMs, timeZone);
+  const rangeLabel = occurrence.event.allDay ? 'All day' : oneDay ? dateRange(startMs, occurrence.endMs, { hour: 'numeric', minute: '2-digit', timeZone }) : `${startLabel} – ${endLabel}`;
+  return { startLabel, endLabel, monthLabel, continuesBefore, continuesAfter, rangeLabel, tooltip: `${full(occurrence.startMs)} – ${full(occurrence.endMs)}` };
 }
 
 export interface CalendarTimedSegment {
@@ -70,4 +81,14 @@ export function timedSegmentsForDate(occurrences: LocalCalendarOccurrence[], day
   }
   finish();
   return segments;
+}
+
+/**
+ * The minute a day or a week opens at: an hour before the current time where
+ * today is shown, else an hour before the first event, or eight in the morning.
+ */
+export function openingMinute(occurrences: LocalCalendarOccurrence[], dates: string[], timeZone: string, nowMs: number): number {
+  if (dates.includes(dateInTimeZone(nowMs, timeZone))) return Math.max(0, wallMinute(nowMs, timeZone) - 60);
+  const starts = dates.flatMap(day => timedSegmentsForDate(occurrences, day, timeZone).filter(segment => !segment.continuesBefore).map(segment => segment.startMinute));
+  return starts.length ? Math.max(0, Math.min(...starts) - 60) : 8 * 60;
 }

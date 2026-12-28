@@ -1,4 +1,4 @@
-import type { FolderRecord } from '@sarvinbox/core';
+import type { ActionHooks, FolderRecord } from '@sarvinbox/core';
 import { describe, expect, it, vi } from 'vitest';
 
 import { changeAssistantMailLocation, type AssistantMoveTarget } from '../../../../electron/services/assistant-mail-moves';
@@ -25,7 +25,7 @@ function target() {
       recalculateFolderCounts: vi.fn(async () => {}),
     },
     engine: {
-      move: vi.fn(async (_path: string, _uid: number, _destination: string, _emailId?: string) => 'queued' as 'queued' | 'success' | 'failed'),
+      move: vi.fn(async (_path: string, _uid: number, _destination: string, _emailId?: string, _hooks?: ActionHooks) => 'queued' as 'queued' | 'success' | 'failed'),
       isConnected: vi.fn(() => false), fetchUidByMessageId: vi.fn(async () => null as number | null),
     },
     assertCurrent: vi.fn(async () => {}), onChanged: vi.fn(async () => {}),
@@ -39,7 +39,7 @@ describe('Inbox Agent account-bound reversible mail moves', () => {
     expect(await changeAssistantMailLocation(owner, ['one', 'sent', 'archived', 'missing', 'one'], 'archive')).toEqual({
       appliedIds: ['sent', 'archived'], queuedIds: ['one'], failedIds: ['missing'],
     });
-    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 10, 'Archive', 'one');
+    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 10, 'Archive', 'one', { takesBack: true });
     expect(owner.rows.get('one')).toMatchObject({ folderId: 'archive', uid: null, tags: '|starred|read|Client|Archive|' });
     expect(owner.rows.get('sent')).toMatchObject({ folderId: 'sent', uid: 30, tags: '|Sent|read|' });
     expect(owner.storage.recalculateFolderCounts).toHaveBeenCalledExactlyOnceWith(['INBOX', 'Archive']);
@@ -53,8 +53,8 @@ describe('Inbox Agent account-bound reversible mail moves', () => {
       return 'queued';
     });
     expect(await changeAssistantMailLocation(owner, ['one', 'two'], 'trash')).toEqual({ appliedIds: [], queuedIds: ['one', 'two'], failedIds: [] });
-    expect(owner.engine.move).toHaveBeenNthCalledWith(1, 'INBOX', 10, 'Trash', 'one');
-    expect(owner.engine.move).toHaveBeenNthCalledWith(2, 'INBOX', 11, 'Trash', 'two');
+    expect(owner.engine.move).toHaveBeenNthCalledWith(1, 'INBOX', 10, 'Trash', 'one', { takesBack: true });
+    expect(owner.engine.move).toHaveBeenNthCalledWith(2, 'INBOX', 11, 'Trash', 'two', { takesBack: true });
     expect(owner.rows.get('one')?.tags).toBe('|starred|read|Client|Trash|');
   });
 
@@ -89,7 +89,7 @@ describe('Inbox Agent account-bound reversible mail moves', () => {
     owner.folders.push(canonical);
     owner.storage.countEmailsFiledIn.mockImplementation(async id => id === canonical.id ? 50 : 0);
     expect(await changeAssistantMailLocation(owner, ['one'], 'trash')).toEqual({ appliedIds: [], queuedIds: ['one'], failedIds: [] });
-    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 10, 'Deleted Items', 'one');
+    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 10, 'Deleted Items', 'one', { takesBack: true });
     expect(owner.rows.get('one')).toMatchObject({ folderId: 'canonical-trash', tags: '|starred|read|Client|Deleted Items|' });
     expect(owner.storage.recalculateFolderCounts).toHaveBeenCalledExactlyOnceWith(['INBOX', 'Deleted Items']);
   });
@@ -115,8 +115,8 @@ describe('Inbox Agent account-bound reversible mail moves', () => {
     Object.assign(owner.rows.get('one')!, { folderId: 'archive', uid: 201, tags: '|[Gmail]/All Mail|INBOX|Sent|read|Client|' });
     owner.engine.isConnected.mockReturnValue(true); owner.engine.fetchUidByMessageId.mockResolvedValue(51);
     expect((await changeAssistantMailLocation(owner, ['one'], 'archive')).queuedIds).toEqual(['one']);
-    expect(owner.engine.fetchUidByMessageId).toHaveBeenCalledExactlyOnceWith('INBOX', 'm1@x');
-    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 51, '[Gmail]/All Mail', 'one');
+    expect(owner.engine.fetchUidByMessageId).toHaveBeenCalledExactlyOnceWith('INBOX', '<m1@x>');
+    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 51, '[Gmail]/All Mail', 'one', { takesBack: true });
     expect(owner.rows.get('one')?.tags).toBe('|[Gmail]/All Mail|Sent|read|Client|');
   });
 
@@ -190,6 +190,27 @@ describe('Inbox Agent account-bound reversible mail moves', () => {
     expect(owner.rows.get('two')!.tags.split('|').filter(Boolean).sort()).toEqual(['Client/New', 'INBOX', 'important', 'read', 'starred'].sort());
   });
 
+  // Breaks: a Trash move the queue refused leaves a snoozed mail awake; or a mail
+  // the user woke while an archive was refused goes back to sleep.
+  it('puts a snooze back with a refused Trash, and leaves it alone otherwise', async () => {
+    const asleep = { tags: '|INBOX|snoozed|', snoozeUntil: 1_900_000_000, snoozeOriginalTags: '|INBOX|' };
+    const owner = target();
+    Object.assign(owner.rows.get('two')!, asleep);
+    // What the database does with snoozed mail that goes to Trash.
+    owner.engine.move.mockImplementation(async () => {
+      Object.assign(owner.rows.get('two')!, { tags: '|Trash|', snoozeUntil: null, snoozeOriginalTags: null });
+      return 'failed';
+    });
+    await changeAssistantMailLocation(owner, ['two'], 'trash');
+    expect(owner.rows.get('two')).toMatchObject({ folderId: 'inbox', ...asleep });
+    owner.engine.move.mockImplementation(async () => {
+      Object.assign(owner.rows.get('two')!, { tags: '|Archive|', snoozeUntil: null, snoozeOriginalTags: null });
+      return 'failed';
+    });
+    await changeAssistantMailLocation(owner, ['two'], 'archive');
+    expect(owner.rows.get('two')).toMatchObject({ folderId: 'inbox', tags: '|INBOX|', snoozeUntil: null });
+  });
+
   it.each([[''], ['a'.repeat(501)], Array.from({ length: 2001 }, (_, index) => String(index))].map(ids => ({ ids })))('rejects malformed or oversized row selections', async ({ ids }) => {
     const owner = target();
     await expect(changeAssistantMailLocation(owner, ids as unknown as string[], 'trash')).rejects.toThrow('Invalid mail move action');
@@ -202,7 +223,7 @@ describe('Inbox Agent moves to a named folder', () => {
   it('moves Inbox mail to the folder, out of the Inbox, keeping other tags', async () => {
     const owner = target();
     expect(await changeAssistantMailLocation(owner, ['one'], { folderId: 'work' })).toEqual({ appliedIds: [], queuedIds: ['one'], failedIds: [] });
-    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 10, 'Clients/Work', 'one');
+    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('INBOX', 10, 'Clients/Work', 'one', { takesBack: true });
     expect(owner.rows.get('one')).toMatchObject({ folderId: 'work', uid: null, tags: '|starred|read|Client|Clients/Work|' });
     expect(owner.onChanged).toHaveBeenCalledExactlyOnceWith('one', 'move', 'Clients/Work');
   });
@@ -211,7 +232,7 @@ describe('Inbox Agent moves to a named folder', () => {
   it('moves archived mail back into the Inbox', async () => {
     const owner = target();
     expect(await changeAssistantMailLocation(owner, ['archived'], { folderId: 'inbox' })).toEqual({ appliedIds: [], queuedIds: ['archived'], failedIds: [] });
-    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('Archive', 40, 'INBOX', 'archived');
+    expect(owner.engine.move).toHaveBeenCalledExactlyOnceWith('Archive', 40, 'INBOX', 'archived', { takesBack: true });
     expect(owner.rows.get('archived')).toMatchObject({ folderId: 'inbox', tags: '|INBOX|' });
   });
 

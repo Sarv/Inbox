@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { addressTokens, angleBracketed } from '../../../src/utils/address-tokens';
+import { addressTokens, angleBracketed, joinNames, namesBeside, quotedListParts } from '../../../src/utils/address-tokens';
 
 // addressTokens decides whether the user is a direct (To) or Cc recipient for
 // importance scoring and the AI prompt; angleBracketed pulls the address out of
@@ -80,5 +80,44 @@ describe('angleBracketed', () => {
   it('is linear on a long run of "<" with no ">"', () => {
     expect(angleBracketed('<'.repeat(200_000))).toBeNull();
     expect(angleBracketed('<>'.repeat(100_000))).toBeNull();
+  });
+});
+
+describe('quotedListParts', () => {
+  // Breaks: "Singh, Neha" is two people to whatever reads the message the user sent her.
+  it('cuts a list at the commas between people, not at those in their names', () => {
+    expect(quotedListParts('"Singh, Neha" <neha@x.com>, bob@x.com,Kim <kim@x.com>')).toEqual(['"Singh, Neha" <neha@x.com>', 'bob@x.com', 'Kim <kim@x.com>']);
+    // A quote that is never closed hides nobody.
+    expect(quotedListParts('"Singh, Neha <neha@x.com>, bob@x.com')).toEqual(['"Singh', 'Neha <neha@x.com>', 'bob@x.com']);
+  });
+});
+
+describe('joinNames and namesBeside', () => {
+  // Breaks: a reply gives one person the name of another, or takes everybody's away.
+  it.each([
+    [['Ann', 'Bob']],
+    [['Singh, Neha', 'Bob', 'Rao, Priya, Dr.']],
+    [['Pat "PJ" Jones', '5" pipe', 'O\'Neil']],
+    [['a@x.com', '', 'Kim']],
+    [['Singh, Neha']],
+  ])('reads back what it wrote: %j', (names) => {
+    expect(namesBeside(names.length, joinNames(names))).toEqual(names);
+  });
+
+  // Breaks: the same, for mail stored before names with a comma were quoted.
+  it('has no names for a list that does not fit its people', () => {
+    expect(namesBeside(2, 'Singh, Neha, Bob')).toBeNull();
+    expect(namesBeside(3, 'Ann, Bob')).toBeNull();
+    for (const none of [null, undefined, '', '  ']) expect(namesBeside(2, none)).toBeNull();
+    // Of one person there is no doubt.
+    expect(namesBeside(1, 'Singh, Neha')).toEqual(['Singh, Neha']);
+    expect(namesBeside(1, "'Neha'")).toEqual(['Neha']);
+  });
+
+  // Breaks: a header of quotes that a stranger wrote holds up the window.
+  it('comes to an end on quotes that are never closed', () => {
+    expect(namesBeside(3, '"Ann, "Bob", Kim')).toBeNull();
+    expect(namesBeside(2, 'Ann, "Bob')).toEqual(['Ann', 'Bob']);
+    expect(namesBeside(200_000, '",'.repeat(200_000))).toBeNull();
   });
 });

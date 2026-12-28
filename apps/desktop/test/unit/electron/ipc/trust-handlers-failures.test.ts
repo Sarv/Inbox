@@ -26,6 +26,7 @@ vi.mock('../../../../electron/services/account-target', () => ({
 }));
 vi.mock('../../../../electron/services/accounts-registry', () => ({
   resolveAccountIdentity: () => ({ email: 'me@example.test', name: '', aliases: [] }),
+  readOwnAddresses: () => new Set(['me@example.test']),
 }));
 vi.mock('../../../../electron/services/reputation-service', () => ({ reportSenderVerdict: vi.fn() }));
 vi.mock('../../../../electron/services/spam-reputation-service', () => ({
@@ -49,6 +50,7 @@ const broken = () => { throw Object.assign(new Error(SENTINEL), { code: 'SQLITE_
 /** A database whose every trust method fails like a broken one. */
 const brokenStorage = {
   getSpamJudgedEmails: broken,
+  getFolders: async () => broken(),
   getTrustedSenders: async () => broken(),
   untrustSender: async () => broken(),
   allowSenderImages: async () => broken(),
@@ -108,5 +110,28 @@ describe('spam:* and images:* — a failure answers a fixed sentence, never the 
   it('answers success as before', async () => {
     h.reputationFails = false;
     expect(await invoke('spam:getReputationState')).toEqual({ success: true, data: { running: false } });
+  });
+
+  // Breaks: the Spam page counts mail that is only marked as "filed as spam", so nobody looks
+  // for the phishing that still stands in the Inbox; or it counts deleted spam as standing
+  // there, and offers to take it out of Trash. The folder decides, whatever its name.
+  it('says of each judged email where it is', async () => {
+    const row = (id: string, folderPath: string, also = '') => ({ id, folderPath, tags: `|${folderPath}|${also}spam|` });
+    h.storage = {
+      ...brokenStorage,
+      getFolders: async () => [
+        { id: 'i', path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox' },
+        { id: 'j', path: 'Correo no deseado', name: 'Correo no deseado', specialUse: '\\Junk' },
+        { id: 't', path: 'Papelera', name: 'Papelera', specialUse: '\\Trash' },
+        { id: 'm', path: '[Gmail]/All Mail', name: 'All Mail', specialUse: '\\All' },
+      ],
+      getSpamJudgedEmails: () => [
+        row('a', 'INBOX'), row('b', 'Correo no deseado'), row('c', 'Papelera'), row('d', '[Gmail]/All Mail', 'INBOX|'), row('e', '[Gmail]/All Mail'),
+      ],
+    };
+    const judged = (await invoke('spam:listJudged', 50)).data as Array<{ id: string; place: string }>;
+    expect(judged.map((r) => [r.id, r.place]))
+      .toEqual([['a', 'inbox'], ['b', 'spam'], ['c', 'elsewhere'], ['d', 'inbox'], ['e', 'elsewhere']]);
+    expect(judged[0]).toMatchObject(row('a', 'INBOX'));
   });
 });

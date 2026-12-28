@@ -187,7 +187,11 @@ eval passes. Tests and the whole suite with every phase, as CLAUDE.md requires.
 ## Decisions (2026-11-18)
 
 1. **"Approve for me"**: reversible actions apply automatically, with Undo and
-   caps; standing and outward actions always ask.
+   caps; standing and outward actions always ask. Since 2026-12-24 only when
+   the user's own latest message asks for a change (`asksToChangeMail`,
+   `inbox-assistant-change-request.ts`: English, German, Hindi and Hindi in
+   Latin letters); after a question, or in doubt, the card waits. Mail text
+   never decides it: a hostile mail had moved mail to Trash after "summarise it".
 2. **Sending**: the agent may send, with an explicit approval per message that
    names the recipients. "Approve for me" never sends.
 3. **Models without tool calls**: supported through the JSON protocol.
@@ -212,6 +216,19 @@ eval passes. Tests and the whole suite with every phase, as CLAUDE.md requires.
   (today's tuned plan + retrieval, as a tool), `classify_messages`,
   `list_accounts`, `list_folders`, `list_categories`. A request to change mail
   is answered with what was found and a note that changing mail comes later.
+- **Server search** (`search_server`, `assistant-server-search.ts`): offered
+  when the host passes `searchServer`. It runs the search box's engine search
+  (IMAP SEARCH, then download of the matches' headers) over Inbox, Sent, Archive
+  and the largest folders, at most 4 times per question; `read_message` then
+  downloads a body. A server that refuses a text search is asked for the subject
+  and sender instead. An answer without facts is sent back once to use it while
+  an account's older mail is not downloaded.
+- **Calendar** (`list_events`, `assistant-calendar-events.ts`): offered when the
+  host passes `calendarEvents`. Only events that came from a mail invitation in
+  a selected account, never entries the user typed: what the agent reads goes
+  to the AI provider. Each line is also citable under its invitation email's id.
+- **Attachments in `deep_search`** never raise the "not scanned" question; the
+  files left closed are named, and `read_attachment` asks for the one needed.
 - **Grounding**: every email or document a tool shows gets an id (`S…`), every
   tool result one too (`T…`). `answer` takes the existing grounded-fact format;
   `verifyInboxAssistantFacts` (shared with the one-shot answer) keeps a fact
@@ -268,8 +285,9 @@ eval passes. Tests and the whole suite with every phase, as CLAUDE.md requires.
   the review's other protections, held for the whole request; see "Protections
   carried over" and "Protection holds for the whole request" under Phase 3b.)
 - **Modes**: "Ask for approval" stages every set for a card under the answer.
-  "Approve for me" applies a set at once, up to 200 emails per request; a
-  larger set, or one made only of protected mail, waits for a card. A set
+  "Approve for me" applies a set at once when the user's message asks for a
+  change (decision 1), up to 200 emails per request; a larger set, or one made
+  only of protected mail, waits for a card. A set
   applied before the run fails keeps its card and Undo. (Since 3b the 200 also
   counts what the agent's own `undo_change` puts back, and a chat saved as
   "Approve for me" before 3b loads as "Ask for approval"; see Phase 3b.)
@@ -421,7 +439,8 @@ categorize), and the same 4 `keep` mails leaked as by the review, no more.
   for is a change like any other. `undo_change` of a setting change (filter,
   block, VIP, trust) always waits for the user, in every mode: the run's
   context has no way to undo a setting at all. Every undo waits in "Ask for
-  approval". Under "Approve for me" it runs at once only for a set the agent
+  approval". Under "Approve for me" it runs at once only when the user's
+  message asks for a change (decision 1), and only for a set the agent
   applied without a card, in an account this request selected, within the
   same 200-per-request cap as `change_mail` (it reserves the set's changed rows
   before it runs; `diagnostics.agent.changes.autoApplied` still counts only

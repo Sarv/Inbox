@@ -9,7 +9,7 @@
 // after its rebuild commits, so an interrupted drain simply resumes from what's
 // left.
 
-import { createLogger } from '@sarvinbox/core';
+import { createLogger, errorDiagnostic } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 
 
@@ -22,8 +22,24 @@ const logger = createLogger('read-model-maintainer');
  *  whole read-model on next launch (a full re-seed of the dirty queue). History:
  *  1 = initial · 2 = |deleted| no longer suppresses flag state (parity fix)
  *  · 3 = thread_folders.has_unread is folder-local, so Trash/Junk/Spam badges
- *  are no longer structurally stuck at 0. */
-const ROLLUP_VERSION = '3';
+ *  are no longer structurally stuck at 0 · 4 = thread_folders' date and score,
+ *  which order every list, are the conversation's and not the folder's · 5 = a
+ *  snoozed copy lists nowhere, the account's own Trash and Spam count as such,
+ *  a trashed reply does not date its conversation, and a conversation with no
+ *  mail left has no row. */
+const ROLLUP_VERSION = '5';
+/**
+ * The versions whose rows are good enough to read while they are corrected in
+ * place, one conversation after the other ({@link ReadModelMaintainer.correctionStep}).
+ * A full re-derive would send every list to the slow grouped queries for the
+ * whole of it, and queueing every thread would put the mail that arrives
+ * meanwhile behind the whole mailbox.
+ */
+const CORRECTABLE_VERSIONS: ReadonlySet<string | null> = new Set(['3', '4']);
+/** How far the correction got: the last conversation id done. Kept, so a quit resumes it. */
+const CORRECTION_CURSOR = 'corrected_to_v5';
+/** Conversations claimed at a time by the correction; the budget decides how many of them a step rebuilds. */
+const CORRECTION_CHUNK = 50;
 
 /** Dirty rows CLAIMED per transaction — an upper bound on how many ids a single
  *  chunk may look at, not a promise about how many it rebuilds. */
@@ -61,6 +77,8 @@ export class ReadModelMaintainer {
   private startupRefreshDue = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private stopped = true;
+  /** Stored rows are still those of an older version ({@link correctionStep}). */
+  private correcting = false;
 
   /**
    * @param getDb     the live database, or null while it is closed/reopening.
@@ -90,6 +108,7 @@ export class ReadModelMaintainer {
       if (this.stopped) return;
       this.seedBackfillIfNeeded();
       this.pump();
+      this.correctInSteps();
     });
   }
 
@@ -159,10 +178,15 @@ export class ReadModelMaintainer {
       // Re-seed when the derivation version changed (existing rows are stale) OR
       // the first backfill hasn't finished. A bumped ROLLUP_VERSION forces a full
       // re-derive even if a prior run marked status='complete'.
-      const upToDate = this.getState(db, 'rollup_version') === ROLLUP_VERSION;
-      if (upToDate && this.getState(db, 'status') === 'complete') return;
+      const version = this.getState(db, 'rollup_version');
+      const complete = this.getState(db, 'status') === 'complete';
+      if (version === ROLLUP_VERSION && complete) return;
+      if (CORRECTABLE_VERSIONS.has(version) && complete) {
+        this.correcting = true;
+        return;
+      }
       withImmediateTxn(db, () => {
-        db.prepare('INSERT OR IGNORE INTO read_model_dirty(thread_id) SELECT DISTINCT thread_id FROM emails').run();
+        db.prepare('INSERT OR IGNORE INTO read_model_dirty(thread_id) SELECT thread_id FROM emails UNION SELECT id FROM threads').run();
         const total = (db.prepare('SELECT COUNT(*) c FROM read_model_dirty').get() as { c: number }).c;
         this.setState(db, 'status', 'running');
         this.setState(db, 'threads_total', String(total));
@@ -173,6 +197,54 @@ export class ReadModelMaintainer {
     } catch (error) {
       logger.error('Read-model backfill seed failed:', error);
     }
+  }
+
+  /** Correct the stored rows a frame at a time, yielding in between. A step
+   *  that fails ends it for this run; the cursor resumes it at the next start. */
+  private correctInSteps(): void {
+    if (this.stopped || !this.correcting) return;
+    try {
+      if (!this.correctionStep(DRAIN_BUDGET_MS)) return;
+    } catch (error) {
+      logger.error('Read-model correction failed:', errorDiagnostic(error));
+      return;
+    }
+    setImmediate(() => this.correctInSteps());
+  }
+
+  /**
+   * Rebuild the next stored conversations of an older version, for at most
+   * `budgetMs` (at least one). Walks `threads`, not the mail: a conversation
+   * whose last mail is gone still has its row, and it has to go too. Returns
+   * whether there is more to do; the version is only recorded once every
+   * conversation was visited, and then the counts beside the folders are taken
+   * again, because a rebuilt row may have left one of them.
+   */
+  private correctionStep(budgetMs: number): boolean {
+    const db = this.getDb();
+    if (!db) return false;
+    const deadline = Date.now() + budgetMs;
+    const next = prepared(db, 'SELECT id FROM threads WHERE id > ? ORDER BY id LIMIT ?');
+    const ctx = buildRollupContext(db);
+    do {
+      const after = this.getState(db, CORRECTION_CURSOR) ?? '';
+      const ids = (next.all(after, CORRECTION_CHUNK) as { id: string }[]).map((row) => row.id);
+      if (ids.length === 0) {
+        withImmediateTxn(db, () => {
+          // 'reorder_after' is what an unfinished correction to version 4 left.
+          db.prepare("DELETE FROM read_model_state WHERE key IN (?, 'reorder_after')").run(CORRECTION_CURSOR);
+          this.setState(db, 'rollup_version', ROLLUP_VERSION);
+        });
+        this.correcting = false;
+        this.notifyDrained(1);
+        return false;
+      }
+      withImmediateTxn(db, () => {
+        const done = rebuildThreads(db, ids, ctx, Math.max(0, deadline - Date.now()));
+        this.setState(db, CORRECTION_CURSOR, ids[done - 1]);
+      });
+    } while (Date.now() < deadline);
+    return true;
   }
 
   /** Drain the queue in chunks, yielding between chunks. Guarded against
@@ -242,6 +314,7 @@ export class ReadModelMaintainer {
   backfillNow(): void {
     this.seedBackfillIfNeeded();
     this.flushNow();
+    if (this.correcting) this.correctionStep(Number.POSITIVE_INFINITY);
   }
 
   /** Drain the entire queue synchronously. For shutdown / tests. */

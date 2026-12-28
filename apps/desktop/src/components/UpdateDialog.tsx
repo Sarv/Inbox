@@ -76,12 +76,12 @@ export function UpdateDialog() {
       case 'install': {
         setInstalling(true);
         const started = await install();
-        if (!started) {
-          // The only way here is a race: the staged update went away between
-          // the button rendering and the press. Re-enable rather than hanging
-          // on a spinner that will never resolve.
+        if (started !== true) {
+          // Re-enable rather than hanging on a spinner that will never
+          // resolve. Unless the user chose to stay, this is a race: the staged
+          // update went away between the button rendering and the press.
           setInstalling(false);
-          setActionError('That update is no longer ready. Try checking again.');
+          if (!started) setActionError('That update is no longer ready. Try checking again.');
         }
         return;
       }

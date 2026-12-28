@@ -88,6 +88,18 @@ describe('saveDraftToIMAP — drafts:saved', () => {
     expect(eventsNamed('drafts:saved')).toEqual([{ messageId: res.messageId, threadId: 't-1' }]);
   });
 
+  // Breaks: during a slow upload the window cannot tell that the new row is the message
+  // being written in it, and a click on the row takes back what was typed since.
+  it('names the composer whose message it is, before the upload', async () => {
+    vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
+      storage: storageOver(draftsDb()),
+      syncEngine: { isConnected: () => false },
+    } as never);
+    registerDraftHandlers();
+    const res = await h.handlers.get('drafts:save')!({}, { to: 'a@x.com', subject: 's', body: 'hi', threadId: 't-2', composeId: 'compose-7' }) as { messageId: string };
+    expect(eventsNamed('drafts:saved')).toEqual([{ messageId: res.messageId, threadId: 't-2', composeId: 'compose-7' }]);
+  });
+
   // Breaks: an event for a row that was never written makes the list reload
   // into a state that still lacks the draft — or, worse, signals success.
   it('does not announce when the local write fails', async () => {

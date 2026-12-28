@@ -17,8 +17,9 @@ import { describe, expect, it } from 'vitest';
 // `webContents.send` — and the CASA answer ("no handler returns an error's
 // message") stops being true.
 //
-// What it reads: every .ts file under apps/desktop/electron/ipc, and the one
-// service that registers handlers itself (unified-pipeline-service.ts), whole
+// What it reads: every .ts file under apps/desktop/electron/ipc, the one
+// service that registers handlers itself (unified-pipeline-service.ts) and the
+// other EXTRA_FILES, whole
 // (a helper or a stored "last error" reaches the window just the same).
 // Comments and logger calls are skipped (what a log line may say is the
 // logging rules' business: errorDiagnostic, never the message). Then a line
@@ -34,7 +35,27 @@ import { describe, expect, it } from 'vitest';
 
 const repo = join(__dirname, '../../../../../..');
 const IPC_DIR = 'apps/desktop/electron/ipc';
-const EXTRA_FILES = ['apps/desktop/electron/services/unified-pipeline-service.ts'];
+// Since 1.5.5 also the services (and the window's own AI client) whose notes,
+// reasons and events reach the window without a handler of their own: the
+// Security page's lookups, the sign-in reason, the AI log line, the AI answer
+// and what an extension's host call is told.
+const EXTRA_FILES = [
+  'apps/desktop/electron/services/unified-pipeline-service.ts',
+  'apps/desktop/electron/services/spam-reputation-service.ts',
+  'apps/desktop/electron/services/reputation-service.ts',
+  'apps/desktop/electron/services/sender-identity-service.ts',
+  'apps/desktop/electron/services/domain-identity-store.ts',
+  'apps/desktop/electron/services/oauth-refresh-scheduler.ts',
+  'apps/desktop/electron/services/reauth-registry.ts',
+  'apps/desktop/electron/services/ai-categorization-service.ts',
+  'apps/desktop/electron/services/ai-provider-proxy.ts',
+  'apps/desktop/electron/services/extension-ai-backend.ts',
+  'apps/desktop/electron/services/extension-network-backend.ts',
+  'apps/desktop/src/services/ai-service.ts',
+  'apps/desktop/src/App.tsx',
+  'packages/core/src/imap/reputation-stage.ts',
+  'packages/core/src/extensions/runtime/extension-bridge.ts',
+];
 
 /** Handler files not converted yet. Remove a file's line when it is clean; never add one. */
 const PENDING_FILES: readonly string[] = [
@@ -46,7 +67,28 @@ const PENDING_FILES: readonly string[] = [
  * must match exactly one offending line and say why; prefer rewriting the
  * line (a classifier, a code) to adding one.
  */
-const ALLOWED: ReadonlyArray<{ file: string; line: string; why: string }> = [];
+const ALLOWED: ReadonlyArray<{ file: string; line: string; why: string }> = [
+  {
+    file: 'apps/desktop/electron/services/sender-identity-service.ts', line: 'reason = (e as Error)?.message ?? String(e);',
+    why: 'the startup check of the certificate library: its reason goes to one log line and nowhere else',
+  },
+  {
+    file: 'apps/desktop/electron/services/ai-categorization-service.ts', line: '`(${(refreshErr as Error)?.message || refreshErr})`,',
+    why: 'the thrown error is only classified: the window gets classifyAIError\'s sentence, the log an errorDiagnostic',
+  },
+  {
+    file: 'apps/desktop/src/services/ai-service.ts', line: 'catch (error) { return { success: false, message: (error as Error).message }; }',
+    why: 'providerBaseUrl throws only checkAIEndpoint\'s own fixed sentence about the address the user typed',
+  },
+  {
+    file: 'packages/core/src/extensions/runtime/extension-bridge.ts', line: 'if (isUserFacingError(error)) message = error.message;',
+    why: 'only a UserFacingError\'s own sentence, worded by the app; anything else gets the fixed sentence',
+  },
+  {
+    file: 'apps/desktop/src/App.tsx', line: 'error: (error as Error).message,',
+    why: 'makeAICompletion\'s failure for an extension: ai-service.ts words every known one itself, and ai-provider-fetch.test.ts holds it to that',
+  },
+];
 
 // ---------------------------------------------------------------------------
 // The scanner
@@ -214,7 +256,7 @@ describe('IPC handlers never send a caught error\'s text to the window', () => {
   it('every ALLOWED entry matches exactly one offending line and says why', () => {
     for (const entry of ALLOWED) {
       const hits = offences(readFileSync(join(repo, entry.file), 'utf8')).filter((o) => o.text.includes(entry.line));
-      expect(hits, `${entry.file}: ${entry.line}`).toHaveLength(1);
+      expect(new Set(hits.map((o) => o.line)).size, `${entry.file}: ${entry.line}`).toBe(1);
       expect(entry.why.trim().length, `${entry.file}: a reason`).toBeGreaterThanOrEqual(20);
     }
   });

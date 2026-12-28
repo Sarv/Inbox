@@ -602,3 +602,146 @@ describe('attachments whose contents are not their type', () => {
     expect(mounted.find('[role="alert"]')?.textContent).toBe('The attachment could not be opened. Try again.');
   });
 });
+
+describe('paging through the files of a message in the viewer', () => {
+  const REASON = 'Download blocked: this attachment is unavailable. Reopen this email and try again.';
+  const files = ['first.pdf', 'second.pdf', 'third.pdf'];
+  const rows = (mounted: ReturnType<typeof render>) => mounted.all('.attachment-transfer').map((row) => row.getAttribute('aria-label'));
+  const press = (key: string, target: EventTarget = document.body) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    act(() => { target.dispatchEvent(event); });
+    return event;
+  };
+  const openFirst = async () => {
+    const mounted = render(screen(<Mail filenames={files} />));
+    fire(mounted.byLabel('Open first.pdf'), 'click');
+    await settle();
+    return mounted;
+  };
+
+  // Breaks: the viewer closes at a file that is refused, so the files are gone and the next
+  // arrow key opens another mail and marks it read.
+  it.each([
+    ['blocked', { success: false, error: REASON }, REASON],
+    ['not its type', { success: false, error: ATTACHMENT_CONTENT_MISMATCH_MESSAGE, code: 'ATTACHMENT_CONTENT_MISMATCH' }, ATTACHMENT_CONTENT_MISMATCH_MESSAGE],
+    ['cancelled in the scan warning', { success: false, error: 'Download cancelled.', code: 'CANCELLED' }, 'This attachment has not been opened.'],
+  ])('stays open at a file that is %s, says why, and goes on to the next', async (_name, refusal, text) => {
+    const mounted = await openFirst();
+    prepareAttachmentPreview.mockResolvedValueOnce(refusal);
+    expect(press('ArrowRight').defaultPrevented).toBe(true);
+    await settle();
+    expect(mounted.byLabel('Attachment: second.pdf')?.textContent).toContain(text);
+    expect(mounted.find('iframe')).toBeNull();
+    // Shown, not asked for a second time.
+    expect(prepareAttachmentPreview).toHaveBeenCalledTimes(2);
+
+    fire(mounted.byLabel('Next attachment'), 'click');
+    await settle();
+    expect(mounted.byLabel('Attachment: third.pdf')).not.toBeNull();
+    expect(mounted.find('iframe')?.getAttribute('src')).toContain(previewUrl('third.pdf'));
+  });
+
+  // Breaks: "Retry preview" on a refused file does nothing, or a second refusal closes the viewer.
+  it('asks again for a refused file on Retry preview, also after minimizing', async () => {
+    const mounted = await openFirst();
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: REASON }).mockResolvedValueOnce({ success: false, error: REASON });
+    press('ArrowRight');
+    await settle();
+    fire(openButton('Retry preview'), 'click');
+    await settle();
+    expect(mounted.byLabel('Attachment: second.pdf')?.textContent).toContain(REASON);
+    fire(mounted.byLabel('Minimize attachment viewer'), 'click');
+    expect(mounted.find('[role="dialog"]')).toBeNull();
+    fire(mounted.byLabel('Open second.pdf'), 'click');
+    await settle();
+    expect(prepareAttachmentPreview).toHaveBeenCalledTimes(4);
+    expect(mounted.find('iframe')?.getAttribute('src')).toContain(previewUrl('second.pdf'));
+  });
+
+  // Breaks: pressing an arrow twice while a file is still being scanned opens another mail.
+  it('keeps the arrow keys and Escape while the next file is prepared, but not from a text field', async () => {
+    const second = deferred<HostResult>();
+    const third = deferred<HostResult>();
+    const mounted = await openFirst();
+    prepareAttachmentPreview.mockReturnValueOnce(second.promise).mockReturnValueOnce(third.promise);
+    press('ArrowRight');
+    expect(mounted.find('[role="dialog"]')).toBeNull();
+    expect(press('ArrowRight', mounted.byLabel('Mail search')!).defaultPrevented).toBe(false);
+    expect(press('ArrowRight').defaultPrevented).toBe(true);
+    expect(prepareAttachmentPreview).toHaveBeenLastCalledWith('email-1', 'third.pdf', 'account-1', expect.any(String));
+    // Escape: do not open it any more. After that the keys are the mail's again.
+    expect(press('Escape').defaultPrevented).toBe(true);
+    await resolve(third, { success: true, url: previewUrl('third.pdf') });
+    expect(mounted.find('[role="dialog"]')).toBeNull();
+    expect(releaseAttachmentPreview).toHaveBeenCalledWith(previewUrl('third.pdf'));
+    expect(press('ArrowRight').defaultPrevented).toBe(false);
+  });
+
+  // Breaks: the keys of the mail stay taken after the reader chose to go on reading.
+  it('gives the keys back when the preparing file is minimized, or was opened from the mail', async () => {
+    const pending = deferred<HostResult>();
+    const mounted = await openFirst();
+    prepareAttachmentPreview.mockReturnValue(pending.promise);
+    press('ArrowRight');
+    fire(mounted.byLabel('Minimize attachment transfers'), 'click');
+    expect(press('ArrowRight').defaultPrevented).toBe(false);
+    fire(mounted.byLabel('Open third.pdf'), 'click');
+    expect(press('ArrowRight').defaultPrevented).toBe(false);
+  });
+
+  // Breaks: a panel "Ready to preview" with a row for every file seen lies over the mail and takes
+  // its clicks, for as long as nobody dismisses the rows one by one.
+  it('leaves no row behind for the files seen before, nor any after closing', async () => {
+    const mounted = await openFirst();
+    press('ArrowRight');
+    await settle();
+    expect(rows(mounted)).toEqual(['second.pdf']);
+    prepareAttachmentPreview.mockResolvedValueOnce({ success: false, error: REASON });
+    press('ArrowRight');
+    await settle();
+    expect(rows(mounted)).toEqual(['third.pdf']);
+    press('Escape');
+    expect(mounted.find('[role="dialog"]')).toBeNull();
+    expect(mounted.byLabel('Attachment transfers')).toBeNull();
+  });
+
+  // THE regression (R-21): with a .zip or a .docx as the last file, closing the viewer brought back
+  // the panel of the file seen before it: "first.pdf, Ready to preview", over the mail.
+  it.each(['second.zip', 'second.docx'])('leaves no row behind when the last file seen is %s, which has no preview', async (last) => {
+    const mounted = render(screen(<Mail filenames={['first.pdf', last]} />));
+    fire(mounted.byLabel('Open first.pdf'), 'click');
+    await settle();
+    press('ArrowRight');
+    await settle();
+    expect(mounted.byLabel(`Attachment: ${last}`)).not.toBeNull();
+    press('Escape');
+    expect(mounted.find('[role="dialog"]')).toBeNull();
+    expect(mounted.byLabel('Attachment transfers')).toBeNull();
+  });
+
+  // Breaks: a file paged past before it was ready reports "cancelled" over the mail, after the viewer was closed.
+  it('says nothing afterwards of a file that was paged past while it was prepared', async () => {
+    const second = deferred<HostResult>();
+    const mounted = render(screen(<Mail filenames={['first.pdf', 'second.pdf', 'third.zip']} />));
+    fire(mounted.byLabel('Open first.pdf'), 'click');
+    await settle();
+    prepareAttachmentPreview.mockReturnValueOnce(second.promise);
+    press('ArrowRight');
+    press('ArrowRight');
+    await settle();
+    press('Escape');
+    await resolve(second, { success: false, error: 'Download cancelled.', code: 'CANCELLED' });
+    expect(mounted.byLabel('Attachment transfers')).toBeNull();
+  });
+
+  // Breaks: a saved file's row (where it went, Show in folder) disappears because a file was looked at.
+  it('keeps the rows of saved files', async () => {
+    const mounted = render(screen(<Mail filenames={files} />));
+    fire(mounted.byLabel('Save a copy of third.pdf'), 'click');
+    await settle();
+    fire(mounted.byLabel('Open first.pdf'), 'click');
+    await settle();
+    fire(mounted.byLabel('Close attachment viewer'), 'click');
+    expect(rows(mounted)).toEqual(['third.pdf']);
+  });
+});

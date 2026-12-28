@@ -9,16 +9,23 @@ import {
   conversationMembers,
   conversationSenders,
   conversationStarTargetIds,
+  deletedOrJunkPaths,
   draftFolderPathsOf,
   firstConversationMember,
   hasLiveUserDraftAmong,
   hasNewerMember,
+  isDeletedOrJunkCopy,
   isDraftRow,
   isExcludedFolderCopy,
   isLiveDraft,
   isReadableDate,
+  isReceivedCopy,
   isSentCopy,
+  isSnoozedCopy,
   latestConversationMember,
+  listDateOf,
+  LISTING_EXCLUDED_FOLDERS,
+  listingExcludedPaths,
   sentFolderPathsOf,
   type ConversationFolders,
 } from '../../../src/utils/conversation-membership';
@@ -30,7 +37,7 @@ import {
 // sent message, a deleted draft reappearing, real mail vanishing from its
 // thread, or main and the renderer picking different "first emails".
 
-type Row = { id: string; date: number | null; tags: string; messageId?: string | null };
+type Row = { id: string; date: number | null; tags: string; messageId?: string | null; inReplyTo?: string; references?: string; uid?: number };
 const row = (id: string, tags: string, date: number | null = 100, messageId: string | null = `<${id}@x>`): Row =>
   ({ id, tags: `|${tags}|`, date, messageId });
 
@@ -163,6 +170,16 @@ describe('isDraftRow / isLiveDraft / isExcludedFolderCopy — the truth table', 
     expect(isSentCopy(null)).toBe(false);
     expect(isSentCopy(null, ROLES)).toBe(false);
   });
+
+  // Breaks: a mail somebody sent to themselves is only "sent": it never comes
+  // back unread from a snooze, and its conversation counts as asleep.
+  it('tells received mail from the user\'s own, wherever the account keeps it', () => {
+    expect(isReceivedCopy('|INBOX|', ROLES)).toBe(true);
+    expect(isReceivedCopy('|Clients|', ROLES)).toBe(true);
+    expect(isReceivedCopy('|Sent|')).toBe(false);
+    expect(isReceivedCopy('|INBOX.Sent|', ROLES)).toBe(false);
+    expect(isReceivedCopy('|INBOX.Sent|INBOX|', ROLES)).toBe(true);
+  });
 });
 
 describe('conversationMembers', () => {
@@ -214,6 +231,32 @@ describe('compareConversationOrder — one total order', () => {
     const rows = [row('b', 'INBOX', 100), row('a', 'INBOX', 100), row('c', 'INBOX', 50)];
     expect([...rows].sort(compareConversationOrder).map((r) => r.id)).toEqual(['c', 'a', 'b']);
     expect(compareConversationOrder(rows[0], rows[0])).toBe(0);
+  });
+
+  // THE regression: a mail and its reply fetched together have the same second,
+  // and in four of ten pairs the conversation opened with the reply on top.
+  it('puts a reply after the mail it answers when both came in the same second', () => {
+    const at = (id: string, over: Partial<Row>) => ({ ...row(id, 'INBOX', 100), ...over });
+    const rows = [
+      at('a-third', { inReplyTo: '<2@x>', references: '<1@x> <2@x>', uid: 7 }),
+      at('b-second', { inReplyTo: '<1@x>', references: '', uid: 9 }), // some senders leave References out
+      at('c-first', { uid: 8 }),
+    ];
+    for (const order of [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]]) {
+      expect(order.map((i) => rows[i]).sort(compareConversationOrder).map((r) => r.id)).toEqual(['c-first', 'b-second', 'a-third']);
+    }
+    expect(latestConversationMember(rows)?.id).toBe('a-third');
+    expect(hasNewerMember(rows, rows[2])).toBe(true);
+    expect(hasNewerMember(rows, rows[0])).toBe(false);
+  });
+
+  // Breaks: two mails of one second change places from one opening to the next.
+  it('then goes by the order of arrival, and a row without a server number comes last', () => {
+    const rows = [
+      { ...row('a', 'INBOX', 100), uid: 12 }, { ...row('b', 'INBOX', 100), uid: 11 },
+      { ...row('c', 'INBOX', 100), uid: null }, { ...row('d', 'INBOX', 100), uid: 0 },
+    ];
+    expect([...rows].reverse().sort(compareConversationOrder).map((r) => r.id)).toEqual(['b', 'a', 'c', 'd']);
   });
 
   // Breaks: a row with no Date header poses as the thread's first email and
@@ -455,5 +498,67 @@ describe('conversationSenders — the one distinct-sender answer', () => {
       { fromAddress: 'q@x.test', fromName: 'Later Name' },
     ])).toEqual([{ address: 'q@x.test', name: 'Quinn' }]);
     expect(conversationSenders([])).toEqual([]);
+  });
+});
+
+describe('the folders that hide mail, by what they are and not by their name', () => {
+  const roles = (...folders: Array<{ path: string; name?: string; specialUse?: string | null }>) => conversationFoldersOf(folders);
+
+  // Breaks: on an account whose server says "Papierkorb" is the Trash, deleted
+  // mail stays in the Inbox, in its numbers and in search.
+  it('takes the ones the server names, whatever they are called', () => {
+    const german = roles({ path: 'Papierkorb', specialUse: '\\Trash' }, { path: 'Werbung', specialUse: '\\Junk' }, { path: 'Entwürfe', specialUse: '\\Drafts' }, { path: 'Gesendet', specialUse: '\\Sent' });
+    expect(deletedOrJunkPaths(german)).toEqual([...CONVERSATION_EXCLUDED_FOLDERS, 'Papierkorb', 'Werbung']);
+    // Not Sent: mail the user sent to himself is in INBOX as well.
+    expect(listingExcludedPaths(german)).toEqual([...LISTING_EXCLUDED_FOLDERS, 'Papierkorb', 'Werbung', 'Entwürfe']);
+    expect(isDeletedOrJunkCopy('|INBOX|Papierkorb|', german)).toBe(true);
+    expect(isDeletedOrJunkCopy('|INBOX|Entwürfe|', german)).toBe(false);
+    expect(isDeletedOrJunkCopy('|INBOX|Trash|', german)).toBe(true);
+    expect(isDeletedOrJunkCopy(null, german)).toBe(false);
+    // The same account asked again gets the list that was made for it.
+    expect(deletedOrJunkPaths(german)).toBe(deletedOrJunkPaths(german));
+  });
+
+  // Breaks: a server that names no roles shows its deleted mail in the Inbox.
+  it.each([['Deleted Items'], ['INBOX/Trash'], ['[Gmail]/Bin'], ['[Google Mail]/Trash']])('knows "%s" by its name when the server says nothing', (path) => {
+    expect(isDeletedOrJunkCopy(`|INBOX|${path}|`, roles({ path }))).toBe(true);
+  });
+  it('knows the name of a folder whose path is joined with dots', () => {
+    expect(isDeletedOrJunkCopy('|INBOX|INBOX.Trash|', roles({ path: 'INBOX.Trash', name: 'Trash' }))).toBe(true);
+  });
+
+  // Breaks: a user's own "Clients/Deleted" or "Projects/Spam" folder hides mail
+  // from every list. When it is not clear what a folder is, its mail is shown.
+  it('leaves a folder of the user alone', () => {
+    for (const path of ['Clients/Deleted', 'Projects/Spam', 'Trash talk']) expect(deletedOrJunkPaths(roles({ path })), path).toBe(CONVERSATION_EXCLUDED_FOLDERS);
+    // The server names its Trash, so a folder that only sounds like one is not it.
+    const named = roles({ path: 'Papierkorb', specialUse: '\\Trash' }, { path: 'INBOX/Trash' }, { path: 'a\0Trash', specialUse: '\\Trash' }, { path: '', specialUse: '\\Trash' });
+    expect(deletedOrJunkPaths(named)).toEqual([...CONVERSATION_EXCLUDED_FOLDERS, 'Papierkorb']);
+  });
+
+  it('has the standard names when the folders are not known', () => {
+    expect(deletedOrJunkPaths()).toBe(CONVERSATION_EXCLUDED_FOLDERS);
+    expect(listingExcludedPaths(null)).toBe(LISTING_EXCLUDED_FOLDERS);
+    expect(deletedOrJunkPaths({ draftPaths: [], sentPaths: [] })).toBe(CONVERSATION_EXCLUDED_FOLDERS);
+  });
+});
+
+describe('snoozed mail', () => {
+  // Breaks: a label somebody called "snoozed" hides its mail for ever, or mail
+  // that came back is still hidden.
+  it('is mail with the mark and a time', () => {
+    expect(isSnoozedCopy({ tags: '|INBOX|snoozed|', snoozeUntil: 1 })).toBe(true);
+    expect(isSnoozedCopy({ tags: '|INBOX|snoozed|', snoozeUntil: null })).toBe(false);
+    expect(isSnoozedCopy({ tags: '|INBOX|was_snoozed|', snoozeUntil: 1 })).toBe(false);
+    expect(isSnoozedCopy({ tags: null, snoozeUntil: 1 })).toBe(false);
+  });
+
+  // Breaks: mail that comes back today stands weeks down, at its old date; or a
+  // reply that is newer than the return moves down.
+  it('is listed at the time it came back, unless it is newer', () => {
+    expect(listDateOf({ date: 100, returnedAt: 500 })).toBe(500);
+    expect(listDateOf({ date: 900, returnedAt: 500 })).toBe(900);
+    expect(listDateOf({ date: 100 })).toBe(100);
+    expect(listDateOf({ date: 100, returnedAt: null })).toBe(100);
   });
 });

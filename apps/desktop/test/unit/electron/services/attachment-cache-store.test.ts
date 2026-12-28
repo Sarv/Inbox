@@ -57,6 +57,7 @@ vi.mock('@sarvinbox/core', async (importOriginal) => ({
   createLogger: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }),
 }));
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import {
   accountAttachmentDir,
   AttachmentError,
@@ -74,6 +75,9 @@ import {
   seedAttachmentCache,
   storeCachedAttachment,
 } from '../../../../electron/services/attachment-cache';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(800) });
 
 const TMP = mkdtempSync(join(tmpdir(), 'attachment-store-'));
 afterAll(() => rmSync(TMP, { recursive: true, force: true }));
@@ -593,6 +597,15 @@ describe('cleanupOrphanedAttachmentStores', () => {
 
     expect(await readEntry('acct-a', 'email-1', 'a.pdf')).toBe('A');
     expect(await readEntry('acct-b', 'email-1', 'b.pdf')).toBe('B');
+  });
+
+  // Breaks: an account the restored list has lost loses the files of its unsynced drafts.
+  it('keeps the folders it is told to, whoever they belong to', async () => {
+    await seed('acct-lost', 'email-1', 'l.pdf', 'L');
+    await seed('acct-gone', 'email-1', 'g.pdf', 'G');
+    const keepFolders = [accountAttachmentDir('acct-lost').split(/[\\/]/).at(-1)!];
+    await expect(cleanupOrphanedAttachmentStores(['acct-a'], { staleAfterMs: 0, keepFolders })).resolves.toBe(1);
+    expect(await readEntry('acct-lost', 'email-1', 'l.pdf')).toBe('L');
   });
 
   // Breaks: the startup sweep races an account added moments ago in another

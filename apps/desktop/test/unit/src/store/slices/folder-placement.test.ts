@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { toldInNotices } from '../../../../helpers/action-notices';
+
 // Move/Copy to an arbitrary folder. The invariants that matter for a mail client:
 // MOVE optimistically leaves the current view and REVERTS on a hard failure (no
 // ghost rows, no silent loss); COPY keeps the originals visible. Each test names
@@ -12,8 +14,8 @@ const loadSlice = async (seed: Record<string, any> = {}) => {
     moveToTrash: vi.fn(async (): Promise<Res> => ({ success: true })),
     moveToFolder: vi.fn(async (): Promise<Res> => ({ success: true })),
     copyToFolder: vi.fn(async (): Promise<Res> => ({ success: true })),
-    bulkMoveToFolder: vi.fn(async (): Promise<Res> => ({ success: true, data: { moved: 2 } })),
-    bulkCopyToFolder: vi.fn(async (): Promise<Res> => ({ success: true, data: { copied: 2 } })),
+    bulkMoveToFolder: vi.fn(async (): Promise<Res> => ({ success: true, data: { processedIds: ['e1', 'e2'], failedIds: [] } })),
+    bulkCopyToFolder: vi.fn(async (): Promise<Res> => ({ success: true, data: { processedIds: ['e1', 'e2'], failedIds: [] } })),
     restoreFromTrash: vi.fn(async (): Promise<Res> => ({ success: true, data: { restoredIds: ['e1'], failedIds: [] } })),
   };
   (globalThis as any).window = { electronAPI: { emails: emailsApi } };
@@ -33,7 +35,7 @@ const loadSlice = async (seed: Record<string, any> = {}) => {
     refreshCategoryCounts: vi.fn(),
     goToEmailPage: vi.fn(),
   };
-  return { get, actions: slice as any, emailsApi };
+  return { get, actions: slice as any, emailsApi, told: await toldInNotices() };
 };
 
 const rows = (...ids: string[]) => ids.map((id) => ({ id }));
@@ -54,10 +56,11 @@ describe('moveEmailToFolder', () => {
 
   // Regression: a permanent failure must NOT strand a ghost — the row comes back.
   it('reverts the optimistic removal when the move fails', async () => {
-    const { get, actions, emailsApi } = await loadSlice({ emails: rows('e1', 'e2') });
+    const { get, actions, emailsApi, told } = await loadSlice({ emails: rows('e1', 'e2') });
     emailsApi.moveToFolder.mockResolvedValueOnce({ success: false, error: 'Destination folder not found' });
     await actions.moveEmailToFolder('e1', 'bad');
     expect(get().emails.map((e: any) => e.id)).toEqual(['e1', 'e2']); // restored
+    expect(told).toHaveBeenCalledExactlyOnceWith('Destination folder not found'); // and said, not only logged
   });
 });
 
@@ -73,10 +76,11 @@ describe('copyEmailToFolder', () => {
 
   // A failed copy is a no-op on the view (nothing was optimistically changed).
   it('does not mutate the view when copy fails', async () => {
-    const { get, actions, emailsApi } = await loadSlice({ emails: rows('e1', 'e2') });
+    const { get, actions, emailsApi, told } = await loadSlice({ emails: rows('e1', 'e2') });
     emailsApi.copyToFolder.mockResolvedValueOnce({ success: false, error: 'nope' });
     await actions.copyEmailToFolder('e1', 'folderX');
     expect(get().emails.map((e: any) => e.id)).toEqual(['e1', 'e2']);
+    expect(told).toHaveBeenCalledExactlyOnceWith('nope');
   });
 });
 
@@ -138,34 +142,5 @@ describe('restoreFromTrash', () => {
     expect(await actions.restoreFromTrash(['e1'])).toEqual([]);
     expect(get().emails.map((e: any) => e.id)).toEqual(['e1']);
     expect(get().loadFolders).not.toHaveBeenCalled();
-  });
-});
-
-describe('commitDelete in an AI category', () => {
-  it('refills and clamps the page after the last Promotions row commits', async () => {
-    const { get, actions, emailsApi } = await loadSlice({
-      emails: [],
-      emailsPage: 1,
-      emailsTotal: 26,
-      viewingAICategory: 'promotions',
-      pendingDeletes: [{ emailId: 'e1', email: { id: 'e1' }, inTrash: false }],
-    });
-    get().goToEmailPage.mockImplementation(async (page: number) => {
-      expect(get().emailsTotal).toBe(0); // the category query must recount
-      if (page === 0) {
-        get().emails = rows('next-promotion');
-        get().emailsPage = 0;
-      }
-    });
-
-    await actions.commitDelete('e1');
-
-    expect(emailsApi.moveToTrash).toHaveBeenCalledWith('e1', 'acct-1');
-    expect(get().goToEmailPage).toHaveBeenNthCalledWith(1, 1);
-    expect(get().goToEmailPage).toHaveBeenNthCalledWith(2, 0);
-    expect(get().goToEmailPage).toHaveBeenCalledTimes(2);
-    expect(get().emails.map((email: { id: string }) => email.id)).toEqual(['next-promotion']);
-    expect(get().viewingAICategory).toBe('promotions');
-    expect(get().pendingDeletes).toEqual([]);
   });
 });

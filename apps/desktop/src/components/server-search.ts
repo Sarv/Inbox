@@ -1,3 +1,7 @@
+import type { ParsedSearchQuery } from '@sarvinbox/core';
+
+import type { SearchQuery } from '../utils/search-query';
+
 // Pure decision helpers for the local-first → server search escalation. Kept
 // framework-free so the "when do we reach past the local index to the server?"
 // rules are unit-testable without a store or IPC.
@@ -27,32 +31,22 @@ export function hasServerSearchableParsedQuery(parsed: unknown): boolean {
   );
 }
 
+/** The server counts whole days on its own clock, which can be a day away from this one, either way. */
+const SERVER_CLOCK_MARGIN_MS = 2 * 24 * 60 * 60 * 1000;
+
 /**
- * Whether a parsed query carries anything a `ViewFilter` cannot express, and so
- * must go down the full-query search route.
- *
- * Only relevant on "All Inboxes", which has two routes: `unifiedSearch` forwards
- * the WHOLE query to each account's search, while `unifiedInbox` takes only a
- * ViewFilter (unread / starred / attachment / unlabelled). Sending a query the
- * ViewFilter can't carry down the second route doesn't narrow it — it DROPS the
- * filter and lists every mail in every inbox as if it had matched.
- *
- * `tags` is here for exactly that reason: `tag:receipt` has no ViewFilter
- * equivalent, so a tag search on All Inboxes would otherwise return the whole
- * mailbox.
+ * The part of a search a mail server can answer: every filter it has a word
+ * for. What it has none for (attachments, labels, categories, `-word`) is left
+ * out, never guessed: the local search that follows applies the whole query to
+ * what the server added.
  */
-export function needsFullQuerySearch(parsed: unknown): boolean {
-  if (!parsed || typeof parsed !== 'object') return false;
-  const query = parsed as Record<string, unknown>;
-  const textQuery = query.textQuery;
-  return Boolean(
-    (typeof textQuery === 'string' && textQuery.trim()) ||
-      query.from ||
-      query.to ||
-      query.subject ||
-      query.doesntHave ||
-      (Array.isArray(query.tags) && query.tags.length > 0),
-  );
+export function serverSearchQuery(parsed: SearchQuery): ParsedSearchQuery {
+  const { textQuery, from, to, cc, subject, isUnread, isFlagged, dateFrom, dateTo, sizeMin, sizeMax } = parsed;
+  return {
+    textQuery, from, to, cc, subject, isUnread, isFlagged, sizeMin, sizeMax,
+    dateFrom: dateFrom === undefined ? undefined : dateFrom * 1000 - SERVER_CLOCK_MARGIN_MS,
+    dateTo: dateTo === undefined ? undefined : dateTo * 1000 + SERVER_CLOCK_MARGIN_MS,
+  };
 }
 
 export interface AutoEscalateParams {
@@ -106,19 +100,81 @@ export function canOfferServerSearch(params: {
   return params.hasServerSearchableTerms && !params.isUnifiedView;
 }
 
+/** What the screen says when a server search did not run to its end and main gave no sentence of its own. */
+export const SERVER_SEARCH_FAILED = 'Could not search the mail server. Try again.';
+
+/** How many of the newest matches one server search looks at; searching again looks this much further back. */
+export const SERVER_SEARCH_STEP = 200;
+
+/** How many folders one press of "Search server" asks about: each is opened and searched in turn. */
+export const SERVER_SEARCH_FOLDERS = 20;
+
+/** What is known of a folder the server was asked about for the search on screen. */
+export interface AskedFolder {
+  /** How often it was searched to the end: each time looks further back. */
+  runs: number;
+  /** It has older matches than were looked at. */
+  more: boolean;
+  failed: boolean;
+}
+
 /**
- * One-line human summary of a completed server search, for the status chip.
- * `null` when nothing meaningful happened (kept quiet rather than noisy).
+ * The folders the next press asks about: those not asked yet, then those with
+ * older matches, then those that failed. With none of these, all of them again:
+ * mail may have arrived.
  */
-export function describeServerSearchResult(result: {
-  skipped: boolean;
-  matched: number;
-  inserted: number;
-} | null): string | null {
-  if (!result || result.skipped) return null;
+export function nextServerFolders<F extends { id?: string }>(folders: readonly F[], asked: ReadonlyMap<string | undefined, AskedFolder>): F[] {
+  const known = (folder: F) => asked.get(folder.id);
+  const next = [
+    ...folders.filter((folder) => !known(folder)),
+    ...folders.filter((folder) => known(folder)?.more && !known(folder)!.failed),
+    ...folders.filter((folder) => known(folder)?.failed),
+  ];
+  return (next.length > 0 ? next : folders).slice(0, SERVER_SEARCH_FOLDERS);
+}
+
+/** Folders in a sentence: by name while they are few. */
+const folderNames = (names: readonly string[]): string => (names.length > 2 ? `${names.length} folders` : names.join(' and '));
+const folderCount = (count: number): string => (count === 1 ? '1 folder' : `${count} folders`);
+
+/**
+ * One line about a search of several folders on the server. `found` are those
+ * that brought something, `searched` those searched to the end, `left` how many
+ * of `place` were not asked at all, so nobody takes "nothing more" for all of it.
+ */
+export function describeServerFolders(
+  result: { skipped: boolean; inserted: number; more: boolean; found: readonly string[]; searched: readonly string[]; failed: number; left: number; place: string },
+  added: number,
+): string | null {
+  const everywhere = result.failed === 0 && result.left === 0;
+  const where = result.found.length > 0 ? folderNames(result.found) : everywhere ? result.place : folderNames(result.searched);
+  const line = describeServerSearchResult(result, added, where);
+  if (line === null) return null;
+  const notes = [
+    result.failed > 0 && `${folderCount(result.failed)} could not be searched.`,
+    result.left > 0 && `The other ${folderCount(result.left).replace(/^1 /, '')} ${result.left === 1 ? 'was' : 'were'} not searched there.`,
+  ].filter(Boolean);
+  return [line, ...notes].join(' ');
+}
+
+/**
+ * One line about a completed server search of `folder`. `added` is how many
+ * conversations it brought to the list, not how many emails it downloaded:
+ * those can belong to a conversation that is listed already, or miss a filter
+ * the server cannot check.
+ */
+export function describeServerSearchResult(
+  result: { skipped: boolean; inserted: number; more: boolean },
+  added: number,
+  folder: string,
+): string | null {
+  if (result.skipped) return null;
+  const older = result.more ? ' Search the server again for older matches.' : '';
+  if (added > 0) return `Found ${added} more on the server, in ${folder}.${older}`;
   if (result.inserted > 0) {
-    return `Found ${result.inserted} more on the server`;
+    return `Downloaded ${result.inserted} more ${result.inserted === 1 ? 'email' : 'emails'} from the server, in ${folder}, but no new conversation for this list.${older}`;
   }
-  if (result.matched > 0) return 'All server matches already downloaded';
-  return 'No more matches on the server';
+  return result.more
+    ? `Nothing new among the newest matches on the server, in ${folder}.${older}`
+    : `Nothing more on the server, in ${folder}.`;
 }

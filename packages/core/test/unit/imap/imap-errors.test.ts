@@ -13,7 +13,10 @@ import {
   isRateLimited,
   isUpstreamError,
   isSecurityRefusalError,
+  isMailboxMissing,
+  isServerRefusal,
   isStartTlsUnavailableError,
+  isTransientFailure,
   STARTTLS_UNAVAILABLE,
 } from '../../../src/imap/imap-errors';
 import { TimeoutError } from '../../../src/utils/timeout';
@@ -101,6 +104,25 @@ describe('isConnectionError', () => {
   });
 });
 
+// THE fault (LT-115). A server that hangs up before its greeting (the wrong security
+// for the port, or one that is restarting). Breaks: the window gets no code for it:
+// app.log says "SMTP connect failed: Error" and the user reads a general sentence.
+describe('a server that closed before its greeting', () => {
+  it.each([
+    [err('Unexpected close')],
+    [err('x', { code: 'ClosedAfterConnectTLS' })],
+    [err('x', { code: 'ClosedAfterConnectText' })],
+    [err('outer', { cause: err('Unexpected close') })],
+  ])('is one that could not be reached (%s)', (error) => {
+    expect(isConnectionError(error)).toBe(true);
+  });
+  // A refusal is an answer: tried again as if the network were down, it would lock the mailbox.
+  it('is no other code', () => {
+    expect(isConnectionError(err('x', { code: 'AfterConnect' }))).toBe(false);
+    expect(isConnectionError(err('x', { code: 7 }))).toBe(false);
+  });
+});
+
 describe('isConnectTimeoutError', () => {
   // This is the classifier the pool's shared quota back-off checks: if it doesn't
   // recognise ImapFlow's connect-phase timeout, parkOnError returns NOT_PARKED,
@@ -169,6 +191,8 @@ describe('isNetworkTimeoutError', () => {
     ['a socket ETIMEDOUT', err('connect ETIMEDOUT 10.0.0.1:993')],
     ['a command that timed out', err('IMAP STORE timed out after 60000ms')],
     ['undici\'s cause', err('fetch failed', { cause: Object.assign(new Error('inner'), { code: 'ETIMEDOUT' }) })],
+    // Breaks (W29): a sending server that never says a word reads "could not be sent", with no reason.
+    ['a sending server that never greeted', err('Greeting never received', { code: 'ETIMEDOUT' })],
   ])('matches %s', (_label, error) => {
     expect(isNetworkTimeoutError(error)).toBe(true);
   });
@@ -562,5 +586,44 @@ describe('isSecurityRefusalError (CASA M-5 + 4.1.2)', () => {
     expect(isSecurityRefusalError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).toBe(false);
     expect(isSecurityRefusalError(new Error('Invalid credentials'))).toBe(false);
     expect(isSecurityRefusalError(undefined)).toBe(false);
+  });
+});
+
+describe('isMailboxMissing', () => {
+  // Breaks: a folder that may not be opened, or a dropped line, is taken for a deleted folder, and its mail leaves the app.
+  it('is yes only when the server says it has no such folder', () => {
+    expect(isMailboxMissing(err('Command failed', { responseStatus: 'NO', mailboxMissing: true }))).toBe(true);
+    expect(isMailboxMissing(err('Command failed', { responseStatus: 'NO', serverResponseCode: 'NONEXISTENT' }))).toBe(true);
+    expect(isMailboxMissing(err('Command failed', { responseStatus: 'NO', serverResponseCode: 'NOPERM' }))).toBe(false);
+    expect(isMailboxMissing(err('Command failed', { responseStatus: 'NO' }))).toBe(false);
+    expect(isMailboxMissing(err('Connection not available', { mailboxMissing: true }))).toBe(false);
+    expect(isMailboxMissing('no such folder')).toBe(false);
+  });
+});
+
+describe('isServerRefusal', () => {
+  // Breaks: a server that is busy, throttling or asking for a new sign-in is
+  // taken to have answered about the folder, and its mail is passed over.
+  it('is the server saying no for good, and nothing else', () => {
+    expect(isServerRefusal(err('Command failed', { responseStatus: 'NO', responseText: 'Mailbox does not exist' }))).toBe(true);
+    expect(isServerRefusal(err('Command failed', { responseStatus: 'BAD' }))).toBe(true);
+    expect(isServerRefusal(err('Command failed'))).toBe(false);
+    expect(isServerRefusal('NO')).toBe(false);
+    for (const passes of [
+      { serverResponseCode: 'inuse' }, { serverResponseCode: 'LIMIT' }, { responseText: 'Request is throttled' },
+      { responseText: 'Too many simultaneous connections' }, { serverResponseCode: 'AUTHENTICATIONFAILED' }, { responseText: 'Socket closed' },
+    ]) expect(isServerRefusal(err('Command failed', { responseStatus: 'NO', ...passes })), JSON.stringify(passes)).toBe(false);
+  });
+});
+
+describe('isTransientFailure', () => {
+  // Breaks: an action is given up on because the server was busy for a minute, or one it refuses for good is sent for ever.
+  it('is "not now", whichever way the server or the network says it', () => {
+    for (const message of ['Connection not available', 'IMAP SEARCH timed out after 60000ms', 'Request is throttled', 'Too many simultaneous connections']) {
+      expect(isTransientFailure(err(message)), message).toBe(true);
+    }
+    for (const error of [err('The server refused IMAP MOVE', { code: 'MOVE_FAILED' }), err('database is locked'), 'NO', undefined]) {
+      expect(isTransientFailure(error)).toBe(false);
+    }
   });
 });

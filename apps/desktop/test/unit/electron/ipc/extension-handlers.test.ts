@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * The extension channels.
@@ -28,8 +32,12 @@ const h = vi.hoisted(() => ({
   },
   parsePanelRequest: vi.fn(),
   setMessageContext: vi.fn(),
-  crashGuard: null as { release: () => void } | null,
+  dismissHeldBackCard: vi.fn(),
+  crashGuard: null as { release: () => void; isHolding?: () => boolean } | null,
   heldProblems: [] as unknown[],
+  showOpenDialog: vi.fn(),
+  /** The open message, by account: no id is the active account, as the real resolver has it. */
+  mailboxes: new Map<string, Record<string, unknown>>(),
 }));
 
 vi.mock('electron', () => ({
@@ -38,7 +46,7 @@ vi.mock('electron', () => ({
       h.handlers.set(channel, handler);
     },
   },
-  dialog: { showOpenDialog: vi.fn() },
+  dialog: { showOpenDialog: (...args: unknown[]) => h.showOpenDialog(...args) },
 }));
 
 vi.mock('@sarvinbox/core', async () => {
@@ -52,6 +60,7 @@ vi.mock('@sarvinbox/core', async () => {
       error: (...args: unknown[]) => { h.errors.push(args.join(' ')); h.lines.push(line(args)); },
       debug: (...args: unknown[]) => h.lines.push(line(args)),
     }),
+    lacksProgramFiles: (await vi.importActual<typeof import('@sarvinbox/core')>('@sarvinbox/core')).lacksProgramFiles,
     parsePanelRequest: (payload: unknown) => h.parsePanelRequest(payload),
     toPanelMessage: (value: unknown) => value,
   };
@@ -65,6 +74,7 @@ vi.mock('../../../../electron/services/extension-marketplace', () => ({
     PERMISSIONS_CHANGED: 'EXTENSION_PERMISSIONS_CHANGED',
     ARCHIVE_MISMATCH: 'EXTENSION_ARCHIVE_MISMATCH',
     CHECKSUM_MISMATCH: 'EXTENSION_CHECKSUM_MISMATCH',
+    ARCHIVE_INCOMPLETE: 'EXTENSION_ARCHIVE_INCOMPLETE',
   },
 }));
 
@@ -74,6 +84,7 @@ vi.mock('../../../../electron/services/extension-crash-guard', () => ({
 
 vi.mock('../../../../electron/services/extension-ui-backend', () => ({
   takeHeldProblems: () => h.heldProblems,
+  dismissHeldBackCard: h.dismissHeldBackCard,
 }));
 
 vi.mock('../../../../electron/services/antivirus-scan-service', () => ({
@@ -83,10 +94,17 @@ vi.mock('../../../../electron/services/antivirus-scan-service', () => ({
 vi.mock('../../../../electron/shared', () => ({
   getExtensionManager: () => h.manager,
   getMainWindow: () => null,
-  getStorage: () => null,
 }));
 
-import { registerExtensionHandlers } from '../../../../electron/ipc/extension-handlers';
+vi.mock('../../../../electron/services/account-target', () => ({
+  requireNamedOrActiveStorage: async (accountId?: string) => {
+    const mailbox = h.mailboxes.get(accountId ?? 'active');
+    if (!mailbox) throw new Error(`no account ${accountId}`);
+    return { getEmail: async (id: string) => mailbox[id] ?? null };
+  },
+}));
+
+import { EXTENSION_DAMAGED, EXTENSION_NOT_LOADED, registerExtensionHandlers } from '../../../../electron/ipc/extension-handlers';
 
 /** Planted in every thrown error: a path and a server's reply. None of it may reach an answer or a log line. */
 const SENTINEL = 'sentinel: 550 /Users/sentinel/Library/extensions/x/index.js';
@@ -106,6 +124,8 @@ beforeEach(() => {
   for (const fn of Object.values(h.marketplace)) fn.mockReset();
   h.parsePanelRequest.mockReset().mockReturnValue(null);
   h.setMessageContext.mockReset();
+  h.showOpenDialog.mockReset();
+  h.mailboxes.clear();
   registerExtensionHandlers();
 });
 
@@ -151,6 +171,132 @@ describe('extensions:panelRequest scanner context', () => {
     expect(h.manager.servePanelRequest).not.toHaveBeenCalled();
     expect(h.lines).toHaveLength(1);
     expect(h.lines.join('\n')).not.toContain('sentinel');
+  });
+});
+
+describe("extensions:panelRequest, the reader's message", () => {
+  /** What a panel of `context` is told the reader has open. */
+  const openMessage = async (context: unknown) => {
+    h.parsePanelRequest.mockReturnValue({ requestId: 'r', method: 'message.current' });
+    h.manager = {
+      servePanelRequest: async (_id: string, _request: unknown, deps: { getCurrentMessage(): Promise<unknown> }) => ({
+        ok: true, value: await deps.getCurrentMessage(),
+      }),
+    };
+    return call('extensions:panelRequest', 'ext', {}, context);
+  };
+
+  // Regression: the message was looked for in the active account only, so a panel beside mail
+  // of another account (All Inboxes) said that no message was open.
+  it('comes from the account it is in, not from the active one', async () => {
+    h.mailboxes.set('active', { m1: { id: 'm1', subject: 'the wrong one' } });
+    h.mailboxes.set('home', { m1: { id: 'm1', subject: 'mail at home' } });
+
+    expect(await openMessage({ currentMessageId: 'm1', currentAccountId: 'home' })).toMatchObject({ value: { subject: 'mail at home' } });
+    expect(await openMessage({ currentMessageId: 'm1' })).toMatchObject({ value: { subject: 'the wrong one' } });
+  });
+
+  // Regression: an account that is gone falls back to a message of another mailbox with the
+  // same id, and a panel is shown mail it was not opened beside.
+  it('is never another account\'s', async () => {
+    h.mailboxes.set('active', { m1: { id: 'm1' } });
+    await expect(openMessage({ currentMessageId: 'm1', currentAccountId: 'removed' })).rejects.toThrow('no account');
+  });
+
+  it('is nothing when none is open, or it is gone', async () => {
+    h.mailboxes.set('active', {});
+    expect(await openMessage(undefined)).toMatchObject({ value: null });
+    expect(await openMessage({ currentMessageId: 'gone' })).toMatchObject({ value: null });
+  });
+});
+
+describe('extensions:getInfo', () => {
+  const withInfo = (installed: { enabled: boolean } | undefined, info: Record<string, unknown>) => {
+    h.manager = {
+      getExtensionInfo: () => info,
+      getRegistry: () => ({ get: () => installed, getLoaded: () => ({ manifest: { id: 'x' }, path: '/x' }) }),
+    };
+  };
+
+  // Regression: a scanner that was turned off kept saying it was on (the runtime record was
+  // never told), so Security kept an Antivirus tab whose setup could not work.
+  it('says it is off once it is turned off, whatever its last run said', async () => {
+    withInfo({ enabled: false }, { enabled: true, state: 'deactivated' });
+    expect((await call('extensions:getInfo', 'x')).data).toMatchObject({ enabled: false, state: 'deactivated' });
+    withInfo({ enabled: true }, { enabled: true, state: 'active' });
+    expect((await call('extensions:getInfo', 'x')).data.enabled).toBe(true);
+  });
+
+  // Regression (LT-132): an installed extension that did not load was answered "not installed", which the
+  // page dropped: it looked switched on, with "No description", and never ran.
+  it('says that an installed extension did not load, and whether its files are gone', async () => {
+    const at = (path: string) => {
+      h.manager = { getExtensionInfo: () => undefined, getRegistry: () => ({ get: () => ({ enabled: true, path }), getLoaded: () => undefined }) };
+      return call('extensions:getInfo', 'x');
+    };
+    expect(await at(join(tmpdir(), 'sarv-no-such-extension'))).toEqual({ success: true, data: expect.objectContaining({ manifest: null, state: 'error', enabled: true, error: EXTENSION_DAMAGED }) });
+    const whole = mkdtempSync(join(tmpdir(), 'whole-extension-'));
+    try {
+      writeFileSync(join(whole, 'sarvinbox-extension.json'), '{');
+      expect((await at(whole)).data.error).toBe(EXTENSION_NOT_LOADED);
+    } finally {
+      rmSync(whole, { recursive: true, force: true });
+    }
+  });
+
+  // Breaks (LT-132): a scanner whose program is gone still loads, because it has a panel. The page
+  // shows a green check, and no word about it.
+  it('says that a loaded extension lost its program', async () => {
+    const copy = mkdtempSync(join(tmpdir(), 'panel-extension-'));
+    try {
+      mkdirSync(join(copy, 'panel'));
+      writeFileSync(join(copy, 'panel', 'index.html'), '<p>');
+      writeFileSync(join(copy, 'sarvinbox-extension.json'), JSON.stringify({ id: 'x', main: './index.js', contributes: { panels: [{ id: 'p', entry: 'panel/index.html' }] } }));
+      h.manager = {
+        getExtensionInfo: () => ({ state: 'active', enabled: true, workflowIds: [] }),
+        getRegistry: () => ({ get: () => ({ enabled: true, path: copy }), getLoaded: () => ({ manifest: { id: 'x' }, path: copy }) }),
+      };
+      expect((await call('extensions:getInfo', 'x')).data).toMatchObject({ state: 'error', enabled: true, error: EXTENSION_DAMAGED });
+      writeFileSync(join(copy, 'index.js'), '');
+      const whole = (await call('extensions:getInfo', 'x')).data;
+      expect(whole).toMatchObject({ state: 'active' });
+      expect(whole.error).toBeUndefined();
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
+
+  // Regression: a folder still on disk of an extension nobody has installed reads as one that is on.
+  it('says it is off when it is not in the installed list', async () => {
+    withInfo(undefined, { enabled: true, state: 'active' });
+    expect((await call('extensions:getInfo', 'x')).data.enabled).toBe(false);
+  });
+
+  // Regression: the Extensions page shows green for an extension that fails on every mail.
+  it('passes on that it keeps failing', async () => {
+    withInfo({ enabled: true }, { state: 'active', problems: { count: 4, lastAt: 9 } });
+    expect((await call('extensions:getInfo', 'x')).data.problems).toEqual({ count: 4, lastAt: 9 });
+  });
+});
+
+describe('extensions:selectAndInstall', () => {
+  // Regression: closing the folder picker looks like a failed install in the window.
+  it('marks a closed picker as cancelled', async () => {
+    h.manager = { installExtension: vi.fn() };
+    h.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+    expect(await call('extensions:selectAndInstall')).toMatchObject({ success: false, code: 'CANCELLED' });
+    expect(h.manager.installExtension).not.toHaveBeenCalled();
+  });
+
+  // Regression: an extension being written, which cannot start yet, stays installed after each
+  // failed try, and the next try is refused because it "is already installed".
+  it('asks for a failed first install to be taken back, and answers with the reason', async () => {
+    const { UserFacingError } = await import('../../../helpers/core-log-helpers');
+    h.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: ['/ext'] });
+    h.manager = { installExtension: vi.fn(async () => { throw new UserFacingError('It could not start. It was not installed.'); }) };
+
+    expect(await call('extensions:selectAndInstall')).toMatchObject({ success: false, error: 'It could not start. It was not installed.' });
+    expect(h.manager.installExtension).toHaveBeenCalledWith('/ext', { undoIfItCannotStart: true });
   });
 });
 
@@ -273,6 +419,61 @@ describe('the way back from a crash loop', () => {
     await expect(call('extensions:startHeldBack')).resolves.toEqual({ success: true });
 
     expect(startHeldBack).toHaveBeenCalledTimes(1);
+  });
+
+  // Breaks: "Extensions did not start" stands over the open mail after the user turned them on again.
+  it('takes the notice away once they are on, and leaves it when they are not', async () => {
+    h.dismissHeldBackCard.mockClear();
+    h.manager = { startHeldBack: async () => { throw new Error('no sandbox'); } };
+    await call('extensions:startHeldBack');
+    expect(h.dismissHeldBackCard).not.toHaveBeenCalled();
+    h.manager = { startHeldBack: async () => { expect(h.dismissHeldBackCard).not.toHaveBeenCalled(); } };
+    await call('extensions:startHeldBack');
+    expect(h.dismissHeldBackCard).toHaveBeenCalledOnce();
+  });
+
+  describe('one by one, with each extension\'s own controls', () => {
+    /** Two held back; every channel below takes the one it is given out of the hold. */
+    const holding = (held: string[]) => {
+      let on = true;
+      const release = vi.fn(() => { on = false; });
+      h.crashGuard = { release, isHolding: () => on };
+      const drop = async (id: string) => { held.splice(held.indexOf(id), 1); };
+      h.manager = { getHeldBack: () => held, enableExtension: drop, disableExtension: drop, uninstallExtension: drop, installExtension: async () => drop('b') };
+      h.marketplace.installFromRegistry.mockImplementation(drop);
+      h.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: ['/picked'] });
+      h.dismissHeldBackCard.mockClear();
+      return release;
+    };
+    afterEach(() => { h.crashGuard = null; h.marketplace.installFromRegistry.mockReset(); h.showOpenDialog.mockReset(); });
+
+    // Breaks: the notice stays, and the next normal start holds every extension back again and says the app crashed.
+    it.each([
+      ['extensions:enable', ['b']], ['extensions:disable', ['b']], ['extensions:uninstall', ['b']],
+      ['extensions:installFromRegistry', ['b', []]], ['extensions:selectAndInstall', []],
+    ])('ends the hold with the last of them (%s)', async (channel, args) => {
+      const release = holding(['a', 'b']);
+      await call('extensions:disable', 'a');
+      expect(release).not.toHaveBeenCalled();
+      expect(h.dismissHeldBackCard).not.toHaveBeenCalled();
+
+      await expect(call(channel, ...args)).resolves.toMatchObject({ success: true });
+      expect(release).toHaveBeenCalledOnce();
+      expect(h.dismissHeldBackCard).toHaveBeenCalledOnce();
+
+      // Over: what is turned off or on later has nothing to do with it.
+      await call('extensions:disable', 'c');
+      expect(release).toHaveBeenCalledOnce();
+    });
+
+    // Breaks: one that cannot be turned on lets the next start run code that may be what crashes the app.
+    it('keeps the hold when turning one on fails', async () => {
+      const release = holding(['b']);
+      h.manager.enableExtension = async () => { throw new Error('no sandbox'); };
+      await expect(call('extensions:enable', 'b')).resolves.toMatchObject({ success: false });
+      expect(release).not.toHaveBeenCalled();
+      expect(h.dismissHeldBackCard).not.toHaveBeenCalled();
+    });
   });
 
   // Reported, or the button would look like it did something.
@@ -422,6 +623,7 @@ describe('a failure answers a fixed sentence, never the error text (CASA 6.2.1)'
     ['EXTENSION_PERMISSIONS_CHANGED', /different permissions than the ones shown\. Review them again/],
     ['EXTENSION_ARCHIVE_MISMATCH', /not the one the registry listed/],
     ['EXTENSION_CHECKSUM_MISMATCH', /did not match its published checksum/],
+    ['EXTENSION_ARCHIVE_INCOMPLETE', /missing a panel page it needs, so nothing was installed/],
   ])('answers the %s refusal in its own words', async (code, sentence) => {
     h.marketplace.installFromRegistry.mockRejectedValue(
       Object.assign(new Error(`ext: expected ${SENTINEL}`), { code })
@@ -440,7 +642,7 @@ describe('a failure answers a fixed sentence, never the error text (CASA 6.2.1)'
     expect(await call('extensions:installFromRegistry', 'ext', 'not-a-list')).toEqual({
       success: false, error: 'An extension id and the approved permissions are required',
     });
-    h.manager = { getExtensionInfo: () => undefined, getRegistry: () => ({ getLoaded: () => undefined }) };
+    h.manager = { getExtensionInfo: () => undefined, getRegistry: () => ({ get: () => undefined, getLoaded: () => undefined }) };
     expect(await call('extensions:getInfo', 'missing')).toEqual({ success: false, error: 'This extension is not installed.' });
     expect(h.lines).toEqual([]);
   });

@@ -153,8 +153,8 @@ describe('importance action account ownership', () => {
     expect([...h.handlers.keys()].sort()).toEqual([
       'agent:addNote', 'agent:autoClassifyContacts', 'agent:deleteNote', 'agent:editNote', 'agent:getAccuracyMetrics',
       'agent:getActionStats', 'agent:getAgentActions', 'agent:getAiActionCounts', 'agent:getCategoryReadiness',
-      'agent:getContactTypeCounts', 'agent:getDecisionHistory', 'agent:getLearningSummary', 'agent:getNotes',
-      'agent:getPeakHours', 'agent:getPipelineStats', 'agent:getProposals', 'agent:getSenderTiers', 'agent:resolveProposal',
+      'agent:getContactTypeCounts', 'agent:getLearningSummary', 'agent:getNotes',
+      'agent:getPeakHours', 'agent:getPipelineStats', 'agent:getProposals', 'agent:getSenderTiers', 'agent:getWaitingDrafts', 'agent:resolveProposal',
       'agent:setConfig', 'agent:setContactType', 'agent:setEnabled', 'agent:undoAction',
     ]);
   });

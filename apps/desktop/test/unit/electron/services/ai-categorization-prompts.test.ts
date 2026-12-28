@@ -22,6 +22,8 @@ const email = () => emailRecord({
   subject: 'Re: Requested GPU quote', tags: '|INBOX|',
   rawBody: '<p>Here are the prices you asked for. Which configuration should we reserve?</p>',
 });
+// No account registry here: the run uses the address its start options carry.
+vi.mock('../../../../electron/services/accounts-registry', () => ({ resolveAccountIdentity: () => ({ email: '', name: '', aliases: [] }) }));
 vi.mock('../../../../electron/shared', () => ({
   getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: h.send } }),
   requireStorage: () => ({

@@ -297,6 +297,19 @@ describe('ThreadChatView', () => {
     view.unmount();
   });
 
+  // Breaks: in the chat, a mail the user marked Not spam keeps its amber shield.
+  it('follows the user\'s Not spam in the shield', () => {
+    const filed = email({ id: 'filed', rawBody: '<p>Sale today.</p>', contentType: 'html', spamScore: 6, spamReasons: '[]' });
+    const level = (over: object) => {
+      const view = render(<ThreadChatView ctx={context([{ ...filed, ...over }])} />);
+      const found = view.find('[data-security-level]')?.getAttribute('data-security-level');
+      view.unmount();
+      return found;
+    };
+    expect(level({})).toBe('caution');
+    expect(level({ spamUserVerdict: 'ham' })).toBe('unverified');
+  });
+
   // Regression: both halves of the old footer row come back — the shield a
   // second time, and the sender's address under a header that already names
   // the sender (and gives the full From/To/Cc on hover).

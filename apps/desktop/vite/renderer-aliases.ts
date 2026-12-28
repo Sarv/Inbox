@@ -23,6 +23,14 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // Pure (zero imports) — all AI request paths apply the same bearer policy.
     '@sarvinbox/core/ai-provider-auth': resolve(desktopDir, '../../packages/core/src/utils/ai-provider-auth.ts'),
     '@sarvinbox/core/html-escape': resolve(desktopDir, '../../packages/core/src/utils/html-escape.ts'),
+    // Pure (html-escape and linkify-it only) — a plain-text message as safe HTML
+    // with its line breaks and links, for the reader, the chat view and Print.
+    '@sarvinbox/core/plain-text-html': resolve(desktopDir, '../../packages/core/src/utils/plain-text-html.ts'),
+    // Pure (empty-body only) — which elements are a signature, and hiding them
+    // without ever hiding the whole message.
+    '@sarvinbox/core/signature-hiding': resolve(desktopDir, '../../packages/core/src/utils/signature-hiding.ts'),
+    // Pure (html-text only) — whether a message that was read has nothing to read.
+    '@sarvinbox/core/empty-body': resolve(desktopDir, '../../packages/core/src/utils/empty-body.ts'),
     // Pure (zero imports) — the account forms resolve ssl/starttls/none with the
     // same rule the IMAP and SMTP clients connect with.
     '@sarvinbox/core/connection-security': resolve(desktopDir, '../../packages/core/src/utils/connection-security.ts'),
@@ -30,6 +38,12 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // rule the SMTP prefill and core's provider detection match hosts by,
     // instead of a substring test that lets imap.acme.com pass for me.com.
     '@sarvinbox/core/host-match': resolve(desktopDir, '../../packages/core/src/utils/host-match.ts'),
+    // Pure (tags only) — which folders on the server are a label ("Show in
+    // webmail"), and which mail is under it: the sidebar hides exactly the
+    // folders whose mail the store lists under the label.
+    '@sarvinbox/core/label-folders': resolve(desktopDir, '../../packages/core/src/utils/label-folders.ts'),
+    // Pure (link-wrappers, host-match, trim-chars) — the Join button of a meeting.
+    '@sarvinbox/core/meeting-link': resolve(desktopDir, '../../packages/core/src/utils/meeting-link.ts'),
     // Pure (host-match and types only) — which sending settings an account
     // uses, the one rule main also connects another account's outbox with.
     '@sarvinbox/core/smtp-config': resolve(desktopDir, '../../packages/core/src/utils/smtp-config.ts'),
@@ -42,8 +56,14 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // Pure (zero imports) — a long text with its middle cut out, shared with
     // main's external-link warning, which shortens a long address the same way.
     '@sarvinbox/core/truncate-middle': resolve(desktopDir, '../../packages/core/src/utils/truncate-middle.ts'),
+    // Pure (zero imports) — a name without case and accents, compared as the contact search compares it.
+    '@sarvinbox/core/fold-text': resolve(desktopDir, '../../packages/core/src/utils/fold-text.ts'),
     // Pure (zero imports) — the `<…>` of "Name <addr>" and address tokens, in linear time.
     '@sarvinbox/core/address-tokens': resolve(desktopDir, '../../packages/core/src/utils/address-tokens.ts'),
+    // Pure (email-addresses, zod and tldts only) — who a reply goes to, shared with
+    // main's AI drafts so both answer a Reply-To the same way.
+    '@sarvinbox/core/reply-address': resolve(desktopDir, '../../packages/core/src/utils/reply-address.ts'),
+    '@sarvinbox/core/sender-name': resolve(desktopDir, '../../packages/core/src/utils/sender-name.ts'),
     // Pure (libphonenumber-js only) — shared with core so the one implementation
     // doesn't drift into a second renderer copy.
     '@sarvinbox/core/contact-enrichment': resolve(
@@ -231,6 +251,10 @@ function coreSubpathAliases(desktopDir: string): Record<string, string> {
     // as main's LLM cleaner, instead of a copy of the regex that was quadratic
     // on a src a sender wrote.
     '@sarvinbox/core/tracker-image': resolve(desktopDir, '../../packages/core/src/utils/tracker-image.ts'),
+    // Pure (conversation-membership only) — the one order of a mail list and
+    // what puts a conversation in an inbox section, so the window shows a page
+    // in the order the database and the All Inboxes merge cut it in.
+    '@sarvinbox/core/thread-order': resolve(desktopDir, '../../packages/core/src/utils/thread-order.ts'),
   };
 }
 

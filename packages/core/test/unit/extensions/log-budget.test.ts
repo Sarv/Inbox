@@ -13,6 +13,7 @@ import {
   LOG_WINDOW_MS,
   MAX_EXTENSION_LOG_LINE,
   writeExtensionLog,
+  writeExtensionNotice,
   type ExtensionLogLevel,
 } from '../../../src/extensions/runtime/log-budget';
 import { captureLogs, type CapturedLogs } from '../../../src/test-support/log-capture';
@@ -93,20 +94,56 @@ describe('writeExtensionLog', () => {
     expect(logs.containing(SENTINEL)).toEqual([]);
   });
 
-  // Breaks: warnings and errors (how an author learns why the extension does
-  // nothing) are hidden along with the info lines.
-  it('keeps warnings and errors at their own level, tagged with the extension', () => {
+  // Breaks (LT-054): an error an extension did not catch, or logged, puts the subject it was
+  // handling into the log a user attaches to a bug report; or nothing says that it failed at all.
+  it('says that there was a warning or an error, without its text', () => {
+    write('warn', `careful with ${SENTINEL}`);
+    write('error', `Uncaught error: TypeError: ${SENTINEL} is not a function`);
+    write('error', `${SENTINEL}Error`);
+
+    expect(logs.containing(SENTINEL)).toEqual([]);
+    expect(logs.lines).toEqual([
+      '[WARN] [extension-bridge] [Extension:demo] A warning (47 characters). A development build with SARV_DEBUG_EXTENSIONS=1 logs its text',
+      '[ERROR] [extension-bridge] [Extension:demo] An error (TypeError, 79 characters). A development build with SARV_DEBUG_EXTENSIONS=1 logs its text',
+      '[ERROR] [extension-bridge] [Extension:demo] An error (39 characters). A development build with SARV_DEBUG_EXTENSIONS=1 logs its text',
+    ]);
+  });
+
+  // Breaks: an author can no longer read why the extension fails.
+  it('writes them whole with SARV_DEBUG_EXTENSIONS=1, and at debug level', () => {
+    vi.stubEnv('SARV_DEBUG_EXTENSIONS', '1');
     write('warn', 'careful');
     write('error', 'refused by CSP');
+    expect(logs.lines).toEqual(['[WARN] [extension-bridge] [Extension:demo] careful', '[ERROR] [extension-bridge] [Extension:demo] refused by CSP']);
+    vi.stubEnv('SARV_DEBUG_EXTENSIONS', '');
+    setLogLevel('debug');
+    write('error', 'why it failed');
+    expect(logs.lines.at(-1)).toBe('[ERROR] [extension-bridge] [Extension:demo] why it failed');
+  });
 
-    expect(logs.lines).toEqual([
-      '[WARN] [extension-bridge] [Extension:demo] careful',
-      '[ERROR] [extension-bridge] [Extension:demo] refused by CSP',
+  // Breaks: a release app.log says "A warning (29 characters)" where the app itself
+  // wrote why an extension's call failed, and nobody can find out any more.
+  it('writes the app\'s own line about an extension whole, on the same budget', () => {
+    let time = 0;
+    const budget = createLogBudget(() => time);
+    writeExtensionNotice(logger, budget, 'demo', 'a host call failed: ENOENT');
+    expect(logs.lines).toEqual(['[WARN] [extension-bridge] [Extension:demo] a host call failed: ENOENT']);
+
+    // A loop of failing calls must not write more than a loop of log lines may.
+    for (let i = 1; i < LOG_LINES_PER_WINDOW; i += 1) write('debug', 'chatter', budget);
+    writeExtensionNotice(logger, budget, 'demo', 'over the budget');
+    expect(logs.lines).toHaveLength(1);
+    time += LOG_WINDOW_MS;
+    writeExtensionNotice(logger, budget, 'demo', 'next window');
+    expect(logs.lines.slice(1)).toEqual([
+      '[WARN] [extension-bridge] [Extension:demo] 1 log lines dropped: too many',
+      '[WARN] [extension-bridge] [Extension:demo] next window',
     ]);
   });
 
   // Breaks: one huge line costs main what thousands of short ones do.
   it('caps each line', () => {
+    vi.stubEnv('SARV_DEBUG_EXTENSIONS', '1');
     write('error', 'x'.repeat(MAX_EXTENSION_LOG_LINE * 3));
 
     expect(logs.lines).toHaveLength(1);
@@ -124,6 +161,7 @@ describe('writeExtensionLog', () => {
     expect(logs.lines).toEqual([]);
 
     time += LOG_WINDOW_MS;
+    vi.stubEnv('SARV_DEBUG_EXTENSIONS', '1');
     write('error', 'next window', budget, 'console');
     expect(logs.lines).toEqual([
       '[WARN] [extension-bridge] [Extension:demo] 1 console lines dropped: too many',

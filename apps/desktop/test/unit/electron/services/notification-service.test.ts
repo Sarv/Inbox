@@ -63,6 +63,7 @@ const h = vi.hoisted(() => {
     supported: true,
     win: null as FakeWin | null,
     getWindowThrows: false,
+    heldBy: new Map<string, string>(),
   };
 
   interface FakeNotifOpts { title: string; body: string; subtitle?: string; silent?: boolean }
@@ -92,7 +93,7 @@ const h = vi.hoisted(() => {
     onThrows: false,
   };
 
-  return { makeWin, state, notifications, FakeNotification, bus };
+  return { makeWin, state, notifications, FakeNotification, bus, info: [] as string[] };
 });
 
 vi.mock('electron', () => ({
@@ -105,13 +106,17 @@ vi.mock('../../../../electron/shared', () => ({
     if (h.state.getWindowThrows) throw new Error('no window');
     return h.state.win;
   },
+  // Which account's database holds an email: `heldBy` per email id, none by default.
+  findStorageForEmail: (emailId: string) => h.state.heldBy.get(emailId) ?? null,
+  getAccountIdForStorage: (storage: unknown) => storage ?? null,
 }));
 
 vi.mock('@sarvinbox/core', () => ({
   createLogger: () => ({
-    info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {},
+    info: (line: string) => { h.info.push(line); }, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {},
     isLevelEnabled: () => false,
   }),
+  errorDiagnostic: (error: unknown) => ({ name: (error as Error).name }),
   getEventBus: () => ({
     on: (event: string, cb: (e: unknown) => void) => {
       if (h.bus.onThrows) throw new Error('bus unavailable');
@@ -826,7 +831,7 @@ describe('the arrival subscription lifecycle', () => {
     expect(h.notifications).toHaveLength(0);
   });
 
-  it('falls back to the event/`active` ids when the email row lacks them', async () => {
+  it('uses the id of the event when the email row lacks one', async () => {
     const svc = await load();
     svc.setNotificationConfig({ mode: 'all' });
     svc.startNotificationService();
@@ -961,5 +966,156 @@ describe('notifyFollowUpDue', () => {
         payload: expect.objectContaining({ title: 'No reply from Alice <alice@example.com>', emailId: 'sent-1', threadId: 't1' }),
       },
     ]);
+  });
+});
+
+describe('notifySnoozeReturned', () => {
+  const back = (over: Partial<Parameters<Service['notifySnoozeReturned']>[0][number]> = {}) => ({
+    accountId: 'acct-a', emailId: 'e1', threadId: 't1', sender: 'Erika', subject: 'Offer', ...over,
+  });
+
+  // Breaks: snoozed mail comes back without a word, or a click on the
+  // notification does not open it.
+  it('announces one conversation by its last mail, and opens it', async () => {
+    const svc = await load();
+    svc.setNotificationConfig({ mode: 'off' });
+    svc.notifySnoozeReturned([back({ emailId: 'own', sender: 'Me' }), back()]);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].opts).toMatchObject({ title: 'Back from snooze: Erika', body: 'Offer' });
+    h.notifications[0].handlers.get('click')!();
+    expect(h.state.win!.sent).toEqual([
+      { channel: 'notifications:open-email', payload: { accountId: 'acct-a', emailId: 'e1', threadId: 't1' } },
+    ]);
+  });
+
+  // Breaks: a notification with an empty title, for mail without a sender or a subject.
+  it('says something for empty fields', async () => {
+    const svc = await load();
+    svc.notifySnoozeReturned([back({ sender: '', subject: '', threadId: null })]);
+    expect(h.notifications[0].opts).toMatchObject({ title: 'Back from snooze: unknown sender', body: '(no subject)' });
+  });
+
+  // Breaks: a wall of notifications after a night with the app closed. The same
+  // thread id in two accounts is two conversations.
+  it('announces several in one, with whose they are', async () => {
+    const svc = await load();
+    svc.setNotificationConfig({ accounts: { 'acct-a': { notify: true, label: 'Work' }, 'acct-b': { notify: true, label: 'Home' } } });
+    svc.notifySnoozeReturned([back(), back({ accountId: 'acct-b', sender: '' }), back({ threadId: 't2', emailId: 'e2', sender: 'Max' })]);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].opts).toMatchObject({ title: '3 snoozed emails are back', body: 'From Erika, unknown sender, Max · Work, Home' });
+    h.notifications[0].handlers.get('click')!();
+    expect(h.state.win!.shown).toBe(true);
+    expect(h.state.win!.sent).toHaveLength(0);
+  });
+
+  it('says nothing when nothing came back', async () => {
+    const svc = await load();
+    svc.notifySnoozeReturned([]);
+    expect(h.notifications).toHaveLength(0);
+  });
+});
+
+describe('mail without an AI verdict, and mail already dealt with', () => {
+  const important = async () => {
+    const svc = await load();
+    svc.setNotificationConfig({ mode: 'important' });
+    return svc;
+  };
+  const unsorted = (over: Parameters<typeof mail>[0] = {}) => mail({ categories: undefined, noVerdict: true, ...over });
+
+  // Breaks: with "Important only", the default, somebody without AI is never notified.
+  it('announces unread Inbox mail no verdict will come for, once, and still groups a burst', async () => {
+    const svc = await important();
+    svc.notifyNewMail(unsorted());
+    svc.notifyNewMail(unsorted());
+    flush();
+    expect(h.notifications.map((n) => n.opts.title)).toEqual(['Alice']);
+    for (const emailId of ['b1', 'b2', 'b3']) svc.notifyNewMail(unsorted({ emailId }));
+    flush();
+    expect(h.notifications).toHaveLength(2);
+    expect(h.notifications[1]!.opts.title).toBe('3 new emails');
+  });
+
+  // Breaks (LT-063): "84 new important emails" with no AI set up, while the
+  // list says that nothing is important.
+  it('does not call a burst important when one of it has no verdict', async () => {
+    const svc = await important();
+    for (const emailId of ['b1', 'b2']) svc.notifyNewMail(mail({ emailId }));
+    svc.notifyNewMail(unsorted({ emailId: 'b3' }));
+    flush();
+    for (const emailId of ['c1', 'c2', 'c3']) svc.notifyNewMail(mail({ emailId }));
+    flush();
+    expect(h.notifications.map((n) => n.opts.title)).toEqual(['3 new emails', '3 new important emails']);
+  });
+
+  // Breaks: the user's own filter files a newsletter or marks it read, and it pings anyway.
+  it.each([['moved out of the Inbox', '|Newsletters|'], ['marked as read', '|INBOX|read|']])('says nothing about mail %s', async (_what, tags) => {
+    const svc = await important();
+    svc.notifyNewMail(unsorted({ tags }));
+    flush();
+    expect(h.notifications).toHaveLength(0);
+  });
+
+  // Breaks: mail read on the phone before it arrived here pings, in every mode.
+  it('says nothing about mail that is already read, whatever the mode or verdict', async () => {
+    const svc = await load();
+    svc.setNotificationConfig({ mode: 'all' });
+    svc.notifyNewMail(mail({ tags: '|INBOX|read|' }));
+    flush();
+    expect(h.notifications).toHaveLength(0);
+  });
+
+  // Breaks: "AI has not run yet" is taken for "no verdict", and every email pings on arrival.
+  it('waits on arrival while a verdict may still come', async () => {
+    const svc = await important();
+    svc.notifyNewMail(mail({ categories: undefined }));
+    flush();
+    expect(h.notifications).toHaveLength(0);
+  });
+});
+
+describe('the account of a new email', () => {
+  const arrive = (email: Record<string, unknown>, event: Record<string, unknown> = {}) =>
+    h.bus.handlers[0]![1]({ isNew: true, folder: 'INBOX', ...event, email: { id: 'new', fromAddress: 'bob@example.com', date: LAUNCH_SEC + 5, tags: '|INBOX|', ...email } });
+  beforeEach(() => { h.state.heldBy.clear(); });
+
+  // Breaks: one line per email is written on the main thread while a mailbox synchronizes.
+  it('writes one line for a burst of arrivals, not one per email', async () => {
+    const svc = await load();
+    svc.startNotificationService();
+    svc.setNotificationConfig({ mode: 'all' });
+    h.info.length = 0;
+    for (let index = 0; index < 20; index++) arrive({ id: `burst-${index}` });
+    flush();
+    expect(h.info).toHaveLength(1);
+    expect(h.info[0]).toContain('SHOWING 20 toast(s)');
+  });
+
+  // Breaks: "active" goes out as the account: switching notifications off for one account
+  // does nothing, the wrong account is named, and a click opens nothing.
+  it('is the one whose database holds it, so its own switch counts', async () => {
+    const svc = await load();
+    svc.setNotificationConfig({ mode: 'all', accounts: { 'acct-a': { notify: true, label: 'A' }, 'acct-b': { notify: false, label: 'B' } } });
+    svc.startNotificationService();
+    h.state.heldBy.set('new', 'acct-b').set('other', 'acct-a');
+    arrive({});
+    arrive({ id: 'other' });
+    flush();
+    expect(h.notifications.map((n) => n.opts.subtitle)).toEqual(['A']);
+    h.notifications[0]!.handlers.get('click')!();
+    expect(h.state.win!.sent).toContainEqual({ channel: 'notifications:open-email', payload: { accountId: 'acct-a', emailId: 'other', threadId: undefined } });
+  });
+
+  // Breaks: mail the user's filter took out of the Inbox pings on arrival, or later with
+  // the AI's verdict.
+  it('never announces mail a filter moved on arrival, not even as important', async () => {
+    const svc = await load();
+    svc.setNotificationConfig({ mode: 'all' });
+    svc.startNotificationService();
+    arrive({ tags: '|Projects|' });
+    svc.notifyNewMail(mail({ emailId: 'new', tags: '|Projects|' }));
+    arrive({ id: 'in-projects', tags: '|Projects|' }, { folder: 'Projects' }); // delivered there by the server
+    flush();
+    expect(h.notifications).toHaveLength(1);
   });
 });

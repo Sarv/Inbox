@@ -11,12 +11,12 @@ import { newMigratedDb, openTestDb } from '../../../src/test-support/test-db';
 // regression here is an icon on the wrong mail, an icon that never goes away
 // after Undo, or counts that disagree with the list.
 
-function addEmail(db: Database.Database, id: string, extra: { aiProcessedAt?: number; folderId?: string } = {}): void {
+function addEmail(db: Database.Database, id: string, extra: { aiProcessedAt?: number; aiCategories?: string; folderId?: string } = {}): void {
   db.prepare(`INSERT OR IGNORE INTO threads (id, subject, first_message_id, last_message_id, last_message_date)
     VALUES (?, 'S', '<a>', '<a>', 0)`).run(`t-${id}`);
-  db.prepare(`INSERT INTO emails (id, message_id, thread_id, folder_id, tags, subject, from_address, date, clean_body, raw_body, content_type, content_hash, ai_processed_at)
-    VALUES (?, ?, ?, ?, '|INBOX|', 'Subject', 'a@example.test', 1000, 'body text', 'body text', 'text', ?, ?)`)
-    .run(id, `<${id}@test>`, `t-${id}`, extra.folderId ?? 'f-inbox', `hash-${id}`, extra.aiProcessedAt ?? null);
+  db.prepare(`INSERT INTO emails (id, message_id, thread_id, folder_id, tags, subject, from_address, date, clean_body, raw_body, content_type, content_hash, ai_processed_at, ai_categories)
+    VALUES (?, ?, ?, ?, '|INBOX|', 'Subject', 'a@example.test', 1000, 'body text', 'body text', 'text', ?, ?, ?)`)
+    .run(id, `<${id}@test>`, `t-${id}`, extra.folderId ?? 'f-inbox', `hash-${id}`, extra.aiProcessedAt ?? null, extra.aiCategories ?? null);
 }
 
 describe('AI actions on the email row', () => {
@@ -69,8 +69,9 @@ describe('AI actions on the email row', () => {
     agent.recordAiActions(['e1', 'e2'], { kind: 'read', at: 100, auto: true });
     agent.recordAiActions(['e2'], { kind: 'draft', at: 120, auto: true });
     db.prepare("UPDATE emails SET ai_actions = '{broken' WHERE id = 'e3'").run();
-    addEmail(db, 'e4', { aiProcessedAt: 50 });
-    addEmail(db, 'e5', { aiProcessedAt: 60 });
+    addEmail(db, 'e4', { aiProcessedAt: 50, aiCategories: '||' });
+    addEmail(db, 'e5', { aiProcessedAt: 60, aiCategories: '|important|' });
+    addEmail(db, 'e6', { aiProcessedAt: 70 }); // closed without the AI, not sorted by it
     const counts = agent.getAiActionCounts();
     expect(counts.byKind.read).toBe(2);
     expect(counts.byKind.draft).toBe(1);

@@ -2,6 +2,7 @@ import type { ChatMessage } from '@sarv-in/email-chat-view';
 import type { EmailRecord, SendPgpRequest } from '@sarvinbox/core';
 
 import type { SignatureDetectionResult } from '../../services/ai-service';
+import type { EmailStore } from '../../store/types';
 
 import type { StandardTurns } from './chat-message-adapter';
 import type { ChatViewRules } from './chat-view-rules';
@@ -50,6 +51,8 @@ export interface EmailDetailContext {
   showInlineReply: boolean;
   inlineReplyMode: 'reply' | 'replyAll';
   setInlineReplyMode: (mode: 'reply' | 'replyAll') => void;
+  /** The box came with the conversation, for its saved draft; nobody asked for it yet. */
+  inlineReplyOpenedItself?: boolean;
   replyingToEmail: any | null;
   /** The open reply's seed draft — only ever the one written for
    *  `replyingToEmail` (see composer-target.ts). `draftMessageId` is the stored
@@ -135,7 +138,7 @@ export interface EmailDetailContext {
   handleReplyAll: (email?: any, usePopup?: boolean) => void;
   handleForward: (email?: any) => void;
   handleInlineForward: (email?: any) => void;
-  handleCloseInlineReply: () => void;
+  handleCloseInlineReply: (opts?: { dismissed?: boolean; kept?: boolean }) => void;
   handleCloseInlineForward: () => void;
   handlePrintEmail: (email: any) => void;
   handleDownloadEmail: (email: any) => void;
@@ -143,6 +146,10 @@ export interface EmailDetailContext {
   handleReportSpam: (emailId: string) => Promise<void>;
   /** Report-spam for the WHOLE open conversation (toolbar). */
   handleReportSpamThread: () => Promise<void>;
+  /** Move the open conversation to a folder. */
+  handleMoveThread: (folderId: string) => Promise<void>;
+  /** Copy the open conversation to a folder. */
+  handleCopyThread: (folderId: string) => Promise<void>;
   /** Snooze every message in the open conversation. */
   handleSnoozeThread: (snoozeUntil: number) => Promise<void>;
   /** Unsnooze every message in the open conversation. */
@@ -165,15 +172,15 @@ export interface EmailDetailContext {
   handlePreviousEmail: () => void;
   hasNextEmail: boolean;
   hasPreviousEmail: boolean;
-  currentEmailPosition: number;
-  totalEmailCount: number;
+  /** "3 of 120" in the list it was opened from; null when it is not in that list. */
+  listPosition: string | null;
 
   // Store actions (passed through)
-  markAsRead: (emailId: string, read: boolean) => Promise<void>;
+  markAsRead: EmailStore['markAsRead'];
   deleteEmail: (emailId: string) => Promise<void>;
   archiveEmail: (emailId: string) => Promise<void>;
   fetchEmailBody: (emailId: string) => void;
-  snoozeEmail: (emailId: string, snoozeUntil: number) => Promise<void>;
-  unsnoozeEmail: (emailId: string) => Promise<void>;
+  /** "Try again" on a message whose text could not be loaded: forgets the failure, then fetches. */
+  retryBody: (emailId: string) => void;
   markAsStarred: (emailId: string, starred: boolean) => Promise<void>;
 }

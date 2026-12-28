@@ -1,9 +1,10 @@
-import { hasTag, type EmailRecord } from '@sarvinbox/core';
+import { hasTag, type EmailRecord, type FilterRule } from '@sarvinbox/core';
 
 import type { AssistantReadReceipt } from './assistant-mail-actions';
-import { setEmailLabel } from './email-labels';
+import { setEmailLabel, type EmailLabelStorage } from './email-labels';
 import type { InboxAgentSpamRevert } from './inbox-assistant-change-sets';
-import { applyUserSpamVerdict, revertUserSpamVerdict, type VerdictDeps } from './spam-verdict-actions';
+import { keepInInbox } from './late-spam-filing';
+import { applyUserSpamVerdict, revertUserSpamVerdict, settleSenders, type VerdictDeps } from './spam-verdict-actions';
 
 /**
  * The Inbox Agent's label, snooze and spam writes for one account, each the
@@ -15,13 +16,14 @@ import { applyUserSpamVerdict, revertUserSpamVerdict, type VerdictDeps } from '.
 export interface AgentMailStorage {
   getEmail(id: string): Promise<EmailRecord | null>;
   updateEmail(id: string, updates: { tags: string }): Promise<unknown>;
-  getLabels(): Promise<Array<{ id: string; name: string }>>;
+  getLabels(): Promise<Array<{ id: string } & Awaited<ReturnType<EmailLabelStorage['getLabels']>>[number]>>;
   createLabel(input: { name: string }, syncedToServer?: boolean): Promise<unknown>;
   deleteLabel(id: string): Promise<void>;
   /** Emails carrying a tag (labels are tags). */
   countEmailsWithFolderTag(tag: string): Promise<number>;
+  getFilterRules(): Promise<Array<Pick<FilterRule, 'actions'>>>;
   snoozeEmail(id: string, until: number): Promise<unknown>;
-  unsnoozeEmail(id: string, markUnread?: boolean): Promise<void>;
+  unsnoozeEmail(id: string, cameBack?: boolean): Promise<unknown>;
 }
 
 export interface AgentMailTarget {
@@ -30,6 +32,8 @@ export interface AgentMailTarget {
   assertCurrent(): Promise<void>;
   /** Told after each email that changed, with its new tags (the mail list refresh). */
   onWritten?(emailId: string, tags: string): void;
+  /** Told after the account's labels changed (the sidebar, the chips on the rows). */
+  onLabelsChanged?(): void;
 }
 
 /**
@@ -62,6 +66,7 @@ export async function labelAgentEmails(target: AgentMailTarget, emailIds: string
   return eachAgentEmail(target, emailIds, async emailId => {
     const outcome = await setEmailLabel(target.storage, emailId, label.name, on);
     if (outcome === 'missing') throw new Error('Email not found');
+    if (outcome === 'filed') throw new Error('In the folder of the label');
     return outcome === 'changed';
   });
 }
@@ -71,15 +76,19 @@ export async function createAgentLabel(target: AgentMailTarget, name: string): P
   await target.assertCurrent();
   if (await labelNamed(target.storage, name)) return false;
   await target.storage.createLabel({ name }, false);
+  target.onLabelsChanged?.();
   return true;
 }
 
-/** Deletes a label the agent created, unless an email still carries it (the user labelled one meanwhile). */
+/** Deletes a label the agent created, unless an email still carries it or a filter applies it (the user used it meanwhile). */
 export async function dropAgentLabel(target: AgentMailTarget, name: string): Promise<void> {
   await target.assertCurrent();
   const label = (await target.storage.getLabels()).find(item => item.name === name);
   if (!label || await target.storage.countEmailsWithFolderTag(name) > 0) return;
+  // Deleting a label takes it out of the filters, which nobody asked for here.
+  if ((await target.storage.getFilterRules()).some(rule => rule.actions.some(action => action.type === 'applyLabel' && action.value === label.name))) return;
   await target.storage.deleteLabel(label.id);
+  target.onLabelsChanged?.();
 }
 
 /** Snooze until a time (unix seconds), or wake now with null, which leaves read or unread as it is. */
@@ -99,17 +108,27 @@ export function snoozeAgentEmails(target: AgentMailTarget, emailIds: string[], u
   });
 }
 
-/** Report spam / Not spam, through the one verdict path the mail view uses. */
-export function agentSpamVerdicts(
+/**
+ * Report spam / Not spam, through the one verdict path the mail view uses. The
+ * senders are settled together at the end, for the mail whose verdict held: who
+ * started a conversation is only seen with all of it at hand.
+ */
+export async function agentSpamVerdicts(
   target: AgentMailTarget, deps: VerdictDeps, emailIds: string[], verdict: 'spam' | 'ham',
   onVerdict?: (email: EmailRecord) => Promise<void>,
 ): Promise<AssistantReadReceipt> {
-  return eachAgentEmail(target, emailIds, async emailId => {
-    const outcome = await applyUserSpamVerdict(deps, emailId, verdict);
+  const judged: EmailRecord[] = [];
+  const receipt = await eachAgentEmail(target, emailIds, async emailId => {
+    const outcome = await applyUserSpamVerdict(deps, emailId, verdict, { senders: false });
     if (!outcome.success) throw new Error('Verdict failed');
-    if (outcome.email) { try { await onVerdict?.(outcome.email); } catch { /* Learning only. */ } }
+    if (outcome.email) {
+      judged.push(outcome.email);
+      try { await onVerdict?.(outcome.email); } catch { /* Learning only. */ }
+    }
     return true;
   });
+  if (judged.length > 0) await settleSenders(deps, judged, verdict);
+  return receipt;
 }
 
 export function revertAgentSpamVerdicts(target: AgentMailTarget, deps: VerdictDeps, rows: InboxAgentSpamRevert[]): Promise<AssistantReadReceipt> {
@@ -117,6 +136,7 @@ export function revertAgentSpamVerdicts(target: AgentMailTarget, deps: VerdictDe
   return eachAgentEmail(target, [...byId.keys()], async emailId => {
     const outcome = await revertUserSpamVerdict(deps, byId.get(emailId)!);
     if (!outcome.success) throw new Error('Undo failed');
+    if (outcome.moved) await keepInInbox(target.storage, [emailId]);
     return true;
   });
 }

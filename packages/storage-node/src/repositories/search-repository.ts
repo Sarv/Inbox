@@ -1,14 +1,17 @@
 // Search Repository — FTS5-powered full-text search with relevance ranking
 
-import type { EmailRecord, SearchQuery } from '@sarvinbox/core';
-import { createLogger, sanitizeTagName } from '@sarvinbox/core';
+import {
+  classifyFolder, createLogger, errorDiagnostic, sanitizeTagName, type EmailRecord, type SearchQuery, type StandardFolderType,
+} from '@sarvinbox/core';
 
 import { applyFtsSchema, FTS_REBUILD_SQL } from '../fts-schema';
 
 import { BaseRepository, type DatabaseAccessor } from './base-repository';
-import { rawBodyLengthExpression } from './body-metrics';
+import { attachmentBytesExpression, cleanBodyLengthExpression, rawBodyLengthExpression } from './body-metrics';
 import { cleanBodyExpression } from './body-storage';
-import { conversationFoldersIn, threadMetaSharedSql } from './thread-sql';
+import {
+  conversationFoldersIn, listDateSql, listingExclusion, notSnoozedSql, otherSpecialFoldersExclusion, ownFoldersExclusion, threadMetaSharedSql,
+} from './thread-sql';
 
 const logger = createLogger('search-repository');
 
@@ -36,6 +39,90 @@ const FTS_JOIN = 'emails.rowid = emails_fts.rowid';
 const FTS_RELEVANCE = 'bm25(emails_fts, 0, 10, 5, 3, 3, 2, 2, 1)';
 
 /**
+ * Scripts written without spaces between words (or, for Korean, with endings
+ * glued to them). The index holds a whole run of such text as ONE token, so an
+ * index lookup finds a word only where a run happens to start with it. Words in
+ * these scripts are looked for as text (LIKE) instead.
+ */
+const UNSPACED_SCRIPT =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
+/** Typed boolean words are dropped, not honoured (see SearchRepository tests). */
+const OPERATOR_WORDS = new Set(['and', 'or', 'not', 'near']);
+
+/** What a typed text asks for: an index query, and the words the index cannot look up. */
+interface TextMatch {
+  /** FTS5 MATCH expression; '' when no word can use the index. */
+  fts: string;
+  /** Words matched as text in the indexed fields; every one is required. */
+  like: string[];
+}
+
+/**
+ * The words of a typed text: letters, combining marks and digits of EVERY
+ * script; everything else (punctuation, FTS5 operators) separates words. Marks
+ * belong to their word: Hindi vowel signs are marks, and dropping them broke
+ * every Hindi word apart. Composed form (NFC), as mail is written.
+ */
+function searchWords(text: string): string[] {
+  return text
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((word) => /[\p{L}\p{N}]/u.test(word) && !OPERATOR_WORDS.has(word.toLowerCase()));
+}
+
+/**
+ * One word as an FTS5 term: always quoted, then prefixed (`"over"*` finds
+ * "overtime"). Quoted so that no typed word is ever read as FTS5 syntax; a word
+ * holds letters, marks and digits only ({@link searchWords}), so it cannot close
+ * the quotes. The tokenizer splits a Hindi word at its vowel signs, and the
+ * pieces stay one phrase.
+ *
+ * EXCEPT a single letter, which is never prefixed. `a*` matches nearly every
+ * token in the vocabulary, so at 100k emails FTS hands back a candidate set of
+ * essentially the whole mailbox, which then has to be sorted and have a page of
+ * bodies read off it: the one query shape here that scales with mailbox size
+ * instead of with match count. A one-letter prefix cannot narrow anything
+ * either. Marks do not count: the tokenizer drops them.
+ */
+function ftsTerm(word: string): string {
+  const letters = [...word.replace(/\p{M}/gu, '')].length;
+  return letters > 1 ? `"${word}"*` : `"${word}"`;
+}
+
+/** Split a typed text into what the index can answer and what has to be matched as text. */
+function textMatch(text: string): TextMatch {
+  const words = searchWords(text);
+  return {
+    // Joined with a space: FTS5's implicit AND.
+    fts: words.filter((word) => !UNSPACED_SCRIPT.test(word)).map(ftsTerm).join(' '),
+    like: words.filter((word) => UNSPACED_SCRIPT.test(word)),
+  };
+}
+
+/**
+ * The words for a search that cannot use the index at all (it is missing, or no
+ * word can be looked up in it). A text of punctuation only ("###") has no words;
+ * it is then looked for as typed.
+ */
+function likeWords(text: string): string[] {
+  const words = searchWords(text);
+  return words.length > 0 ? words : text.split(/\s+/).filter(Boolean);
+}
+
+/** Scripts whose index tokens are whole words (Hindi tokens are pieces of one). */
+const WHOLE_WORD_SCRIPTS =
+  /^[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Armenian}\p{Script=Georgian}]+$/u;
+
+/** What a search of all mail leaves out, by what the folder is for and not by its name. */
+const NOT_SEARCHED: readonly StandardFolderType[] = ['trash', 'spam', 'drafts'];
+
+/** Whether an index token looks like a word a person types, not an id: letters only, and pronounceable in Latin. */
+const isTypedWord = (term: string): boolean =>
+  WHOLE_WORD_SCRIPTS.test(term) && (!/^[a-z]+$/.test(term) || /[aeiouy]/.test(term));
+
+/**
  * Repository for FTS5-powered search
  */
 export class SearchRepository extends BaseRepository {
@@ -51,8 +138,8 @@ export class SearchRepository extends BaseRepository {
    * built for THIS database's Drafts and Sent folders so a search row's "(N)"
    * is the same conversation-member count the list row shows.
    */
-  private threadMeta(): string {
-    return threadMetaSharedSql(conversationFoldersIn(this.db));
+  private threadMeta(folderPath?: string): string {
+    return threadMetaSharedSql(conversationFoldersIn(this.db), folderPath);
   }
 
   /**
@@ -104,57 +191,50 @@ export class SearchRepository extends BaseRepository {
     }
   }
 
-  /** SQL fragment to exclude special folders */
-  private getExcludeSpecialFolders(currentFolderPath?: string): string {
-    const exclusions = [
-      'Trash', 'Spam', 'Drafts', 'Sent',
-      '[Gmail]/Trash', '[Gmail]/Spam', '[Gmail]/Drafts', '[Gmail]/Sent Mail',
-      'Junk', 'Junk Email', 'Deleted Items', 'Sent Items',
-    ];
-    return exclusions
-      .filter(f => f !== currentFolderPath)
-      .map(f => `AND instr(emails.tags, '|${f}|') = 0`)
-      .join('\n      ');
+  /**
+   * This mailbox's folders of the given roles, whatever its server calls them:
+   * `INBOX.Trash`, `Papierkorb` with the Trash attribute, `Clients/Sent`. A list
+   * of names knows only the names on it. `INBOX.Sent` is judged by its own name
+   * too, because its path has no `/` to take the last part of.
+   */
+  private foldersOfRole(roles: readonly StandardFolderType[]): Array<{ id: string; path: string }> {
+    const folders = this.db.prepare('SELECT id, name, path, special_use AS specialUse FROM folders').all() as
+      Array<{ id: string; name: string; path: string; specialUse: string | null }>;
+    return folders.filter((folder) => {
+      const role = classifyFolder(folder) ?? classifyFolder({ path: folder.name });
+      return role !== null && roles.includes(role);
+    });
+  }
+
+  /** SQL (leading `AND`) for mail that is in none of these folders. */
+  private notInFolders(paths: Iterable<string>, params: unknown[]): string {
+    return [...paths].map((path) => {
+      params.push(`|${path}|`);
+      return ` AND instr(emails.tags, ?) = 0`;
+    }).join('');
+  }
+
+  /** SQL condition (no leading `AND`) for mail that has all the words of a text, through the index where it can be used. */
+  private textSql(match: TextMatch, params: unknown[]): string {
+    // By rowid, as FTS_JOIN explains: naming the stored email_id here would
+    // read the whole text of every message carrying the word.
+    if (match.fts) params.push(match.fts);
+    const inIndex = match.fts ? 'emails.rowid IN (SELECT rowid FROM emails_fts WHERE emails_fts MATCH ?)' : '1=1';
+    return `(${inIndex}${this.likeSql(match.like, params)})`;
   }
 
   /**
-   * Escape FTS5 query special characters.
-   *
-   * FTS5 parses these chars as operators/syntax: " ( ) : * . , { } [ ] ^ ~ +
-   * plus AND/OR/NOT/NEAR keywords. LLM-generated queries (from the reply
-   * drafter) frequently contain slashes, dashes, quotes, etc. — so we strip
-   * everything that isn't alphanumeric or whitespace before wrapping each
-   * remaining token as an exact-match phrase.
+   * SQL (leading `AND`) requiring every word in one of the fields the index
+   * holds, for words that cannot use it. NULL fields are empty text, so the
+   * fragment can be negated without dropping mail that lacks a subject.
    */
-  private escapeFTSQuery(query: string): string {
-    const escaped = query
-      .replace(/[^A-Za-z0-9\s]/g, ' ')   // strip punctuation / FTS operators
-      .replace(/\bAND\b/gi, '')
-      .replace(/\bOR\b/gi, '')
-      .replace(/\bNOT\b/gi, '')
-      .replace(/\bNEAR\b/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (!escaped) return '';
-
-    const words = escaped.split(/\s+/).filter(w => w.length > 0);
-    if (words.length === 0) return '';
-
-    // PREFIX-match each token (FTS5 `term*`) joined with implicit AND, so a
-    // partial word like "overt" matches "overtime"/"overtake" — what the search
-    // suggestions already imply. Exact quoted phrases ("overt") only matched the
-    // literal token and returned nothing for a partial word. Tokens are already
-    // stripped to [A-Za-z0-9], so appending * can't inject an FTS operator.
-    //
-    // EXCEPT a single character, which is never prefixed. `a*` matches nearly
-    // every token in the vocabulary, so at 100k emails FTS hands back a
-    // candidate set of essentially the whole mailbox, which then has to be
-    // sorted and have a page of bodies read off it — the one query shape here
-    // that scales with mailbox size instead of with match count. A one-letter
-    // prefix is also the least useful: it cannot narrow anything. Matching it
-    // exactly keeps the query bounded to a single posting list.
-    return words.map(w => (w.length > 1 ? `${w}*` : w)).join(' ');
+  private likeSql(words: readonly string[], params: unknown[]): string {
+    const fields = ['emails.subject', cleanBodyExpression(), 'emails.from_name', 'emails.from_address',
+      'emails.to_address', 'emails.cc_address', 'emails.attachment_names'];
+    return words.map((word) => {
+      params.push(...fields.map(() => this.likeContains(word)));
+      return ` AND (${fields.map((field) => `COALESCE(${field}, '') LIKE ? ESCAPE '\\'`).join(' OR ')})`;
+    }).join('');
   }
 
   /**
@@ -162,14 +242,13 @@ export class SearchRepository extends BaseRepository {
    */
   search(query: SearchQuery): EmailRecord[] {
     if (query.collapseThreads) return this.searchThreads(query);
-    const textQuery = query.query?.trim();
-    const ftsQuery = textQuery ? this.escapeFTSQuery(textQuery) : '';
-    // FTS query was empty after escaping, fall back to LIKE
-    if (textQuery && !ftsQuery) return this.searchWithLike(query);
+    const text = query.query?.trim();
+    // No word the index can look up: match the text itself.
+    if (text && !textMatch(text).fts) return this.searchWithLike(query);
     try {
-      return this.searchPage(query, { ftsQuery });
+      return this.searchPage(query);
     } catch (error) {
-      logger.error('[SearchRepo] FTS search failed, falling back to LIKE:', error);
+      logger.error('[SearchRepo] FTS search failed, falling back to LIKE:', errorDiagnostic(error));
       return this.searchWithLike(query);
     }
   }
@@ -187,25 +266,9 @@ export class SearchRepository extends BaseRepository {
    * process for 25 seconds (2026-11-24, an Inbox Agent question that ran 48
    * such searches). Choosing the page first reads the bodies of 61, not 6,000.
    */
-  private searchPage(query: SearchQuery, match: { ftsQuery?: string; likeOnly?: boolean }): EmailRecord[] {
+  private searchPage(query: SearchQuery, likeOnly = false): EmailRecord[] {
     const params: unknown[] = [];
-    const useFTS = !!match.ftsQuery;
-    let from = 'FROM emails WHERE 1=1';
-    if (useFTS) {
-      from = `FROM emails_fts JOIN emails ON ${FTS_JOIN} WHERE emails_fts MATCH ?`;
-      params.push(match.ftsQuery);
-    }
-    // All folder/category/field/date/size filters (shared with count()).
-    from += this.appendFilters(query, params, { likeOnly: match.likeOnly });
-    const text = query.query?.trim();
-    if (match.likeOnly && text) {
-      // Free-text search over the same fields FTS indexes (subject, body, sender,
-      // cc, attachment names) so a fallback result set looks like an FTS one.
-      from += ` AND (emails.subject LIKE ? ESCAPE '\\' OR ${cleanBodyExpression()} LIKE ? ESCAPE '\\' OR emails.from_name LIKE ? ESCAPE '\\'`
-        + ` OR emails.from_address LIKE ? ESCAPE '\\' OR emails.cc_address LIKE ? ESCAPE '\\' OR emails.attachment_names LIKE ? ESCAPE '\\')`;
-      const like = this.likeContains(text);
-      params.push(like, like, like, like, like, like);
-    }
+    const { from, useFTS } = this.matchingRows(query, params, likeOnly);
 
     // Sorting
     const sortBy = query.sortBy || 'date';
@@ -253,11 +316,69 @@ export class SearchRepository extends BaseRepository {
     }
 
     const sql = `WITH search_hits AS MATERIALIZED (${page})
-      SELECT ${this.emailSelect('emails', query.headersOnly)}, ${this.threadMeta()}${useFTS ? ', search_hits.relevance_score' : ''}
+      SELECT ${this.emailSelect('emails', query.headersOnly)}, ${this.threadMeta(query.folderPath)}${useFTS ? ', search_hits.relevance_score' : ''}
       FROM search_hits JOIN emails ON emails.rowid = search_hits.search_rowid
       ORDER BY ${order('search_hits.')}`;
     const rows = this.db.prepare(sql).all(...params) as unknown[];
     return rows.map(row => this.rowToRecord(row));
+  }
+
+  /**
+   * `FROM … WHERE …` for everything a query matches: its text and all its
+   * filters. The ONE place the page, the conversation page and the total get
+   * their rows from, so none of them can count or show a different set.
+   *
+   * `likeOnly` matches the text without the index (it is missing or broken, or
+   * holds nothing for these words) over the same fields, so a fallback result
+   * looks like an index one.
+   */
+  private matchingRows(query: SearchQuery, params: unknown[], likeOnly: boolean): { from: string; useFTS: boolean } {
+    const text = query.query?.trim() ?? '';
+    const match: TextMatch = likeOnly ? { fts: '', like: likeWords(text) } : textMatch(text);
+    const useFTS = !!match.fts;
+    let from = 'FROM emails WHERE 1=1';
+    if (useFTS) {
+      from = `FROM emails_fts JOIN emails ON ${FTS_JOIN} WHERE emails_fts MATCH ?`;
+      params.push(match.fts);
+    }
+    from += this.appendFilters(query, params, { likeOnly });
+    from += this.likeSql(match.like, params);
+    if (!query.serverMatchIds?.length) return { from, useFTS };
+
+    // Both sets by rowid. A score from the index would compare the two sets by
+    // something only one of them has, so the order is never by relevance here.
+    params.push(JSON.stringify(query.serverMatchIds));
+    const byServer = `FROM emails WHERE emails.id IN (SELECT value FROM json_each(?))${this.appendFilters(query, params, { likeOnly, wordsChecked: true })}`;
+    return {
+      from: `FROM emails WHERE emails.rowid IN (SELECT emails.rowid ${from} UNION SELECT emails.rowid ${byServer})`,
+      useFTS: false,
+    };
+  }
+
+  /**
+   * Of the messages a mail server matched in one folder, the ones to take on the
+   * server's word (`SearchQuery.serverMatchIds`), newest first: only their
+   * headers are here, or the words are in them but the server knows more (the
+   * real size). Mail whose whole text is here without the words is left out:
+   * many servers match the middle of a word, and hidden headers.
+   */
+  serverMatches(folderId: string, uids: readonly number[], text: string | undefined): string[] {
+    const typed = text?.trim() ?? '';
+    const read = (likeOnly: boolean): string[] => {
+      const params: unknown[] = [folderId, JSON.stringify(uids)];
+      const words = likeOnly || (typed && !textMatch(typed).fts) ? { fts: '', like: likeWords(typed) } : textMatch(typed);
+      const rows = this.db.prepare(`SELECT emails.id FROM emails
+        WHERE emails.folder_id = ? AND emails.uid IN (SELECT value FROM json_each(?))
+          AND (COALESCE(${cleanBodyLengthExpression('emails', this.bodyLengthsReady())}, 0) = 0 OR ${this.textSql(words, params)})
+        ORDER BY emails.uid DESC`).all(...params) as Array<{ id: string }>;
+      return rows.map((row) => row.id);
+    };
+    try {
+      return read(false);
+    } catch (error) {
+      logger.error('[SearchRepo] server matches: the index failed, matching the text itself:', errorDiagnostic(error));
+      return read(true);
+    }
   }
 
   /** Select a page of matching conversation keys before hydrating its members.
@@ -265,30 +386,20 @@ export class SearchRepository extends BaseRepository {
    * that conversation's visible matches, rather than just a representative. */
   private searchThreads(query: SearchQuery, likeOnly = false): EmailRecord[] {
     const text = query.query?.trim();
-    const ftsQuery = !likeOnly && text ? this.escapeFTSQuery(text) : '';
-    if (!likeOnly && text && !ftsQuery) return this.searchThreads(query, true);
-    const useFTS = !!ftsQuery;
-    const params: any[] = [];
+    if (!likeOnly && text && !textMatch(text).fts) return this.searchThreads(query, true);
+    const params: unknown[] = [];
     const { column, direction } = this.safeOrderBy(query.sortBy, query.sortOrder, SEARCH_SORT_COLUMNS, 'date');
-    let from = 'FROM emails WHERE 1=1';
-    if (useFTS) {
-      from = `FROM emails_fts JOIN emails ON ${FTS_JOIN} WHERE emails_fts MATCH ?`;
-      params.push(ftsQuery);
-    }
-    from += this.appendFilters(query, params, { likeOnly });
-    if (likeOnly && text) {
-      from += ` AND (emails.subject LIKE ? ESCAPE '\\' OR ${cleanBodyExpression()} LIKE ? ESCAPE '\\' OR emails.from_name LIKE ? ESCAPE '\\'`
-        + ` OR emails.from_address LIKE ? ESCAPE '\\' OR emails.cc_address LIKE ? ESCAPE '\\' OR emails.attachment_names LIKE ? ESCAPE '\\')`;
-      const match = this.likeContains(text);
-      params.push(match, match, match, match, match, match);
-    }
+    const { from, useFTS } = this.matchingRows(query, params, likeOnly);
 
     const relevance = useFTS ? FTS_RELEVANCE : '0';
+    // A list places mail that came back from a snooze by that moment; a search
+    // somebody typed is read by the date mail was sent.
+    const date = query.listed ? listDateSql('emails') : 'emails.date';
     const relevanceSort = useFTS && query.sortBy === 'relevance';
     const rank = relevanceSort ? `${relevance}
       - (CASE WHEN instr(emails.tags, '|starred|') > 0 THEN 4.0 ELSE 0 END)
       - (CASE WHEN instr(emails.tags, '|important|') > 0 THEN 2.0 ELSE 0 END)
-      - (CASE WHEN instr(emails.tags, '|read|') = 0 THEN 1.0 ELSE 0 END)` : `emails.${column}`;
+      - (CASE WHEN instr(emails.tags, '|read|') = 0 THEN 1.0 ELSE 0 END)` : column === 'date' ? date : `emails.${column}`;
     const order = (alias: string, threads = false) => `${alias}.search_rank ${relevanceSort ? 'ASC' : direction}, ${alias}.search_date DESC, ${alias}.${threads ? 'search_thread' : 'search_id'} DESC`;
     let page = `SELECT * FROM search_ranked WHERE search_position = 1 ORDER BY ${order('search_ranked', true)}`;
     if (query.limit || query.offset) {
@@ -305,14 +416,14 @@ export class SearchRepository extends BaseRepository {
     // cursor once; body hydration and thread metadata run only for page members.
     const sql = `WITH search_matches AS MATERIALIZED (
       SELECT emails.id AS search_id, ${SEARCH_THREAD_KEY} AS search_thread,
-        emails.date AS search_date, ${rank} AS search_rank, ${relevance} AS relevance_score
+        ${date} AS search_date, ${rank} AS search_rank, ${relevance} AS relevance_score
       ${from}
     ), search_ranked AS (
       SELECT search_matches.*, ROW_NUMBER() OVER (
         PARTITION BY search_thread ORDER BY ${order('search_matches')}
       ) AS search_position FROM search_matches
     ), search_page AS (${page})
-    SELECT ${this.emailSelect('emails', query.headersOnly)}, ${this.threadMeta()}, search_matches.relevance_score
+    SELECT ${this.emailSelect('emails', query.headersOnly)}, ${this.threadMeta(query.folderPath)}, search_matches.relevance_score
     FROM search_page JOIN search_matches ON search_matches.search_thread = search_page.search_thread
     JOIN emails ON emails.id = search_matches.search_id
     ORDER BY ${order('search_page', true)}, ${order('search_matches')}`;
@@ -321,7 +432,7 @@ export class SearchRepository extends BaseRepository {
       return (this.db.prepare(sql).all(...params) as any[]).map((row) => this.rowToRecord(row));
     } catch (error) {
       if (likeOnly) throw error;
-      logger.error('[SearchRepo] Thread search failed, falling back to LIKE:', error);
+      logger.error('[SearchRepo] Thread search failed, falling back to LIKE:', errorDiagnostic(error));
       return this.searchThreads(query, true);
     }
   }
@@ -336,11 +447,14 @@ export class SearchRepository extends BaseRepository {
    * dropped `cc`, `threadIds`, `noCategory` and `folderIds` — so the moment FTS
    * was unavailable, a scoped search quietly returned mail from outside its
    * scope. `likeOnly` is the only difference the fallback needs.
+   *
+   * `wordsChecked` is for mail the server matched: who it is from and to, its
+   * subject and its size are the server's answer, not to be checked again.
    */
   private appendFilters(
     query: SearchQuery,
     params: any[],
-    options: { likeOnly?: boolean } = {},
+    options: { likeOnly?: boolean; wordsChecked?: boolean } = {},
   ): string {
     let sql = '';
 
@@ -348,13 +462,8 @@ export class SearchRepository extends BaseRepository {
     if (query.scope === 'mailbox') {
       // Assistant research includes Sent and Archive. Keep normal list/search
       // semantics unchanged, and honour provider-specific special-use folders.
-      const excluded = this.db.prepare(`SELECT id, path FROM folders
-        WHERE LOWER(COALESCE(special_use, '')) IN ('\\trash', '\\junk', '\\drafts')`).all() as Array<{ id: string; path: string }>;
-      const paths = new Set(['Trash', 'Spam', 'Drafts', '[Gmail]/Trash', '[Gmail]/Spam', '[Gmail]/Drafts', 'Junk', 'Junk Email', 'Deleted Items', ...excluded.map(folder => folder.path)]);
-      for (const path of paths) {
-        sql += ` AND instr(emails.tags, ?) = 0`;
-        params.push(`|${path}|`);
-      }
+      const excluded = this.foldersOfRole(NOT_SEARCHED);
+      sql += this.notInFolders(new Set(['Trash', 'Spam', 'Drafts', '[Gmail]/Trash', '[Gmail]/Spam', '[Gmail]/Drafts', 'Junk', 'Junk Email', 'Deleted Items', ...excluded.map(folder => folder.path)]), params);
       for (const folder of excluded) {
         sql += ` AND emails.folder_id != ?`;
         params.push(folder.id);
@@ -367,12 +476,21 @@ export class SearchRepository extends BaseRepository {
         sql += ` AND instr(emails.tags, '|' || ? || '|') > 0`;
         params.push(query.folderPath);
       }
+      if (query.listed) sql += ` AND ${notSnoozedSql('emails.tags')}`;
     } else if (query.folderPath) {
       sql += ` AND instr(emails.tags, '|' || ? || '|') > 0`;
       params.push(query.folderPath);
-      sql += ` ${this.getExcludeSpecialFolders(query.folderPath)}`;
+      // The same exclusions as that folder's list; only a list leaves out snoozed mail.
+      const exclusion = query.listed ? listingExclusion : otherSpecialFoldersExclusion;
+      sql += ` ${exclusion(query.folderPath, 'emails.tags', conversationFoldersIn(this.db))}`;
     } else if (query.scope === 'all' || (!query.folderPath && !query.folderIds?.length)) {
-      sql += ` ${this.getExcludeSpecialFolders()}`;
+      // What "All Email" leaves out: Trash, Spam, Drafts and Sent, under the
+      // standard names and this account's own.
+      sql += ` ${otherSpecialFoldersExclusion(undefined, 'emails.tags')} ${ownFoldersExclusion('emails.tags', conversationFoldersIn(this.db))}`;
+      if (query.listed) sql += ` AND ${notSnoozedSql('emails.tags')}`;
+      // Asked for by name, "all mail without Sent" leaves out mail that is in
+      // Sent as well as in the inbox too.
+      if (query.scope === 'all') sql += this.notInFolders(this.foldersOfRole([...NOT_SEARCHED, 'sent']).map((folder) => folder.path), params);
     }
 
     // Legacy folderIds support
@@ -420,23 +538,15 @@ export class SearchRepository extends BaseRepository {
     // while a reader types `tag:VIP`, but a Gmail label carried into tags keeps
     // its own case ('Work/Clients') and has to stay reachable exactly as typed.
     // Both probes run on a row the query is already reading, so the OR is free.
-    if (query.tags && query.tags.length > 0) {
-      for (const rawTag of query.tags) {
-        // Sanitised the same way it was stored: a tag name containing the `|`
-        // delimiter was written with it replaced, so probing for the raw name
-        // would never match what is actually on the row.
-        const tag = sanitizeTagName(rawTag).trim();
-        if (!tag) continue;
-        const lowered = tag.toLowerCase();
-        if (lowered === tag) {
-          sql += ` AND instr(emails.tags, '|' || ? || '|') > 0`;
-          params.push(tag);
-        } else {
-          sql += ` AND (instr(emails.tags, '|' || ? || '|') > 0
-                        OR instr(emails.tags, '|' || ? || '|') > 0)`;
-          params.push(tag, lowered);
-        }
-      }
+    for (const names of [...(query.tags ?? []).map((tag) => [tag]), ...(query.tagGroups ?? [])]) {
+      // Sanitised the same way it was stored: a tag name containing the `|`
+      // delimiter was written with it replaced, so probing for the raw name
+      // would never match what is actually on the row.
+      const typed = names.map((name) => sanitizeTagName(name).trim()).filter(Boolean);
+      const probes = [...new Set(typed.flatMap((tag) => [tag, tag.toLowerCase()]))];
+      if (probes.length === 0) continue;
+      sql += ` AND (${probes.map(() => `instr(emails.tags, '|' || ? || '|') > 0`).join(' OR ')})`;
+      params.push(...probes);
     }
 
     if (query.threadIds && query.threadIds.length > 0) {
@@ -444,22 +554,37 @@ export class SearchRepository extends BaseRepository {
       params.push(...query.threadIds);
     }
 
-    if (query.from) {
+    if (query.from && !options.wordsChecked) {
       sql += ` AND (emails.from_address LIKE ? ESCAPE '\\' OR emails.from_name LIKE ? ESCAPE '\\')`;
       params.push(this.likeContains(query.from), this.likeContains(query.from));
     }
 
-    if (query.to) {
+    if (query.to && !options.wordsChecked) {
       sql += ` AND emails.to_address LIKE ? ESCAPE '\\'`;
       params.push(this.likeContains(query.to));
     }
 
-    if (query.cc) {
+    if (query.cc && !options.wordsChecked) {
       sql += ` AND emails.cc_address LIKE ? ESCAPE '\\'`;
       params.push(this.likeContains(query.cc));
     }
 
-    if (query.subject) {
+    // The user's own addresses (`from:me`, `to:me`), whole: me@x.example is not
+    // some@x.example. The recipient columns hold a list, so there the address
+    // must stand between characters no address has.
+    if (query.fromAddresses) {
+      sql += ` AND LOWER(emails.from_address) IN (${query.fromAddresses.map(() => '?').join(',')})`;
+      params.push(...query.fromAddresses.map((address) => address.toLowerCase()));
+    }
+    if (query.toAddresses) {
+      const recipients = `LOWER(',' || COALESCE(emails.to_address, '') || ',' || COALESCE(emails.cc_address, '') || ',')`;
+      sql += ` AND (${query.toAddresses.map(() => `${recipients} GLOB ?`).join(' OR ') || '0'})`;
+      for (const address of query.toAddresses) {
+        params.push(`*[^a-z0-9._+-]${address.toLowerCase().replace(/[*?[]/g, '[$&]')}[^a-z0-9.-]*`);
+      }
+    }
+
+    if (query.subject && !options.wordsChecked) {
       sql += ` AND emails.subject LIKE ? ESCAPE '\\'`;
       params.push(this.likeContains(query.subject));
     }
@@ -502,19 +627,13 @@ export class SearchRepository extends BaseRepository {
           params.push(this.likeContains(word), this.likeContains(word));
         }
       } else {
-        const negFts = this.escapeFTSQuery(query.doesntHave);
-        if (negFts) {
-          // By rowid, as FTS_JOIN explains: naming the stored email_id here
-          // read the whole text of every message carrying the excluded word.
-          sql += ` AND emails.rowid NOT IN (
-            SELECT rowid FROM emails_fts WHERE emails_fts MATCH ?
-          )`;
-          params.push(negFts);
-        }
+        const excluded = textMatch(query.doesntHave);
+        if (excluded.fts || excluded.like.length > 0) sql += ` AND NOT ${this.textSql(excluded, params)}`;
       }
     }
 
-    // Size filters (use length of raw_body as proxy).
+    // Size filters: the length of raw_body, and the attachments, which it does
+    // not hold.
     //
     // `length(raw_body)` cannot use an index — a function on a column defeats
     // every one — so it reads the FULL body of every candidate row just to
@@ -522,7 +641,8 @@ export class SearchRepository extends BaseRepository {
     // backfill has run this filter costs a single integer read. The expression
     // is chosen per database (never assumed) so results stay identical while
     // rows still have NULL lengths.
-    const sizeExpr = rawBodyLengthExpression('emails', this.bodyLengthsReady());
+    if (options.wordsChecked) return sql;
+    const sizeExpr = `${rawBodyLengthExpression('emails', this.bodyLengthsReady())} + ${attachmentBytesExpression('emails')}`;
     if (query.sizeMin) {
       sql += ` AND ${sizeExpr} >= ?`;
       params.push(query.sizeMin);
@@ -541,37 +661,23 @@ export class SearchRepository extends BaseRepository {
    * loaded page. Uses the exact same WHERE as search() via appendFilters.
    */
   count(query: SearchQuery): number {
-    const textQuery = query.query?.trim();
-    const useFTS = !!(textQuery && textQuery.length > 0);
-    const params: any[] = [];
-    let sql: string;
-    const counted = query.collapseThreads ? `COUNT(DISTINCT ${SEARCH_THREAD_KEY})` : 'COUNT(*)';
-
-    if (useFTS) {
-      const ftsQuery = this.escapeFTSQuery(textQuery!);
-      if (!ftsQuery) return this.countLike(query);
-      sql = `SELECT ${counted} as cnt FROM emails_fts JOIN emails ON ${FTS_JOIN} WHERE emails_fts MATCH ?`;
-      params.push(ftsQuery);
-    } else {
-      sql = `SELECT ${counted} as cnt FROM emails WHERE 1=1`;
-    }
-
-    sql += this.appendFilters(query, params);
-
+    const text = query.query?.trim();
+    if (text && !textMatch(text).fts) return this.countRows(query, true);
     try {
-      const row = this.db.prepare(sql).get(...params) as { cnt: number } | undefined;
-      return row?.cnt ?? 0;
+      return this.countRows(query, false);
     } catch (error) {
-      logger.error('[SearchRepo] count failed, falling back to LIKE length:', error);
-      return this.countLike(query);
+      logger.error('[SearchRepo] count failed, falling back to LIKE:', errorDiagnostic(error));
+      return this.countRows(query, true);
     }
   }
 
-  private countLike(query: SearchQuery): number {
-    const matches = this.searchWithLike({ ...query, limit: undefined, offset: undefined });
-    return query.collapseThreads
-      ? new Set(matches.map((email) => email.threadId || email.id)).size
-      : matches.length;
+  /** Counted in SQL on both paths: the fallback used to load every match in full to count them. */
+  private countRows(query: SearchQuery, likeOnly: boolean): number {
+    const params: unknown[] = [];
+    const counted = query.collapseThreads ? `COUNT(DISTINCT ${SEARCH_THREAD_KEY})` : 'COUNT(*)';
+    const { from } = this.matchingRows(query, params, likeOnly);
+    const row = this.db.prepare(`SELECT ${counted} as cnt ${from}`).get(...params) as { cnt: number } | undefined;
+    return row?.cnt ?? 0;
   }
 
   /**
@@ -581,14 +687,21 @@ export class SearchRepository extends BaseRepository {
    */
   private searchWithLike(query: SearchQuery): EmailRecord[] {
     if (query.collapseThreads) return this.searchThreads(query, true);
-    return this.searchPage(query, { likeOnly: true });
+    return this.searchPage(query, true);
   }
 
   /**
-   * Suggest search terms from FTS5 vocab table (prefix autocomplete)
+   * Words of the user's own mail that start with `partial`, the most used first.
+   *
+   * The index also holds every tracking id, message id and base64 scrap that
+   * was ever in a body, and in alphabetical order those come first ("2x5tbemh…").
+   * So only {@link isTypedWord words a person would type} are offered, and only
+   * ones that occur in more than one email.
    */
   suggestTerms(partial: string): string[] {
-    if (!partial || partial.length < 2) return [];
+    // As the index stores its words: lower case, no diacritics.
+    const prefix = (partial || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+    if (prefix.length < 2) return [];
     try {
       // Nothing else creates the vocab vtable — ensure it lazily (cheap:
       // it's a zero-copy view over the emails_fts index, no backfill).
@@ -596,14 +709,14 @@ export class SearchRepository extends BaseRepository {
 
       // fts5vocab doesn't support MATCH — prefix lookup uses the range
       // form, which the vtable optimizes via term >=/< constraints.
-      const prefix = partial.toLowerCase();
-      const upperBound = prefix + String.fromCharCode(0xffff);
       const rows = this.db.prepare(`
-        SELECT DISTINCT term FROM emails_fts_vocab
-        WHERE term >= ? AND term < ?
-        LIMIT 10
-      `).all(prefix, upperBound) as { term: string }[];
-      return rows.map(r => r.term);
+        SELECT term FROM emails_fts_vocab
+        WHERE term > ? AND term < ? AND doc >= 2
+          AND length(term) BETWEEN 3 AND 24 AND term NOT GLOB '*[0-9]*'
+        ORDER BY doc DESC, term
+        LIMIT 100
+      `).all(prefix, prefix + String.fromCharCode(0xffff)) as { term: string }[];
+      return rows.map(r => r.term).filter(isTypedWord).slice(0, 10);
     } catch {
       // emails_fts may not exist yet or query may fail
       return [];

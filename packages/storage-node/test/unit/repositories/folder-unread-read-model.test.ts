@@ -211,6 +211,27 @@ describe('folders.unread_count from the read model', () => {
     });
   });
 
+  describe('a read mark whose count is adjusted late', () => {
+    // Breaks: mail marked read from the list lowers the unread number twice. The handler adjusts it after the
+    // mail server has answered, when the drain has restated it already: three of five read showed 0, not 2.
+    it('counts each mail once when the drain was quicker, in both directions', async () => {
+      for (let i = 0; i < 5; i++) insertReadModelEmail(db, `t${i}`, 'INBOX', { id: `x${i}` });
+      maintainer.backfillNow();
+      const flip = async (ids: string[], nowRead: boolean, meanwhile: () => void) => {
+        for (const id of ids) db.prepare('UPDATE emails SET tags = ? WHERE id = ?').run(nowRead ? '|INBOX|read|' : '|INBOX|', id);
+        meanwhile(); // the handler waits for the mail server here
+        await repo.applyReadFlagDeltaBatch(ids.map((emailId) => ({ emailId, nowRead })));
+        return badge(db, 'INBOX');
+      };
+      expect(await flip(['x0', 'x1', 'x2'], true, () => maintainer.flushNow())).toBe(2);
+      expect(await flip(['x0'], false, () => maintainer.flushNow())).toBe(3);
+      // The mark that is adjusted at once, before any drain: opening a mail.
+      expect(await flip(['x3'], true, () => {})).toBe(2);
+      maintainer.flushNow();
+      expect(badge(db, 'INBOX')).toBe(listUnread(db, 'f-inbox'));
+    });
+  });
+
   describe('recalculateFolderCounts', () => {
     it('takes unread from the read model, and total_count still from the messages', async () => {
       insertReadModelEmail(db, 't1', 'INBOX');
@@ -276,7 +297,7 @@ describe('folders.unread_count from the read model', () => {
     // decision read `listUnread` as proof the Trash list was empty, but
     // `listUnread` IS the badge query — both count `thread_folders.has_unread`,
     // so it could only ever agree with itself. The UNFILTERED Trash list does
-    // show these messages (getExcludeSpecialFolders keeps the current folder
+    // show these messages (listingExclusion keeps the current folder
     // visible), with no `|read|` tag, i.e. as unread; and the server's own
     // reconciliation reported "stored 0 thread(s) vs server unseen 14" for Trash
     // every five minutes without ever converging. The 0 was not a decision about

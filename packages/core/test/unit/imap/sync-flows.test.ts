@@ -217,17 +217,19 @@ describe('UIDVALIDITY', () => {
     await sync(ctx, INBOX);
     const inbox = ctx.db.folderId(INBOX);
     const draft = ctx.db.seedEmail({ folderId: inbox, uid: 0, tags: '|INBOX|draft|', messageId: '<local-draft@test.local>' });
-    const mirror = ctx.db.seedEmail({ folderId: inbox, uid: 0, tags: '|INBOX|read|', messageId: '<sent-copy@test.local>' });
+    const mirror = ctx.db.seedEmail({ folderId: inbox, uid: 0, tags: '|INBOX|read|', messageId: '<sent-copy@test.local>', subject: 'Sent copy', date: Date.UTC(2026, 0, 1) / 1000 });
     const inFlight = ctx.db.seedEmail({ folderId: inbox, uid: null, tags: '|INBOX|', messageId: '<moved-here@test.local>' });
     ctx.server.bumpUidValidity(INBOX, 42);
     // The sent copy reaches the server only now (APPEND after the reset).
-    ctx.server.addMessage(INBOX, { messageId: '<sent-copy@test.local>' });
+    ctx.server.addMessage(INBOX, { messageId: '<sent-copy@test.local>', subject: 'Sent copy' });
 
     const res = await sync(ctx, INBOX);
 
     expect(res.uidValidityChanged).toBe(true);
     expect(ctx.db.row(draft.id)).toMatchObject({ uid: 0, tags: '|INBOX|draft|' });   // untouched
-    expect(ctx.db.row(inFlight.id)).toMatchObject({ uid: null, tags: '|INBOX|' });   // untouched
+    // Marked 0, "never had a number here": only a row the reset took a number from
+    // (NULL) may be removed later, when the server turns out not to hold it.
+    expect(ctx.db.row(inFlight.id)).toMatchObject({ uid: 0, tags: '|INBOX|' });
     // The server's copy was linked onto the kept row (new-space UID), not inserted again.
     expect(ctx.db.row(mirror.id)!.uid).toBe(4);
     expect(ctx.db.allRows().filter((e) => e.messageId === '<sent-copy@test.local>')).toHaveLength(1);
@@ -263,7 +265,7 @@ describe('UIDVALIDITY', () => {
     ctx.server.addMessages(INBOX, 2);
     await sync(ctx, INBOX);
     ctx.server.bumpUidValidity(INBOX, 7);
-    const rekeySpy = vi.spyOn(ctx.db, 'invalidateFolderMembership');
+    const rekeySpy = vi.spyOn(ctx.db, 'releaseFolderUids');
     const updateSpy = vi.spyOn(ctx.db, 'updateFolder');
 
     await sync(ctx, INBOX);
@@ -306,7 +308,7 @@ describe('UIDVALIDITY', () => {
     const ctx = setup();
     await ctx.db.updateFolder(ctx.db.folderId(INBOX), { uidValidity: null });
     ctx.server.addMessages(INBOX, 2);
-    const rekeySpy = vi.spyOn(ctx.db, 'invalidateFolderMembership');
+    const rekeySpy = vi.spyOn(ctx.db, 'releaseFolderUids');
 
     const res = await sync(ctx, INBOX);
 

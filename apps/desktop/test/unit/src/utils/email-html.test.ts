@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { collapseExcessBlankSpace, htmlLooksDesigned } from '../../../../src/utils/email-html';
+import { collapseExcessBlankSpace, convertToEmailHtml, htmlLooksDesigned } from '../../../../src/utils/email-html';
 
 describe('htmlLooksDesigned', () => {
   it('flags structural template markers', () => {
@@ -65,5 +65,18 @@ describe('collapseExcessBlankSpace', () => {
 
   it('handles empty input', () => {
     expect(collapseExcessBlankSpace('')).toBe('');
+  });
+});
+
+describe('convertToEmailHtml', () => {
+  // Breaks (W-6): the empty line the user typed is gone in the mail its reader sees,
+  // because a paragraph with nothing in it takes no room there.
+  it('gives an empty line its height, wherever the editor writes one', () => {
+    const line = '<p style="margin: 0 0 10px 0;">';
+    expect(convertToEmailHtml('<p>a</p><p></p><p>b</p>')).toBe(`${line}a</p>${line}<br></p>${line}b</p>`);
+    expect(convertToEmailHtml('<p style="text-align: center"></p>')).toBe('<p style="text-align: center"><br></p>');
+    // One that has its height already gets no second one.
+    expect(convertToEmailHtml('<p><br></p>')).toBe(`${line}<br></p>`);
+    expect(convertToEmailHtml('<p>&nbsp;</p>')).toBe(`${line}&nbsp;</p>`);
   });
 });

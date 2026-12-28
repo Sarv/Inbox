@@ -92,11 +92,14 @@ function start(port: MessagePort, init: SandboxInitMessage): void {
   );
 
   // An error nothing caught is reported, not fatal: this Worker holds nothing
-  // durable, and an extension's stray throw should not end it. Main hears about it.
+  // durable, and an extension's stray throw should not end it. Main hears about it,
+  // once: left alone, Chromium also writes it to the console and hands it to the page.
   scope.addEventListener('error', (event) => {
+    event.preventDefault();
     sandbox.reportUncaught('Uncaught error', event.error ?? event.message);
   });
   scope.addEventListener('unhandledrejection', (event) => {
+    event.preventDefault();
     sandbox.reportUncaught('Unhandled rejection', event.reason);
   });
 }

@@ -35,6 +35,8 @@ export function AppSidebar({ activeSection, onSectionChange }: AppSidebarProps) 
 
   return (
     <div
+      // For the Undo messages, which stand beside it: `.beside-app-sidebar` in index.css.
+      data-app-sidebar={isExpanded ? 'wide' : 'narrow'}
       className={`relative flex flex-col flex-shrink-0 bg-muted/30 border-r border-border transition-all duration-200 ${
         isExpanded ? 'w-48 min-w-48' : 'w-14 min-w-14'
       }`}

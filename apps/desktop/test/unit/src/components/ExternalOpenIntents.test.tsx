@@ -86,6 +86,15 @@ describe('system-open request handling', () => {
     expect(api.acknowledgeOpen).toHaveBeenCalledExactlyOnceWith(file.id);
   });
 
+  // Breaks: a file opened from Finder or Explorer comes in with events missing and nothing says so.
+  it('names the events of the file that were left out', async () => {
+    calendar.importFileIcs.mockResolvedValueOnce(ok({ imported: 1, skipped: [{ title: 'Birthday', date: '2026-03-12', reason: 'It repeats every year.' }] }));
+    pending = file; const view = await mount();
+    fire(button(view, 'Import events'), 'click'); await settle();
+    expect(view.container.textContent).toContain('1 event imported into');
+    expect(view.byLabel('Events that were not imported')?.textContent).toContain('Birthday');
+  });
+
   it('keeps failed calendar imports editable and never imports twice while a request is pending', async () => {
     pending = file; let resolve!: (result: Awaited<ReturnType<LocalCalendarAPI['importFileIcs']>>) => void;
     calendar.importFileIcs.mockImplementationOnce(() => new Promise(done => { resolve = done; }));

@@ -1,47 +1,40 @@
-import { Save, Loader2, X, Trash2, Plus, Pencil, Sparkles, AlertCircle, Lock } from 'lucide-react';
+import { failureCause } from '@sarvinbox/core/error-diagnostic';
+import { createLogger } from '@sarvinbox/core/logger';
+import { Save, Loader2, Trash2, Plus, Pencil, RotateCcw, Sparkles, AlertCircle, Lock } from 'lucide-react';
 import { useState, useEffect, useCallback } from 'react';
 
 import { isAIAssistEnabled } from '../../../services/agent-settings';
 import { AIProvider } from '../../../services/ai-service';
-import { ICON_MAP, COLOR_MAP } from '../../aibox/types';
+import { requestConfirm } from '../../../store/confirm-service';
+import { ICON_MAP, COLOR_MAP, type CategoryDefinition } from '../../aibox/types';
+import { IconButton, Tooltip } from '../../Tooltip';
 import type { AppSettings } from '../types';
 
-// Types for dynamic category definitions
-interface CategoryDefinition {
-  slug: string;
-  name: string;
-  description: string | null;
-  prompt: string;
-  icon: string;
-  color: string;
-  sortOrder: number;
-  isSystem: boolean;
-  isEnabled: boolean;
-}
+import { AddCategoryDialog } from './AddCategoryDialog';
+import { ipcRefusal } from './category-changes';
 
-const AVAILABLE_ICONS = Object.keys(ICON_MAP).filter(k => k !== 'LayoutDashboard');
-const AVAILABLE_COLORS = ['blue', 'red', 'green', 'yellow', 'orange', 'purple', 'cyan', 'pink'];
+const log = createLogger('CategorizationTab');
 
-const COLOR_DOT_MAP: Record<string, string> = {
-  blue: 'bg-blue-500',
-  red: 'bg-red-500',
-  green: 'bg-green-500',
-  yellow: 'bg-yellow-500',
-  orange: 'bg-orange-500',
-  purple: 'bg-purple-500',
-  cyan: 'bg-cyan-500',
-  pink: 'bg-pink-500',
-};
+/** Instructions the user changed and has not saved, by category. */
+export type PromptDrafts = Record<string, string>;
 
 interface CategorizationTabProps {
   aiProviders: AIProvider[];
   settings: AppSettings;
   updateSetting: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
+  /** Kept by the page, so they survive a look at another tab and leaving asks about them. */
+  promptDrafts: PromptDrafts;
+  /** Undefined: there is nothing unsaved for this category any more. */
+  onPromptDraft: (slug: string, prompt: string | undefined) => void;
+  /** Store that category's draft; the sentence to show when it failed. */
+  onSavePrompt: (slug: string) => Promise<string | undefined>;
+  /** Changes when the page stored prompts itself. */
+  storedPromptsVersion?: number;
   /** Switch AI Settings to the Email Agent tab, where the AI Assist switch lives. */
   onOpenAgentTab?: () => void;
 }
 
-export function CategorizationTab({ aiProviders, settings, updateSetting, onOpenAgentTab }: CategorizationTabProps) {
+export function CategorizationTab({ aiProviders, settings, updateSetting, promptDrafts, onPromptDraft, onSavePrompt, storedPromptsVersion, onOpenAgentTab }: CategorizationTabProps) {
   // There is deliberately NO on/off switch here. Automatic sorting is one LLM
   // call per new email in the main-process pipeline, and AI Assist (Email Agent
   // tab) is the only thing that gates it. This tab used to carry its own "Smart
@@ -56,9 +49,7 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
   const [loadingCategoryDefs, setLoadingCategoryDefs] = useState(false);
   const [expandedCategorySlug, setExpandedCategorySlug] = useState<string | null>(null);
   const [showAddCategory, setShowAddCategory] = useState(false);
-  const [newCategory, setNewCategory] = useState<Partial<CategoryDefinition>>({
-    name: '', slug: '', description: '', prompt: '', icon: 'Tag', color: 'blue',
-  });
+  const [error, setError] = useState<string | null>(null);
 
   // Load category definitions on mount
   const loadCategoryDefs = useCallback(async () => {
@@ -67,72 +58,66 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
       const result = await window.electronAPI?.ai?.getCategoryDefinitions();
       if (result?.success && result.data) {
         setCategoryDefs(result.data);
+      } else {
+        setError(result?.error || 'Could not load your categories.');
       }
     } catch (e) {
-      console.error('Failed to load category definitions:', e);
+      log.warn('could not load the categories:', failureCause(e));
+      setError('Could not load your categories.');
     } finally {
       setLoadingCategoryDefs(false);
     }
   }, []);
 
   useEffect(() => {
-    loadCategoryDefs();
-  }, [loadCategoryDefs]);
+    void loadCategoryDefs();
+  }, [loadCategoryDefs, storedPromptsVersion]);
 
-  // Category management handlers
-  const handleToggleCategory = async (slug: string, enabled: boolean) => {
-    try {
-      await window.electronAPI.ai.toggleCategoryDefinition(slug, enabled);
-      setCategoryDefs(prev => prev.map(d => d.slug === slug ? { ...d, isEnabled: enabled } : d));
-    } catch (e) {
-      console.error('Failed to toggle category:', e);
-    }
+  /** Make one change in main, and show it only once it was stored. */
+  const change = async (request: Parameters<typeof ipcRefusal>[0], failed: string, apply: (data: unknown) => void) => {
+    setError(null);
+    const answer = await ipcRefusal(request, failed);
+    if (answer.error !== undefined) setError(answer.error);
+    else apply(answer.data);
   };
+  const replaceDef = (slug: string, patch: Partial<CategoryDefinition>) =>
+    setCategoryDefs((prev) => prev.map((def) => (def.slug === slug ? { ...def, ...patch } : def)));
 
-  const handleDeleteCategory = async (slug: string) => {
-    if (!confirm('Delete this category? Existing email assignments will be removed.')) return;
-    try {
-      await window.electronAPI.ai.deleteCategoryDefinition(slug);
-      setCategoryDefs(prev => prev.filter(d => d.slug !== slug));
-      if (expandedCategorySlug === slug) setExpandedCategorySlug(null);
-    } catch (e) {
-      console.error('Failed to delete category:', e);
-    }
+  const handleToggleCategory = (slug: string, isEnabled: boolean) => change(
+    () => window.electronAPI.ai.toggleCategoryDefinition(slug, isEnabled), 'Could not save the category.',
+    () => replaceDef(slug, { isEnabled }),
+  );
+
+  const handleDeleteCategory = async (cat: CategoryDefinition) => {
+    if (!(await requestConfirm({
+      title: `Delete "${cat.name}"?`,
+      message: 'It is taken off every email of this account that has it. The emails stay.',
+      confirmLabel: 'Delete',
+    }))) return;
+    await change(() => window.electronAPI.ai.deleteCategoryDefinition(cat.slug), 'Could not delete the category.', () => {
+      setCategoryDefs((prev) => prev.filter((def) => def.slug !== cat.slug));
+      onPromptDraft(cat.slug, undefined);
+      setExpandedCategorySlug((open) => (open === cat.slug ? null : open));
+    });
   };
 
   const handleSaveCategoryPrompt = async (slug: string, prompt: string) => {
-    const def = categoryDefs.find(d => d.slug === slug);
-    if (!def) return;
-    try {
-      await window.electronAPI.ai.upsertCategoryDefinition({ ...def, prompt });
-      setCategoryDefs(prev => prev.map(d => d.slug === slug ? { ...d, prompt } : d));
-    } catch (e) {
-      console.error('Failed to save category prompt:', e);
-    }
+    const failed = await onSavePrompt(slug);
+    setError(failed ?? null);
+    if (failed === undefined) replaceDef(slug, { prompt });
   };
 
-  const handleAddCategory = async () => {
-    const slug = newCategory.slug || newCategory.name?.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || '';
-    if (!slug || !newCategory.name || !newCategory.prompt) return;
-    try {
-      const def = {
-        slug,
-        name: newCategory.name,
-        description: newCategory.description || null,
-        prompt: newCategory.prompt,
-        icon: newCategory.icon || 'Tag',
-        color: newCategory.color || 'blue',
-        sortOrder: categoryDefs.length + 1,
-        isSystem: false,
-        isEnabled: true,
-      };
-      await window.electronAPI.ai.upsertCategoryDefinition(def);
-      setCategoryDefs(prev => [...prev, def]);
-      setShowAddCategory(false);
-      setNewCategory({ name: '', slug: '', description: '', prompt: '', icon: 'Tag', color: 'blue' });
-    } catch (e) {
-      console.error('Failed to add category:', e);
-    }
+  const handleRestoreCategory = async (cat: CategoryDefinition) => {
+    if (!(await requestConfirm({
+      title: `Restore the original "${cat.name}"?`,
+      message: 'Its name, description, prompt, icon and color become what they were when the app was installed. Your own prompt for it is replaced.',
+      confirmLabel: 'Restore',
+      destructive: false,
+    }))) return;
+    await change(() => window.electronAPI.ai.restoreCategoryDefinition(cat.slug), 'Could not restore the category.', (restored) => {
+      replaceDef(cat.slug, restored as CategoryDefinition);
+      onPromptDraft(cat.slug, undefined);
+    });
   };
 
   return (
@@ -201,7 +186,8 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
           </button>
         </div>
 
-        {loadingCategoryDefs ? (
+        {error && <p role="alert" className="mb-3 text-sm text-destructive">{error}</p>}
+        {loadingCategoryDefs && categoryDefs.length === 0 ? (
           <div className="flex items-center justify-center py-4">
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
           </div>
@@ -209,6 +195,7 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
           <div className="space-y-2">
             {categoryDefs.map((cat) => {
               const isCatExpanded = expandedCategorySlug === cat.slug;
+              const draft = promptDrafts[cat.slug];
               return (
                 <div key={cat.slug} className={`rounded-lg border ${cat.isEnabled ? 'border-border' : 'border-border/50 opacity-60'}`}>
                   {/* Category header */}
@@ -225,35 +212,34 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="text-sm font-medium">{cat.name}</span>
-                        <span className="text-xs text-muted-foreground font-mono">{cat.slug}</span>
-                        {cat.isSystem && <span title="System category"><Lock className="h-3 w-3 text-muted-foreground" /></span>}
+                        {cat.isSystem && (
+                          <Tooltip content="Built-in category" delayMs={40}>
+                            <span aria-label="Built-in category" role="img"><Lock className="h-3 w-3 text-muted-foreground" /></span>
+                          </Tooltip>
+                        )}
+                        {draft !== undefined && <span className="text-xs text-amber-600 dark:text-amber-400">Prompt not saved</span>}
                       </div>
                       {cat.description && (
                         <div className="text-xs text-muted-foreground mt-0.5">{cat.description}</div>
                       )}
                     </div>
                     <div className="flex items-center gap-1.5 flex-shrink-0">
-                      <button
-                        onClick={() => setExpandedCategorySlug(isCatExpanded ? null : cat.slug)}
-                        className="p-1.5 hover:bg-accent rounded transition-colors"
-                        title="Edit prompt"
-                      >
-                        <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
-                      </button>
+                      <IconButton
+                        icon={<Pencil className="h-3.5 w-3.5" />} tooltip={`Edit the prompt of ${cat.name}`} size="sm"
+                        onClick={() => setExpandedCategorySlug(isCatExpanded ? null : cat.slug)} aria-expanded={isCatExpanded}
+                      />
                       {!cat.isSystem && (
-                        <button
-                          onClick={() => handleDeleteCategory(cat.slug)}
-                          className="p-1.5 hover:bg-destructive/10 rounded transition-colors"
-                          title="Delete category"
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                        </button>
+                        <IconButton
+                          icon={<Trash2 className="h-3.5 w-3.5" />} tooltip={`Delete ${cat.name}`} size="sm"
+                          className="text-destructive hover:bg-destructive/10" onClick={() => void handleDeleteCategory(cat)}
+                        />
                       )}
                       <label className="relative inline-flex items-center cursor-pointer ml-1">
                         <input
                           type="checkbox"
+                          aria-label={`Use ${cat.name}`}
                           checked={cat.isEnabled}
-                          onChange={() => handleToggleCategory(cat.slug, !cat.isEnabled)}
+                          onChange={() => void handleToggleCategory(cat.slug, !cat.isEnabled)}
                           className="sr-only peer"
                         />
                         <div className="w-9 h-5 bg-muted peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-ring rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary"></div>
@@ -265,15 +251,17 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
                   {isCatExpanded && (
                     <div className="border-t border-border p-3 space-y-2">
                       <textarea
-                        value={cat.prompt}
-                        onChange={(e) => setCategoryDefs(prev => prev.map(d => d.slug === cat.slug ? { ...d, prompt: e.target.value } : d))}
+                        aria-label={`Prompt for ${cat.name}`}
+                        value={draft ?? cat.prompt}
+                        onChange={(e) => onPromptDraft(cat.slug, e.target.value === cat.prompt ? undefined : e.target.value)}
                         className="w-full px-3 py-2 bg-background border border-input rounded-md text-xs font-mono min-h-[120px] focus:outline-none focus:ring-2 focus:ring-ring resize-y"
                         placeholder="Enter the AI prompt for this category..."
                       />
                       <div className="flex items-center gap-2">
                         <button
-                          onClick={() => handleSaveCategoryPrompt(cat.slug, cat.prompt)}
-                          className="flex items-center gap-1 text-xs px-2 py-1 bg-primary text-primary-foreground hover:bg-primary/90 rounded transition-colors"
+                          onClick={() => { if (draft !== undefined) void handleSaveCategoryPrompt(cat.slug, draft); }}
+                          disabled={draft === undefined}
+                          className="flex items-center gap-1 text-xs px-2 py-1 bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 rounded transition-colors"
                         >
                           <Save className="h-3 w-3" />
                           Save Prompt
@@ -284,6 +272,15 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
                         >
                           Close
                         </button>
+                        {cat.isSystem && (
+                          <button
+                            onClick={() => void handleRestoreCategory(cat)}
+                            className="ml-auto flex items-center gap-1 text-xs px-2 py-1 text-muted-foreground hover:text-foreground hover:bg-accent rounded transition-colors"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Restore original
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -294,155 +291,11 @@ export function CategorizationTab({ aiProviders, settings, updateSetting, onOpen
         )}
       </div>
 
-      {/* Add Category Modal */}
       {showAddCategory && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => { setShowAddCategory(false); setNewCategory({ name: '', slug: '', description: '', prompt: '', icon: 'Tag', color: 'blue' }); }}>
-          <div className="bg-background border border-border rounded-xl shadow-xl w-full max-w-lg mx-4 max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-            {/* Modal header */}
-            <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-              <h3 className="text-base font-semibold">Add Custom Category</h3>
-              <button
-                onClick={() => { setShowAddCategory(false); setNewCategory({ name: '', slug: '', description: '', prompt: '', icon: 'Tag', color: 'blue' }); }}
-                className="p-1.5 hover:bg-accent rounded-lg transition-colors"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {/* Modal body */}
-            <div className="px-5 py-4 space-y-4">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium mb-1">Name</label>
-                  <input
-                    type="text"
-                    value={newCategory.name || ''}
-                    onChange={(e) => {
-                      const name = e.target.value;
-                      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
-                      setNewCategory(prev => ({ ...prev, name, slug }));
-                    }}
-                    placeholder="e.g. Travel"
-                    className="w-full px-3 py-2 bg-background border border-input rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">Slug</label>
-                  <input
-                    type="text"
-                    value={newCategory.slug || ''}
-                    onChange={(e) => setNewCategory(prev => ({ ...prev, slug: e.target.value }))}
-                    placeholder="travel"
-                    className="w-full px-3 py-2 bg-background border border-input rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-ring"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium mb-1">Description</label>
-                <input
-                  type="text"
-                  value={newCategory.description || ''}
-                  onChange={(e) => setNewCategory(prev => ({ ...prev, description: e.target.value }))}
-                  placeholder="Short description..."
-                  className="w-full px-3 py-2 bg-background border border-input rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium mb-1">AI Prompt</label>
-                <textarea
-                  value={newCategory.prompt || ''}
-                  onChange={(e) => setNewCategory(prev => ({ ...prev, prompt: e.target.value }))}
-                  placeholder="Instructions for the AI to determine if an email belongs to this category..."
-                  className="w-full px-3 py-2 bg-background border border-input rounded-lg text-xs font-mono min-h-[100px] resize-y focus:outline-none focus:ring-2 focus:ring-ring"
-                />
-              </div>
-
-              {/* Icon picker */}
-              <div>
-                <label className="block text-xs font-medium mb-2">Icon</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {AVAILABLE_ICONS.map(iconName => {
-                    const IconComp = ICON_MAP[iconName];
-                    if (!IconComp) return null;
-                    const selected = (newCategory.icon || 'Tag') === iconName;
-                    return (
-                      <button
-                        key={iconName}
-                        type="button"
-                        onClick={() => setNewCategory(prev => ({ ...prev, icon: iconName }))}
-                        className={`p-2 rounded-lg border transition-colors ${
-                          selected
-                            ? 'border-primary bg-primary/10 text-primary'
-                            : 'border-transparent hover:bg-accent text-muted-foreground hover:text-foreground'
-                        }`}
-                        title={iconName}
-                      >
-                        <IconComp className="h-4 w-4" />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Color picker */}
-              <div>
-                <label className="block text-xs font-medium mb-2">Color</label>
-                <div className="flex flex-wrap gap-2">
-                  {AVAILABLE_COLORS.map(color => {
-                    const selected = (newCategory.color || 'blue') === color;
-                    return (
-                      <button
-                        key={color}
-                        type="button"
-                        onClick={() => setNewCategory(prev => ({ ...prev, color }))}
-                        className={`w-8 h-8 rounded-full border-2 transition-all ${COLOR_DOT_MAP[color] || 'bg-gray-500'} ${
-                          selected ? 'border-foreground scale-110 ring-2 ring-ring ring-offset-2 ring-offset-background' : 'border-transparent hover:scale-105'
-                        }`}
-                        title={color}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Preview */}
-              {newCategory.name && (() => {
-                const PreviewIcon = ICON_MAP[newCategory.icon || 'Tag'] || ICON_MAP.Tag;
-                const previewColor = COLOR_MAP[newCategory.color || 'blue'] || COLOR_MAP.blue;
-                return (
-                  <div className="flex items-center gap-3 p-3 rounded-lg border border-border bg-muted/30">
-                    <div className={`p-2 rounded-lg ${previewColor.bg}`}>
-                      <PreviewIcon className={`h-5 w-5 ${previewColor.text}`} />
-                    </div>
-                    <div>
-                      <div className="text-sm font-medium">{newCategory.name}</div>
-                      {newCategory.description && <div className="text-xs text-muted-foreground">{newCategory.description}</div>}
-                    </div>
-                  </div>
-                );
-              })()}
-            </div>
-
-            {/* Modal footer */}
-            <div className="flex items-center justify-end gap-2 px-5 py-4 border-t border-border">
-              <button
-                onClick={() => { setShowAddCategory(false); setNewCategory({ name: '', slug: '', description: '', prompt: '', icon: 'Tag', color: 'blue' }); }}
-                className="px-4 py-2 text-sm text-muted-foreground hover:text-foreground hover:bg-accent rounded-lg transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleAddCategory}
-                disabled={!newCategory.name || !newCategory.prompt}
-                className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50 transition-colors"
-              >
-                Add Category
-              </button>
-            </div>
-          </div>
-        </div>
+        <AddCategoryDialog
+          onClose={() => setShowAddCategory(false)}
+          onAdded={(added) => { setCategoryDefs((prev) => [...prev, added]); setShowAddCategory(false); }}
+        />
       )}
 
       {/* AI Processing Limit */}

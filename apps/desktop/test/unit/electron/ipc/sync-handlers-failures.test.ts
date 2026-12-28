@@ -1,4 +1,4 @@
-import { accountLogLabel, folderLogLabel, getLogLevel, OAuthError, setLogLevel, setLogSink, TimeoutError } from '@sarvinbox/core';
+import { accountLogLabel, folderLogLabel, getLogLevel, OAuthError, setLogLevel, setLogSink, SyncEngine, TimeoutError, type SyncStatus } from '@sarvinbox/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // CASA 6.2.1 in sync-handlers.ts: a failed connect, probe or sync answers what
@@ -23,6 +23,9 @@ const h = vi.hoisted(() => {
     handlers: new Map<string, (...a: any[]) => any>(),
     current: 'acct-active',
     registry: [] as Array<Record<string, unknown>>,
+    /** Set: the engine behind imap:sync is this real one. */
+    realEngine: null as unknown,
+    sent: [] as unknown[][],
     /** Set: reading the account registry fails (the core DB locked). */
     registryError: null as Error | null,
     parked: { reason: null } as { reason: 'quota' | 'timeout' | null; backoffMs?: number; attempt?: number },
@@ -84,7 +87,7 @@ vi.mock('../../../../electron/services/accounts-registry', () => ({
   readRegistryAccounts: () => { if (h.registryError) throw h.registryError; return h.registry; },
 }));
 vi.mock('../../../../electron/services/quota-backoff', () => ({
-  createQuotaBackoff: () => ({ remainingMs: () => 0, park: vi.fn(), clear: vi.fn(), parkOnError: () => h.parked }),
+  createQuotaBackoff: () => ({ remainingMs: () => 0, forgetTimeout: vi.fn(), networkChanged: vi.fn(), park: vi.fn(), clear: vi.fn(), parkOnError: () => h.parked }),
 }));
 vi.mock('../../../../electron/shared', () => ({
   getStorage: () => null,
@@ -92,9 +95,9 @@ vi.mock('../../../../electron/shared', () => ({
   getStorageFor: () => null,
   getSyncEngine: () => h.engine,
   getSyncEngineFor: () => h.engine,
-  requireSyncEngine: () => h.engine,
+  requireSyncEngine: () => h.realEngine ?? h.engine,
   getMainWindow: () => null,
-  sendToWindow: vi.fn(),
+  sendToWindow: (...args: unknown[]) => { h.sent.push(args); return true; },
   getCurrentAccountId: () => h.current,
   setCurrentAccount: vi.fn(),
   getIsQuitting: () => false,
@@ -111,7 +114,7 @@ vi.mock('../../../../electron/services/oauth-service', () => ({
   attachImapBearer: (c: unknown) => c,
 }));
 vi.mock('../../../../electron/services/body-prefetch-scheduler', () => ({ kickBodyPrefetchScheduler: vi.fn() }));
-vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn() }));
+vi.mock('../../../../electron/services/backfill-scheduler', () => ({ kickBackfillScheduler: vi.fn(), wakeBackfillIfBehind: vi.fn(async () => {}) }));
 vi.mock('../../../../electron/services/connection-health', () => ({ markConnectionUnstable: vi.fn() }));
 vi.mock('../../../../electron/services/imap-account-store', () => ({
   saveImapAccount: vi.fn(async () => {}), loadImapAccount: h.loadImapAccount, clearImapAccount: h.clearImapAccount,
@@ -125,12 +128,14 @@ vi.mock('../../../../electron/services/unified-pipeline-service', () => ({
   retryPipelineInitOnConnect: vi.fn(),
 }));
 
+import { FakeEmailStorage } from '../../../../../../packages/core/src/test-support/fake-email-storage';
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
 import {
   BACKGROUND_SYNC_FAILED_MESSAGE, IMAP_CONNECT_FAILED_MESSAGE, IMAP_PROBE_FAILED_MESSAGE, IMAP_SIGN_IN_AGAIN_MESSAGE, registerSyncHandlers,
 } from '../../../../electron/ipc/sync-handlers';
 import { resetFakeCoreDb } from '../../../../electron/services/__testing__/fake-core-db';
-import { FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
+import { setAccountSecrets } from '../../../../electron/services/secure-credential-store';
+import { ACCOUNT_FORM_MESSAGES, FAILURE_MESSAGES } from '../../../../electron/utils/ipc-failure';
 
 /** Text a server, a resolver or the account put in an error: none may reach the window or app.log. */
 const SENTINEL = 'sentinel';
@@ -165,6 +170,8 @@ beforeEach(() => {
   h.current = 'acct-active';
   h.registry = [activeRow];
   h.registryError = null;
+  h.realEngine = null;
+  h.sent.length = 0;
   h.parked = { reason: null };
   vi.clearAllMocks();
   h.engine.isConnected.mockReturnValue(false);
@@ -181,7 +188,9 @@ afterEach(() => logs.stop());
 describe('imap:probeCredentials — the account form is told what went wrong, in fixed words', () => {
   it.each([
     ['a refused password', authRefusal, { error: FAILURE_MESSAGES.AUTH_REFUSED, code: 'AUTH_REFUSED' }],
-    ['a dead network', networkFailure, { error: FAILURE_MESSAGES.NETWORK_UNREACHABLE, code: 'NETWORK_UNREACHABLE' }],
+    // Changed on purpose: it read "Check your internet connection", for a typing
+    // mistake in the server name.
+    ['a server name nobody has', networkFailure, { error: ACCOUNT_FORM_MESSAGES.nameNotFound, code: 'NETWORK_UNREACHABLE' }],
     ['an untrusted certificate', certificateRefusal, { error: FAILURE_MESSAGES.CERTIFICATE_UNTRUSTED, code: 'CERTIFICATE_UNTRUSTED' }],
     ['anything else', oddFailure, { error: IMAP_PROBE_FAILED_MESSAGE }],
   ] as const)('answers %s with its sentence and code, quoting nothing', async (_label, failure, expected) => {
@@ -262,6 +271,27 @@ describe('imap:connect — a failed connect says what it was', () => {
     expect(logs.containing('the sign-in may not be sent to this server')).toHaveLength(1);
     expect(logs.containing('only an interactive sign-in can fix this')).toEqual([]);
     expectNothingQuoted(answer, logs);
+  });
+
+  // Breaks: a new account's wrong server name (a password typed in) blames the
+  // internet connection, or an account that worked is told that its right server
+  // name is wrong while the server is down (no password is typed then).
+  it('names the setting to check only for a password typed into a form', async () => {
+    h.engine.connect.mockRejectedValueOnce(networkFailure());
+    expect(await call('imap:connect', ACCOUNT, 'acct-active')).toMatchObject({ success: false, error: ACCOUNT_FORM_MESSAGES.nameNotFound, code: 'NETWORK_UNREACHABLE' });
+
+    await setAccountSecrets('acct-active', { imap: { password: 'pw', host: ACCOUNT.host } });
+    h.engine.connect.mockRejectedValueOnce(networkFailure());
+    expect(await call('imap:connect', { ...ACCOUNT, password: '' }, 'acct-active'))
+      .toMatchObject({ success: false, error: FAILURE_MESSAGES.NETWORK_UNREACHABLE, code: 'NETWORK_UNREACHABLE' });
+  });
+
+  // Breaks: a browser sign-in, whose addresses the user never typed, is told to
+  // check the server name.
+  it('names no setting for a browser sign-in that is being checked', async () => {
+    h.probeConnect.mockRejectedValueOnce(networkFailure());
+    expect(await call('imap:probeCredentials', { ...ACCOUNT, password: '', authMethod: 'oauth2', oauthProvider: 'gmail' }))
+      .toMatchObject({ success: false, error: FAILURE_MESSAGES.NETWORK_UNREACHABLE });
   });
 
   // Transient vs permanent: a parked failure (quota, timeout) is retryable,
@@ -361,6 +391,114 @@ describe('the other imap:* channels — a failure answers the channel\'s sentenc
     expect(answer).not.toHaveProperty('timedOut');
     expect(h.engine.stopSync).not.toHaveBeenCalled();
     expect(answer).toMatchObject({ success: false, code: 'NETWORK_TIMEOUT' });
+  });
+});
+
+describe('imap:sync — a long sync', () => {
+  type Progress = { messagesProcessed: number; foldersCompleted: number };
+  const running = () => {
+    let finish!: (outcome: unknown) => void;
+    let report!: (status: Progress) => void;
+    h.engine.syncAll.mockImplementationOnce(((options: { onProgress: (status: Progress) => void }) => {
+      report = options.onProgress;
+      return new Promise((resolve) => { finish = resolve; });
+    }) as never);
+    const answer = call('imap:sync', { folders: ['INBOX'] });
+    return { answer, finish: (outcome?: unknown) => finish(outcome), stored: (messages: number) => report({ messagesProcessed: messages, foldersCompleted: 0 }) };
+  };
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  // THE regression: the first sync of a large mailbox was stopped after two
+  // minutes with 280 of the newest 1,000 mails stored, and the rest had holes.
+  it('goes on for as long as it stores mail', async () => {
+    const sync = running();
+    for (let stored = 10; stored <= 50; stored += 10) {
+      await vi.advanceTimersByTimeAsync(110_000);
+      sync.stored(stored);
+    }
+    expect(h.engine.stopSync).not.toHaveBeenCalled();
+    sync.finish({ complete: true });
+    expect(await sync.answer).toEqual({ success: true });
+  });
+
+  // Breaks: a dead connection keeps the folder on "Syncing" for good.
+  it('is stopped two minutes after the last mail, and after half an hour at the latest', async () => {
+    const hung = running();
+    await vi.advanceTimersByTimeAsync(60_000);
+    hung.stored(10);
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(await hung.answer).toMatchObject({ success: false, timedOut: true });
+    expect(h.engine.stopSync).toHaveBeenCalledOnce();
+
+    const endless = running();
+    for (let minute = 1; minute <= 31; minute += 1) {
+      endless.stored(minute);
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    expect(await endless.answer).toMatchObject({ success: false, timedOut: true });
+  });
+
+  // Breaks: the window says "Live" although a part of the newest mail could not be fetched.
+  it('says when some of the newest mail is missing', async () => {
+    const sync = running();
+    await vi.advanceTimersByTimeAsync(0);
+    sync.finish({ complete: false });
+    expect(await sync.answer).toEqual({ success: true, incomplete: true });
+  });
+});
+
+describe('imap:sync — what it says about the sync', () => {
+  // Breaks: a failed sync hands the window the server's own reply (and a stack
+  // with install paths) in the last progress event. Run with the real engine, as
+  // the event after a failure is the engine's own doing.
+  it('never sends the error of a failed sync with its progress', async () => {
+    const engine = new SyncEngine(new FakeEmailStorage().asStorage());
+    const seen: SyncStatus[] = [];
+    const syncAll = engine.syncAll.bind(engine);
+    vi.spyOn(engine, 'syncAll').mockImplementation((options) => syncAll({
+      ...options, onProgress: (status) => { seen.push(status); options?.onProgress?.(status); },
+    }));
+    const internals = engine as unknown as { connectionManager: { ensureConnection: () => Promise<boolean> } };
+    internals.connectionManager.ensureConnection = async () => { throw oddFailure(); };
+    h.realEngine = engine;
+
+    const answer = await call('imap:sync', {});
+
+    expect(answer).toMatchObject({ success: false });
+    // Not vacuous: the engine did report a failed state, with its error.
+    expect(seen.at(-1)).toMatchObject({ state: 'error', lastError: expect.any(Error) });
+    const progress = h.sent.filter(([channel]) => channel === 'sync:progress').map(([, status]) => status);
+    expect(progress).toHaveLength(seen.length);
+    expect(progress.at(-1)).toMatchObject({ state: 'error', percentComplete: 0 });
+    for (const status of progress) expect(status).not.toHaveProperty('lastError');
+    expectNothingQuoted(progress, logs);
+  });
+
+  // Breaks: opening a folder writes the name the user gave it (a client, an
+  // illness) to app.log, which they attach to a bug report.
+  it('names the folders it syncs by their labels', async () => {
+    await call('imap:sync', { folders: ['INBOX', `Clients/${SENTINEL} Ltd`] });
+    expect(logs.containing('Starting sync')[0]).toContain(folderLogLabel(`Clients/${SENTINEL} Ltd`));
+    expect(logs.containing('Starting sync')[0]).toContain('INBOX');
+    expectNothingQuoted(null, logs);
+    // The engine still gets the names themselves.
+    expect(h.engine.syncAll).toHaveBeenCalledWith(expect.objectContaining({ folders: ['INBOX', `Clients/${SENTINEL} Ltd`] }));
+  });
+});
+
+describe('a folder whose list changed without a per-message event', () => {
+  // Breaks: a gap in the folder is filled, or another device moves mail back, and
+  // the open list stays short until the user goes to another folder and back.
+  it('is named to the window together with its account', async () => {
+    h.current = 'acct-a';
+    h.engine.isConnected.mockReturnValue(true);
+    await call('imap:startIdle', 'INBOX');
+    const onFolderChanged = h.engine.on.mock.calls.find(([event]) => event === 'folder-changed')?.[1] as (path: string) => void;
+    expect(onFolderChanged).toBeDefined();
+    h.sent.length = 0;
+    onFolderChanged('Projects');
+    expect(h.sent).toEqual([['folders:updated', { accountId: 'acct-a', folderPath: 'Projects' }]]);
   });
 });
 

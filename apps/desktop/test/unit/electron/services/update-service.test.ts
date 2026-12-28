@@ -44,6 +44,8 @@ const h = vi.hoisted(() => ({
   logs: [] as Array<[string, string, unknown]>,
   /** The signed-manifest check every found update must pass before download. */
   verify: vi.fn(async (_info: unknown) => ({ ok: true }) as { ok: true } | { ok: false; reason: string }),
+  /** What becomes of the messages being written before a restart; false when the user stays. */
+  prepare: vi.fn(async () => true),
   /** Overridable so a build whose version lookup throws can be exercised. */
   getVersion: (): string => '1.2.1',
   /** Null models a closed window; a throwing send models a torn-down one. */
@@ -87,6 +89,7 @@ vi.mock('electron', () => ({
 }));
 
 vi.mock('electron-updater', () => ({ autoUpdater: h.updater }));
+vi.mock('../../../../electron/services/shutdown-order', () => ({ prepareForUpdateRestart: h.prepare }));
 vi.mock('../../../../electron/services/update-manifest', () => ({ verifyUpdate: (info: unknown) => h.verify(info) }));
 
 vi.mock('@sarvinbox/core', async () => {
@@ -557,7 +560,7 @@ describe('a staged update survives later checks', () => {
     const state = await pending;
 
     expect(state).toMatchObject({ phase: 'downloaded', version: '1.3.0', error: null, prompt: true });
-    expect(service.installUpdateAndRestart()).toBe(true);
+    expect(await service.installUpdateAndRestart()).toBe('started');
     service.stopUpdateService();
   });
 
@@ -898,7 +901,7 @@ describe('setAutoUpdateEnabled', () => {
     service.downloadUpdate();
     h.updater.emit('update-downloaded', { version: '1.3.0' });
 
-    expect(service.installUpdateAndRestart()).toBe(true);
+    expect(await service.installUpdateAndRestart()).toBe('started');
 
     expect(readPrefs()).toEqual({ skippedVersion: null, remindAfter: null, autoUpdate: false });
     service.stopUpdateService();
@@ -1215,7 +1218,7 @@ describe('installUpdateAndRestart', () => {
     const service = await load();
     service.startUpdateService();
 
-    expect(service.installUpdateAndRestart()).toBe(false);
+    expect(await service.installUpdateAndRestart()).toBe('not-ready');
     expect(h.updater.quitAndInstall).not.toHaveBeenCalled();
     service.stopUpdateService();
   });
@@ -1231,10 +1234,47 @@ describe('installUpdateAndRestart', () => {
 
     // Faked only now: staging needs the real setImmediate (see offer()).
     vi.useFakeTimers();
-    expect(service.installUpdateAndRestart()).toBe(true);
+    expect(await service.installUpdateAndRestart()).toBe('started');
     vi.runOnlyPendingTimers();
 
     expect(h.updater.quitAndInstall).toHaveBeenCalledWith(false, true);
+    service.stopUpdateService();
+  });
+
+  // quitAndInstall closes the windows at once, and what was being written in
+  // them is gone. So everything that keeps it must be done by then.
+  it('keeps the messages being written before anything closes', async () => {
+    const service = await load();
+    service.startUpdateService();
+    await stage(service);
+    let kept = (_: boolean) => { /* set below */ };
+    h.prepare.mockImplementationOnce(() => new Promise((resolve) => { kept = resolve; }));
+
+    const install = service.installUpdateAndRestart();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(h.updater.quitAndInstall).not.toHaveBeenCalled();
+
+    kept(true);
+    expect(await install).toBe('started');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(h.updater.quitAndInstall).toHaveBeenCalledTimes(1);
+    service.stopUpdateService();
+  });
+
+  // The user chose to go on writing: the app restarts over it, or forgets that
+  // this update was skipped or put off.
+  it('stays when the user chooses to go on writing', async () => {
+    const service = await load();
+    service.startUpdateService();
+    await stage(service);
+    service.remindAboutUpdateLater();
+    const before = readPrefs();
+    h.prepare.mockResolvedValueOnce(false);
+
+    expect(await service.installUpdateAndRestart()).toBe('cancelled');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(h.updater.quitAndInstall).not.toHaveBeenCalled();
+    expect(readPrefs()).toEqual(before);
     service.stopUpdateService();
   });
 });
@@ -1564,7 +1604,7 @@ describe('signed update manifest (CASA M-3)', () => {
     h.updater.emit('update-downloaded', { version: '1.3.0', files: [{ url: 'Sarv-Inbox-Setup-1.3.0.exe', sha512: 'other' }] });
     expect(service.getUpdateState().phase).toBe('error');
     expect(h.updater.autoInstallOnAppQuit).toBe(false);
-    expect(service.installUpdateAndRestart()).toBe(false);
+    expect(await service.installUpdateAndRestart()).toBe('not-ready');
 
     h.updater.emit('update-downloaded', { version: '9.9.9', files });
     expect(service.getUpdateState().phase).toBe('error');

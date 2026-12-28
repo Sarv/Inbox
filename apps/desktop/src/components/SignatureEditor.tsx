@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { sanitizeSignatureHtml, signatureImageHtml } from '../utils/signatures';
 
+import { LinkDialog } from './LinkDialog';
 import { Tooltip } from './Tooltip';
 
 interface SignatureEditorProps {
@@ -139,10 +140,29 @@ export function SignatureEditor({ value, onChange, className }: SignatureEditorP
     });
   };
 
-  const addLink = () => {
-    const url = window.prompt('Link URL');
-    if (!url) return;
-    cmd('createLink', url);
+  /** The link the cursor or the start of the selection is in. */
+  const linkAtSelection = (): HTMLAnchorElement | null => {
+    const node = savedRange.current?.startContainer;
+    const link = (node instanceof Element ? node : node?.parentElement)?.closest('a') ?? null;
+    return link && ref.current?.contains(link) ? link : null;
+  };
+  /** The link being edited (null: a new one) while the dialog asks for its address. */
+  const [linkAsked, setLinkAsked] = useState<{ link: HTMLAnchorElement | null } | null>(null);
+  const setLink = (href?: string | null) => {
+    const link = linkAsked?.link;
+    setLinkAsked(null);
+    if (href === undefined) { ref.current?.focus(); restoreSelection(); return; }
+    run(() => {
+      if (link) {
+        if (href === null) link.replaceWith(...link.childNodes);
+        else link.setAttribute('href', href);
+      } else if (href && (window.getSelection()?.isCollapsed ?? true)) {
+        // Nothing chosen that could become the link: the address is its text.
+        const added = Object.assign(document.createElement('a'), { textContent: href.replace(/^mailto:/, '') });
+        added.setAttribute('href', href);
+        document.execCommand('insertHTML', false, added.outerHTML);
+      } else if (href) document.execCommand('createLink', false, href);
+    });
   };
 
   // Insert a picked image as an inline data URL so it travels with the signature
@@ -187,6 +207,7 @@ export function SignatureEditor({ value, onChange, className }: SignatureEditorP
 
   return (
     <>
+      {linkAsked && <LinkDialog address={linkAsked.link?.getAttribute('href') ?? ''} onDone={setLink} />}
       {/* Backdrop when expanded to a popup (kept as index-0 slot so the card
           below never remounts — the contentEditable keeps its content). */}
       {expanded && (
@@ -209,7 +230,8 @@ export function SignatureEditor({ value, onChange, className }: SignatureEditorP
           className="h-7 px-1 rounded border border-border bg-background text-xs"
         >
           {!activeFont && <option value="">Font</option>}
-          {activeFont && !FONTS.includes(activeFont) && <option value={activeFont}>{activeFont}</option>}
+          {/* The app's own font, or a system's ("-apple-system"): no name the user knows. */}
+          {activeFont && !FONTS.includes(activeFont) && <option value={activeFont}>Default</option>}
           {FONTS.map((f) => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
         </select>
         {/* Font size — shows the size at the caret */}
@@ -261,7 +283,7 @@ export function SignatureEditor({ value, onChange, className }: SignatureEditorP
 
         {sep}
 
-        <Tooltip content="Insert link" delayMs={40}><button type="button" onMouseDown={keepSel} onClick={addLink} className={btn} aria-label="Insert link"><LinkIcon className="h-4 w-4" /></button></Tooltip>
+        <Tooltip content="Insert link" delayMs={40}><button type="button" onMouseDown={keepSel} onClick={() => { saveSelection(); setLinkAsked({ link: linkAtSelection() }); }} className={btn} aria-label="Insert link"><LinkIcon className="h-4 w-4" /></button></Tooltip>
         <Tooltip content="Insert image" delayMs={40}><button type="button" onMouseDown={keepSel} onClick={() => fileRef.current?.click()} className={btn} aria-label="Insert image"><ImageIcon className="h-4 w-4" /></button></Tooltip>
         <Tooltip content="Clear formatting" delayMs={40}><button type="button" onMouseDown={keepSel} onClick={() => cmd('removeFormat')} className={btn} aria-label="Clear formatting"><RemoveFormatting className="h-4 w-4" /></button></Tooltip>
 

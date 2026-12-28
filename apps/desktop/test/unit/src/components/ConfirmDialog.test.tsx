@@ -98,6 +98,23 @@ describe('confirmation focus lifecycle and choices', () => {
     expect(submitted).not.toHaveBeenCalled();
   });
 
+  // Regression: the send key pressed twice answered "Send without an attachment?" with
+  // yes, and the mail went out without its file before the question could be read.
+  it.each([['metaKey'], ['ctrlKey']] as const)('is not answered by the send key (%s), nor is the message behind it sent', (modifier) => {
+    const confirm = vi.fn(); const cancel = vi.fn(); const behind = vi.fn(); document.addEventListener('keydown', behind);
+    const view = render(<ConfirmDialogView message="Send without an attachment?" confirmLabel="Send anyway" cancelLabel="Go back" onConfirm={confirm} onCancel={cancel} />);
+    for (const target of [button(view, 'Send anyway')!, button(view, 'Go back')!, document.body]) {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', [modifier]: true, bubbles: true, cancelable: true });
+      act(() => { target.dispatchEvent(event); });
+      // Left to the browser, the key would press the button that has the focus.
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect([confirm, cancel, behind].map((called) => called.mock.calls.length)).toEqual([0, 0, 0]);
+    fire(button(view, 'Send anyway'), 'keydown', { key: 'Enter' });
+    expect(confirm).toHaveBeenCalledOnce();
+    document.removeEventListener('keydown', behind);
+  });
+
   // Regression: StrictMode's effect replay must leave focus in the confirmation, then restore the actual opener on close.
   it('captures the opener before focusing, including StrictMode effect replay', () => {
     const opener = document.createElement('button'); document.body.appendChild(opener); opener.focus();

@@ -41,7 +41,9 @@ import {
 } from '../../../src/extensions/types';
 import { createEventBus, type EventBus } from '../../../src/pipeline/event-bus';
 import type { WorkflowContext } from '../../../src/pipeline/types';
+import { captureLogs } from '../../../src/test-support/log-capture';
 import type { EmailRecord } from '../../../src/types/models';
+import { getLogLevel, setLogLevel, setLogSink } from '../../../src/utils/logger';
 
 // ------------------------------------------------------------------
 // Fixtures
@@ -519,6 +521,23 @@ describe('extension runtime', () => {
     expect(host.getAllWorkflowAdapters()).toHaveLength(0);
     expect(storage.data.size).toBe(0);
 
+    await host.dispose();
+  });
+
+  // Breaks: every first start of the app writes a warning per extension to the log, which is read
+  // as something wrong. An extension is started when it is installed, and then with all the others.
+  it('starts an extension once, and warns of nothing when it is running already', async () => {
+    const loaded = writeExtension('twice', `exports.activate = () => {};`);
+    const { host } = createHost();
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel }, { level: 'info' });
+    try {
+      await host.activate(loaded, []);
+      await host.activate(loaded, []);
+      expect(logs.containing('already active')).toEqual([]);
+    } finally {
+      logs.stop();
+    }
+    expect(host.isActive('twice')).toBe(true);
     await host.dispose();
   });
 

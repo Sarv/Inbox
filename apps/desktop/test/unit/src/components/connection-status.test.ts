@@ -2,13 +2,22 @@ import { describe, expect, it } from 'vitest';
 
 import {
   getConnectionBarStatus,
+  isNotConnected,
   shouldShowSyncTroubleBanner,
+  tryAgainText,
 } from '../../../../src/components/connection-status';
 
 // These guard the whole point of the sync-health surface: the user must never be
 // shown a reassuring green "Live" while mail has actually stopped flowing. If the
 // priority order or the amber "Sync issue" case regresses, that silent-wait bug
 // returns.
+
+// Breaks (LT-060): "Check your connection" about a change the server refused,
+// so the user looks for a fault at home; or not a word of it while offline.
+it('blames the connection for a failed change only while there is none', () => {
+  expect(['connected', 'reconnecting'].map(tryAgainText)).toEqual(['Try again.', 'Try again.']);
+  expect(['disconnected', 'waiting'].map(tryAgainText)).toEqual(Array(2).fill('Check your connection and try again.'));
+});
 
 describe('getConnectionBarStatus', () => {
   const noStatus = null;
@@ -48,7 +57,9 @@ describe('getConnectionBarStatus', () => {
     }, false);
     // Grouped by the reader's locale, so build the expectation the same way
     // rather than hardcoding en-US separators into a CI-portable test.
-    expect(bar.label).toBe(`5/6 folders \u00b7 ${(4921).toLocaleString()} emails`);
+    expect(bar.label).toBe(`${(4921).toLocaleString()} emails \u00b7 5/6`);
+    // Short enough for the line under the folder list (LT-118); the tooltip says the whole of it.
+    expect(bar.detail).toBe(`${(4921).toLocaleString()} emails downloaded, 5 of 6 folders done`);
   });
 
   // Breaks: the opening tick of a sync (nothing stored yet) rendering a bare
@@ -67,6 +78,24 @@ describe('getConnectionBarStatus', () => {
       foldersCompleted: 2, foldersTotal: 5, percentComplete: 40,
     }, false);
     expect(bar.label).toBe('2/5 folders (40%)');
+  });
+
+  // Breaks: after a sleep the bar reads "Disconnected", as if the user had to act,
+  // while the app is only waiting for the Wi-Fi and will connect by itself.
+  it('says it waits for the network', () => {
+    expect(getConnectionBarStatus('waiting', false, false, noStatus, true)).toEqual({ dotClass: 'bg-amber-500', label: 'Waiting for the network', pulse: true });
+    expect(isNotConnected('waiting')).toBe(true);
+    expect(isNotConnected('disconnected')).toBe(true);
+    expect(isNotConnected('reconnecting')).toBe(false);
+    expect(isNotConnected('connected')).toBe(false);
+  });
+
+  // Breaks: a rejected password reads "Disconnected", as if the server were down.
+  it.each(['waiting', 'disconnected'])('names a refused sign-in while %s, never while it reconnects or is connected', (status) => {
+    expect(getConnectionBarStatus(status, false, false, noStatus, false, 'Password rejected')).toEqual({ dotClass: 'bg-red-500', label: 'Password rejected', pulse: false });
+    expect(getConnectionBarStatus('reconnecting', false, false, noStatus, false, 'Password rejected').label).toBe('Reconnecting…');
+    expect(getConnectionBarStatus('connected', false, true, noStatus, false, 'Password rejected').label).toBe('Live');
+    expect(getConnectionBarStatus('disconnected', false, false, noStatus, false, null).label).toBe('Disconnected');
   });
 
   // Priority: an explicit socket drop (reconnecting/disconnected) outranks the

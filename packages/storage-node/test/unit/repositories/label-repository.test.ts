@@ -31,11 +31,11 @@ describe('LabelRepository', () => {
   });
 
   it('round-trips a created label through get() with seconds-precision timestamps', () => {
-    const created = repo.create({ name: 'Invoices', color: '#ff0000' });
+    const created = repo.create({ name: 'Paid bills', color: '#ff0000' });
 
     expect(created).toEqual({
       id: created.id,
-      name: 'Invoices',
+      name: 'Paid bills',
       color: '#ff0000',
       syncedToServer: false,
       createdAt: FROZEN_SECONDS,

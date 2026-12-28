@@ -78,3 +78,18 @@ export function defaultPort(kind: 'imap' | 'smtp', security: ConnectionSecurity)
   if (kind === 'imap') return security === 'ssl' ? 993 : 143;
   return security === 'ssl' ? 465 : security === 'starttls' ? 587 : 25;
 }
+
+/**
+ * The port a form shows after the user chose another connection security: the
+ * new choice's default, unless the user typed a port of their own. A port that
+ * is empty, or still the old choice's default, is not one the user chose.
+ */
+export function portForSecurity(
+  kind: 'imap' | 'smtp',
+  port: string,
+  from: ConnectionSecurity,
+  to: ConnectionSecurity,
+): string {
+  const typed = port.trim();
+  return typed === '' || typed === String(defaultPort(kind, from)) ? String(defaultPort(kind, to)) : port;
+}

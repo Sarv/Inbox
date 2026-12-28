@@ -73,7 +73,7 @@ export type IdleScheduler = (slice: () => void) => CancelIdle;
  * renderer; the timer fallback is for the test environment and for any host
  * without it, where running slightly early is much better than not at all.
  */
-function onIdle(slice: () => void): CancelIdle {
+export function onIdle(slice: () => void): CancelIdle {
   const request = typeof window !== 'undefined' ? window.requestIdleCallback : undefined;
   if (typeof request === 'function') {
     const handle = request.call(window, () => slice(), { timeout: PREWARM_IDLE_TIMEOUT_MS });

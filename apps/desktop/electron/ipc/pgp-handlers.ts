@@ -11,18 +11,23 @@
  */
 import { writeFile } from 'fs/promises';
 
-import { createLogger, safeAttachmentFilename, UserFacingError, waitForAbortableOperation } from '@sarvinbox/core';
+import {
+  classifyFolder, createLogger, hasTag, readRecipients, safeAttachmentFilename, UserFacingError, vouchedAutocryptHeader, waitForAbortableOperation,
+} from '@sarvinbox/core';
 import { PGP_ENCRYPTED_PLACEHOLDER, PGP_FAILURE_MESSAGE, type PgpFlowCode } from '@sarvinbox/core/pgp';
 import { dialog, ipcMain } from 'electron';
 
+import { isLongEnoughPassphrase } from '../../src/config/pgp-passphrase';
 import { requireTargetAccountId, resolveNamedOrActiveAccountTarget } from '../services/account-target';
-import { attachmentScanRequired, getAttachmentOperationProtection, writeProtectedAttachment, type ProtectedAttachmentOperation } from '../services/attachment-download-protection';
+import { readRegistryAccounts } from '../services/accounts-registry';
+import { getAttachmentOperationProtection, writeProtectedAttachment, type ProtectedAttachmentOperation } from '../services/attachment-download-protection';
 import { markDownloadedFromInternet } from '../services/mark-downloaded';
 import { lockedSigningKeyFor, logPgpFailure, pgpFlowCode } from '../services/pgp-failure';
 import type { PgpKeyring } from '../services/pgp-keyring';
 import { PgpReader, pgpOpenFailure, type StoredSource } from '../services/pgp-reader';
-import { getPgpKeyring, readPgpPrefsFromSettings } from '../services/pgp-service';
-import { getExtensionManager, getMainWindow } from '../shared';
+import { getPgpKeyring, onPgpKeysChanged, readPgpPrefsFromSettings } from '../services/pgp-service';
+import { attachmentScanRequiredNow } from '../services/scanners-in-use';
+import { getMainWindow } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 
 const logger = createLogger('pgp-handlers');
@@ -62,18 +67,19 @@ export interface PgpHandlerDeps {
    * user's own keys, not mail.
    */
   markDownloaded?: (filePath: string) => Promise<void>;
+  /** A key was unlocked: tell the window, without saying which one. */
+  announceUnlocked?: () => void;
 }
 
 const ok = <T>(data: T): PgpIpcResult<T> => ({ success: true, data });
 
 /**
  * A request the renderer sent without what it needs (a key, a passphrase, an
- * address). It is answered like every other OpenPGP failure; its code is for
- * the log.
+ * address), or with a new passphrase its own form would not have let through.
+ * It is answered like every other OpenPGP failure; its code is for the log.
  */
 class PgpRequestError extends Error {
-  readonly code = 'missing-argument';
-  constructor() {
+  constructor(readonly code: 'missing-argument' | 'short-passphrase' = 'missing-argument') {
     super(PGP_FAILURE_MESSAGE);
     this.name = 'PgpRequestError';
   }
@@ -145,6 +151,16 @@ const requireText = (value: unknown): string => {
 };
 
 /**
+ * A passphrase that is being CHOSEN (a new key, a backup). None at all is the
+ * keyring's to judge; one that is too short is refused here as in the form.
+ */
+const newPassphrase = (value: unknown): string | undefined => {
+  if (typeof value !== 'string' || !value) return undefined;
+  if (!isLongEnoughPassphrase(value)) throw new PgpRequestError('short-passphrase');
+  return value;
+};
+
+/**
  * A name for the save dialog's default. The dialog's own choice is the real
  * path; this keeps a crafted attachment name ("../../x") from pointing it
  * somewhere else to begin with, and cleans and cuts it as every file written
@@ -180,17 +196,18 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
       deps.keyring().generateOwnKey({
         name: typeof input?.name === 'string' ? input.name.trim() : '',
         email: requireText(input?.email).trim(),
-        passphrase: input?.passphrase || undefined,
+        passphrase: newPassphrase(input?.passphrase),
       }),
     ),
     'pgp:importOwnKey': guarded((armored: string, passphrase?: string) =>
       deps.keyring().importOwnKey(requireText(armored), passphrase || undefined),
     ),
-    'pgp:unlock': guarded((fingerprint: string, passphrase: string) =>
-      deps.keyring().unlockOwnKey(requireText(fingerprint), requireText(passphrase)),
-    ),
+    'pgp:unlock': guarded(async (fingerprint: string, passphrase: string) => {
+      await deps.keyring().unlockOwnKey(requireText(fingerprint), requireText(passphrase));
+      deps.announceUnlocked?.();
+    }),
     'pgp:exportOwnKey': guarded(async (fingerprint: string, passphrase: string) => {
-      const armored = await deps.keyring().exportOwnKey(requireText(fingerprint), passphrase);
+      const armored = await deps.keyring().exportOwnKey(requireText(fingerprint), newPassphrase(passphrase) ?? '');
       return saveTo(keyFileName(fingerprint, 'secret'), armored, ASC_FILTER);
     }),
     'pgp:exportPublicKey': guarded((fingerprint: string) =>
@@ -210,11 +227,20 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
     'pgp:deleteContactKey': guarded((email: string, fingerprint: string) =>
       deps.keyring().deleteContactKey(requireText(email), requireText(fingerprint)),
     ),
-    'pgp:resolveRecipients': guarded((emails: unknown) =>
-      deps.keyring().resolveRecipients(
+    // The composer sends its entries as they are ("Jane Doe <jane@x.com>"): keys
+    // are looked up for the same addresses the send will use.
+    'pgp:resolveRecipients': guarded((emails: unknown, retryFailed?: unknown) => {
+      const { recipients, invalid } = readRecipients(
         Array.isArray(emails) ? emails.filter((email): email is string => typeof email === 'string') : [],
-        { discover: true },
-      ),
+      );
+      return deps.keyring().resolveRecipients(
+        [...recipients.map((person) => person.address), ...invalid],
+        retryFailed === true ? { discover: true, retryFailed } : { discover: true },
+      );
+    }),
+    // The user compared this key with its owner: it counts as imported by hand from now on.
+    'pgp:confirmContactKey': guarded((email: string, fingerprint: string) =>
+      deps.keyring().confirmContactKey(requireText(email), requireText(fingerprint)),
     ),
     // The composer's unlock prompt asks whether the key for the address it
     // sends as is still locked — `locked` is the one cause it may know (a
@@ -276,9 +302,19 @@ export function createPgpHandlers(deps: PgpHandlerDeps) {
   };
 }
 
+/** The server an account reads its mail from, or undefined when the list of accounts does not say. */
+function mailHostOf(accountId: string | null | undefined): string | undefined {
+  try {
+    const host = readRegistryAccounts().find((account) => account.id === accountId)?.imapConfig?.host;
+    return typeof host === 'string' ? host : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The stored message's raw source and sender, from the account that owns it. */
 export async function storedSourceFor(emailId: string, accountId?: string): Promise<StoredSource | null> {
-  const { storage, syncEngine } = await resolveNamedOrActiveAccountTarget(accountId);
+  const { storage, syncEngine, accountId: owner } = await resolveNamedOrActiveAccountTarget(accountId);
   const email = await storage.getEmail(emailId);
   if (!email) return null;
   const fromAddress = email.fromAddress ?? null;
@@ -291,7 +327,12 @@ export async function storedSourceFor(emailId: string, accountId?: string): Prom
   const folder = await storage.getFolder(email.folderId);
   if (!folder) return null;
   const raw = await syncEngine.getRawSource(emailId, folder.path, email.uid);
-  if (raw) return { raw, fromAddress };
+  if (raw) {
+    // Mail in Spam says nothing about a key, as on arrival.
+    const inSpam = classifyFolder(folder) === 'spam' || hasTag(email.tags ?? '', 'spam');
+    const vouchedAutocrypt = inSpam ? null : vouchedAutocryptHeader(raw, mailHostOf(owner));
+    return { raw, fromAddress, ...(vouchedAutocrypt ? { vouchedAutocrypt } : {}) };
+  }
   return localCiphertext ? { raw: localCiphertext, fromAddress } : null;
 }
 
@@ -304,6 +345,12 @@ export function getPgpReader(): PgpReader {
 }
 
 export function registerPgpHandlers(): void {
+  const tellWindow = (channel: 'pgp:unlocked' | 'pgp:keysChanged') => {
+    const window = getMainWindow();
+    if (window && !window.isDestroyed()) window.webContents.send(channel);
+  };
+  // Open screens ask for keys again: the composer's lock, Settings → Encryption.
+  onPgpKeysChanged(() => tellWindow('pgp:keysChanged'));
   const handlers = createPgpHandlers({
     keyring: getPgpKeyring,
     reader: getPgpReader(),
@@ -322,7 +369,7 @@ export function registerPgpHandlers(): void {
     },
     // 0600 where POSIX modes exist; a no-op on Windows, where the folder's ACL governs.
     writeFile: (filePath, content) => writeFile(filePath, content, { mode: 0o600 }),
-    attachmentScanRequired: () => attachmentScanRequired(getExtensionManager()),
+    attachmentScanRequired: attachmentScanRequiredNow,
     protectAttachmentSave: async (target, consume) => {
       const operations = getAttachmentOperationProtection();
       if (!operations) throw new UserFacingError(PROTECTION_UNAVAILABLE_MESSAGE);
@@ -331,6 +378,7 @@ export function registerPgpHandlers(): void {
     },
     writeProtectedAttachment,
     markDownloaded: markDownloadedFromInternet,
+    announceUnlocked: () => tellWindow('pgp:unlocked'),
   });
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, (event, ...args: unknown[]) => {

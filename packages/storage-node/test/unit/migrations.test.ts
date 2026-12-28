@@ -130,7 +130,10 @@ describe('fresh install reaches the current production schema', () => {
     // v106 adds emails.ai_actions, what the AI did to each email.
     // v107 records each queued IMAP operation's UID space (pending_operations.uid_validity).
     // v108 rewords the server text older builds kept on failed Outbox rows.
-    expect(CURRENT_VERSION).toBe(108);
+    // v109 adds emails.body_empty (read, no text) and emails.auto_reply.
+    // v110 adds departed_mail_state (what the app knows of mail that is being moved).
+    // v111 has contacts' mail read again for phone numbers and adds trashed_spam.
+    expect(CURRENT_VERSION).toBe(111);
     expect(createMigrationManager(db).getCurrentVersion()).toBe(CURRENT_VERSION);
     // v24 is stamped by schema.sql itself; the chain stamps 25..101 contiguously.
     expect(appliedVersions(db)).toEqual(CHAIN.map((m) => m.version).sort((a, b) => a - b));

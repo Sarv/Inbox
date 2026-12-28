@@ -13,7 +13,7 @@ import * as openpgp from 'openpgp';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { captureLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { PgpKeyringError } from '../../../../electron/services/pgp-keyring';
+import { PgpKeyringError, type PgpSignerTrust } from '../../../../electron/services/pgp-keyring';
 import { OPENED_CACHE_SIZE, PgpReader, type StoredSource } from '../../../../electron/services/pgp-reader';
 import { SealError } from '../../../../electron/services/pgp-secret-seal';
 
@@ -70,13 +70,16 @@ afterEach(() => vi.restoreAllMocks());
 const readerWith = (
   source: StoredSource | null | (() => Promise<StoredSource | null>),
   keys: () => PgpOpenKeys | Promise<PgpOpenKeys> = () => ({ decryptionKeys: [rita], verificationKeys: [gee.toPublic()] }),
+  trust: PgpSignerTrust = 'vouched',
 ) => {
   const openingKeys = vi.fn(async () => keys());
+  const signerTrust = vi.fn((): PgpSignerTrust => trust);
+  const proveHeldKey = vi.fn(async () => false);
   const reader = new PgpReader({
-    keyring: () => ({ openingKeys }),
+    keyring: () => ({ openingKeys, signerTrust, proveHeldKey }),
     source: typeof source === 'function' ? source : async () => source,
   });
-  return { reader, openingKeys };
+  return { reader, openingKeys, signerTrust, proveHeldKey };
 };
 
 describe('PgpReader.open', () => {
@@ -90,7 +93,7 @@ describe('PgpReader.open', () => {
       ok: true,
       wasEncrypted: true,
       contentType: 'html',
-      signature: { status: 'valid', fromMatches: true },
+      signature: { status: 'valid', fromMatches: true, signerTrust: 'vouched' },
       attachments: [{ index: 0, name: 'plan.pdf', contentType: 'application/pdf', size: 13 }],
     });
     if (!view.ok) throw new Error('unreachable');
@@ -109,6 +112,50 @@ describe('PgpReader.open', () => {
     });
     const { reader: noFrom } = readerWith({ raw: signedRaw, fromAddress: null });
     expect(await noFrom.open('e1')).toMatchObject({ signature: { fromMatches: false } });
+  });
+
+  // Breaks (LT-006): the window never learns that nobody vouched for the signing key, and shows a
+  // forged mail as signed by the contact; or the badge names another address of the same key.
+  it('says what stands behind the key of a signature that names From', async () => {
+    const forged = readerWith({ raw: signedRaw, fromAddress: 'Gee@example.org' }, undefined, 'unproven');
+    expect(await forged.reader.open('e1')).toMatchObject({ signature: { status: 'valid', signerTrust: 'unproven' } });
+    expect(forged.signerTrust).toHaveBeenCalledWith('gee@example.org', gee.getFingerprint().toUpperCase());
+    // Asked only for a signature that speaks for From.
+    const other = readerWith({ raw: signedRaw, fromAddress: 'mallory@example.net' });
+    const view = await other.reader.open('e1');
+    expect(view.ok && 'signerTrust' in view.signature).toBe(false);
+    expect(other.signerTrust).not.toHaveBeenCalled();
+
+    const two = await openpgp.generateKey({ userIDs: [{ email: 'home@example.org' }, { email: 'work@example.org' }], format: 'object' });
+    const raw = withOuterHeaders(await signOutgoingMime(inner, [two.privateKey])).toString('latin1');
+    const named = await readerWith({ raw, fromAddress: 'work@example.org' }, () => ({ decryptionKeys: [], verificationKeys: [two.publicKey] })).reader.open('e1');
+    expect(named).toMatchObject({ signature: { signerEmails: ['work@example.org', 'home@example.org'] } });
+  });
+
+  // Breaks: older signed mail stays "Signed, unverified" after the update, or shows it on the first
+  // opening and "Signed" only on the second.
+  it('has the key a vouched mail carries weighed before it says what stands behind the signature', async () => {
+    const mail = readerWith({ raw: signedRaw, fromAddress: 'Gee@example.org', vouchedAutocrypt: 'HEADER' });
+    expect(await mail.reader.open('e1')).toMatchObject({ ok: true });
+    expect(mail.proveHeldKey).toHaveBeenCalledExactlyOnceWith({ fromAddress: 'Gee@example.org', header: 'HEADER' });
+    expect(mail.proveHeldKey.mock.invocationCallOrder[0]).toBeLessThan(mail.signerTrust.mock.invocationCallOrder[0]!);
+    // Nobody vouched for the mail, or it names no sender: nothing to weigh.
+    for (const source of [{ raw: signedRaw, fromAddress: 'gee@example.org' }, { raw: signedRaw, fromAddress: null, vouchedAutocrypt: 'HEADER' }]) {
+      const other = readerWith(source);
+      await other.reader.open('e1');
+      expect(other.proveHeldKey).not.toHaveBeenCalled();
+    }
+  });
+
+  // Breaks: a message does not open because the key it carries could not be written down.
+  it('opens a message although its key could not be weighed, and logs no word of either', async () => {
+    const mail = readerWith({ raw: signedRaw, fromAddress: 'gee@example.org', vouchedAutocrypt: 'sentinel-header' });
+    mail.proveHeldKey.mockRejectedValue(new Error('sentinel-error gee@example.org'));
+    const lines: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...line) => { lines.push(line.map(String).join(' ')); });
+    expect(await mail.reader.open('e1')).toMatchObject({ ok: true, signature: { status: 'valid' } });
+    expect(lines.join('\n')).toContain('Could not weigh the key');
+    expect(lines.join('\n')).not.toMatch(/sentinel|gee@/);
   });
 
   // Changed deliberately (CASA 4.1.4): this used to answer `no-key` with its own sentence.

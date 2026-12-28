@@ -4,9 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { detectSignature, extractSignatureBySelector } from '../../../../src/services/ai-service';
 
 /**
- * Signature detection parses a mail body (a stranger's HTML, or whatever the
- * user pastes into Settings → AI → Signature to test it) to find the signature
- * element. CodeQL reads that parse as "DOM text reinterpreted as HTML"
+ * Signature detection parses a mail body (a stranger's HTML) to find the
+ * signature element. CodeQL reads that parse as "DOM text reinterpreted as HTML"
  * (js/xss-through-dom). It is not: the HTML is parsed with DOMParser into a
  * separate, inert document — no browsing context, so its scripts never run and
  * nothing it names is fetched — and what comes back out is a selector, the

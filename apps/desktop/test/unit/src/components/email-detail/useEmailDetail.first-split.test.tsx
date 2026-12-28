@@ -3,6 +3,7 @@ import type { EmailRecord } from '@sarvinbox/core';
 import { firstMemberKeyOf, type FirstSplitGetResult, type FirstSplitRow } from '@sarvinbox/core/first-split';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { LARGE_BODY_CHARS } from '../../../../../src/components/email-detail/ai-view-compose';
 import type { EmailDetailContext } from '../../../../../src/components/email-detail/types';
 import { resetFirstSplitStoreForTests } from '../../../../../src/services/first-split/store';
 import { act, render, settle, type Mounted } from '../../../../helpers/render';
@@ -156,8 +157,8 @@ const baseState = () => ({
   fetchEmailBody: vi.fn(),
   loadingBodies: new Set<string>(),
   failedBodies: new Set<string>(),
-  snoozeEmail: vi.fn(),
-  unsnoozeEmail: vi.fn(),
+  snoozeEmails: vi.fn(),
+  unsnoozeEmails: vi.fn(),
   markAsStarred: vi.fn(),
   setEmailLabel: vi.fn(),
   restoreDraft: null,
@@ -165,7 +166,6 @@ const baseState = () => ({
   pendingSend: [],
   viewAccountId: 'acct-b',
   getNavigationThreads: () => [],
-  getNavigationTotalCount: () => 0,
   _accountIdFor: () => undefined,
 });
 let state = baseState();
@@ -324,6 +324,30 @@ describe('useEmailDetail — the first email\'s split', () => {
     expect(transcript).toContain(ALICE_TEXT);
   });
 
+  // THE regression (LT-085): Reply on a 6 MB mail held the window for 5 s, because the whole
+  // conversation was split into turns for the few lines of it that polish reads.
+  it('does not split a very large mail for a reply, and gives polish its text all the same', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    settings.autoChatView = false;
+    const text = `The forecast is attached. ${'filler '.repeat(10_000)}Regards, Dan`;
+    const large = { ...FIRST, rawBody: `<p>${'x'.repeat(LARGE_BODY_CHARS)}</p>`, cleanBody: text };
+    state = { ...state, emails: [large, REPLY], threadEmails: [large, REPLY] };
+    await mount();
+    act(() => ctx().handleReply());
+    await settle();
+    expect(ctx().standardTurns).toBeNull();
+    const [older, newer] = ctx().polishThreadContext.split('\n\n');
+    expect(older).toMatch(/^\[Dan Moss\] .*The forecast is attached\. .*Regards, Dan$/);
+    // Cut in its middle before anything reads it (70,000 characters were stored).
+    expect(older!.length).toBeLessThan(21_000);
+    expect(newer).toMatch(/^\[Bob Ray\] /);
+
+    // The chat shows the turns, so there they are.
+    act(() => ctx().handleChatViewToggle(true));
+    await settle();
+    expect(ctx().standardTurns).not.toBeNull();
+  });
+
   // The pane re-renders on every store change during a sync. Reading the AI
   // settings (a localStorage parse) on each of those renders is main-thread
   // work that grows with the sync, so they are read once per opened email and
@@ -452,5 +476,65 @@ describe('useEmailDetail — when the first email\'s split runs by itself', () =
       vi.useRealTimers();
     }
     expect(runsStarted()).toBe(0);
+  });
+});
+
+describe('useEmailDetail — the view while an answer is being written', () => {
+  const ASKED = email({ id: 'asked', threadId: 'tw', date: LOOPED_AT, tags: '|INBOX|read|', rawBody: '<p>Does Friday suit you?</p>' });
+  const LATER = email({ id: 'later', threadId: 'tw', date: LOOPED_AT + 60, tags: '|Sent|read|', rawBody: '<p>Friday is fine.</p>' });
+  const show = async (selectedEmailId: string, ...threadEmails: EmailRecord[]) => {
+    state = { ...state, selectedEmailId, emails: threadEmails, threadEmails };
+    mounted!.rerender(<Harness />);
+    for (let i = 0; i < 4; i++) await settle();
+  };
+  const openAsked = async () => {
+    state = { ...state, selectedEmailId: 'asked', emails: [ASKED], threadEmails: [ASKED] };
+    await mount();
+    expect(ctx().chatViewActive).toBe(false);
+  };
+
+  // Breaks (seen with AI82-4): the AI's own answer makes the mail a conversation, the
+  // chat opens by itself, and the reply being written there is an empty box again.
+  it.each([
+    ['a reply', () => ctx().handleReply(ASKED, false), () => ctx().handleCloseInlineReply({ dismissed: true })],
+    ['a forward', () => ctx().handleInlineForward(ASKED), () => ctx().handleCloseInlineForward()],
+  ])('stays with %s, and follows the conversation once that is closed', async (_what, write, close) => {
+    await openAsked();
+    act(write);
+    await show('asked', ASKED, LATER);
+    expect(ctx().threadEmails).toHaveLength(2);
+    expect(ctx().chatViewActive).toBe(false);
+    act(close);
+    await settle();
+    expect(ctx().chatViewActive).toBe(true);
+  });
+
+  // Breaks: a conversation opened with its unfinished reply (Undo send) shows as a
+  // list, because it had one message until the others were read.
+  it('is chosen once the conversation has been read, not before', async () => {
+    state = { ...state, selectedEmailId: 'asked', emails: [ASKED], threadEmails: [ASKED], loadingThread: true };
+    await mount();
+    act(() => ctx().handleReply(ASKED, false));
+    state = { ...state, loadingThread: false };
+    await show('asked', ASKED, LATER);
+    expect(ctx().showInlineReply).toBe(true);
+    expect(ctx().chatViewActive).toBe(true);
+    await show('asked', ASKED);
+    expect(ctx().chatViewActive).toBe(true);
+  });
+
+  // Breaks: the switch does nothing as long as a reply is open.
+  it('changes when the reader asks for the other one', async () => {
+    await openAsked();
+    act(() => ctx().handleReply(ASKED, false));
+    await show('asked', ASKED, LATER);
+    act(() => ctx().handleChatViewToggle(true));
+    await settle();
+    expect(ctx().chatViewActive).toBe(true);
+    await show('asked', ASKED);
+    expect(ctx().chatViewActive).toBe(true);
+    act(() => ctx().handleChatViewToggle(false));
+    await settle();
+    expect(ctx().chatViewActive).toBe(false);
   });
 });

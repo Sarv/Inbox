@@ -77,6 +77,13 @@ export interface CertificatePinRecord {
   issuer: string;
   validFrom: string;
   validTo: string;
+  /**
+   * The certificate this one is to replace, for ANOTHER server of the account
+   * (another host or port). It stays, for exactly that server, until a connect
+   * with the new one has worked (settleCertificatePin): settings that then fail
+   * must not take away the approval the account's own settings need.
+   */
+  previous?: Omit<CertificatePinRecord, 'previous'>;
 }
 
 export type CertificateKind = 'imap' | 'smtp';
@@ -321,22 +328,58 @@ export async function hasAccountSecrets(accountId: string): Promise<boolean> {
   return !!(secrets?.imap || secrets?.smtp);
 }
 
+type PinnedServer = Pick<CertificatePinRecord, 'host' | 'port'>;
+const sameServer = (a: PinnedServer, b: PinnedServer): boolean => a.host === b.host && a.port === b.port;
+
 /**
  * Store the certificate the user approved for `kind` of this account,
- * replacing any earlier one for that transport. MAIN ONLY — called by the
- * approval flow after the user chose "Trust this certificate" in main's own
- * dialog. Throws when the vault cannot be read OR written (a strict write:
- * nothing is then trusted, and the user is told it was not saved).
+ * replacing any earlier one for that transport: at once when it is for the same
+ * server, else as soon as a connect with it has worked (`previous`, above).
+ * MAIN ONLY — called by the approval flow after the user chose "Trust this
+ * certificate" in main's own dialog. Throws when the vault cannot be read OR
+ * written (a strict write: nothing is then trusted, and the user is told it was
+ * not saved).
  */
 export async function setAccountCertificatePin(accountId: string, kind: CertificateKind, pin: CertificatePinRecord): Promise<void> {
   if (!accountId) throw new Error('No account to store the approved certificate for');
   await writeVault((v) => {
     const account = v[accountId] ?? {};
-    account.certificates = { ...account.certificates, [kind]: { ...pin } };
+    // One waiting to be replaced already is the one that has worked; the pin
+    // between the two was never settled, and goes.
+    const earlier = account.certificates?.[kind];
+    const worked = earlier?.previous ?? earlier;
+    const record: CertificatePinRecord = { ...pin };
+    delete record.previous;
+    if (worked && !sameServer(worked, pin)) record.previous = { ...worked };
+    account.certificates = { ...account.certificates, [kind]: record };
     // The retired "accept any certificate" switch has done its last job (it
     // worded the dialog); drop it so nothing reads it again.
     if (account[kind]) delete account[kind]!.allowInsecureTLS;
     v[accountId] = account;
+  }, { strict: true });
+}
+
+/**
+ * Settle which certificate stays when a newly approved one was to replace
+ * another server's: the one for `server` when a connect there has `worked`, the
+ * other one when `server`'s settings failed and the account keeps those it had.
+ * Nothing to do while only one is on file. `server.host` as the pins store it
+ * (normalised). Throws when the vault cannot be read or written; both then stay,
+ * each for its own server only.
+ */
+export async function settleCertificatePin(accountId: string, kind: CertificateKind, server: PinnedServer, worked: boolean): Promise<void> {
+  const settled = (pin: CertificatePinRecord | undefined): CertificatePinRecord | null => {
+    if (!pin?.previous) return null;
+    const { previous, ...approved } = pin;
+    if (sameServer(approved, server)) return worked ? approved : previous;
+    return worked && sameServer(previous, server) ? previous : null;
+  };
+  // Asked after every connect: nearly always there is only one, and nothing is written.
+  if (!settled((await getAccountSecrets(accountId))?.certificates?.[kind])) return;
+  await writeVault((v) => {
+    const certificates = v[accountId]?.certificates;
+    const keep = settled(certificates?.[kind]);
+    if (certificates && keep) certificates[kind] = keep;
   }, { strict: true });
 }
 

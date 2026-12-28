@@ -131,7 +131,10 @@ describe('own keys', () => {
   it('without a keychain keeps imported keys passphrase-protected', async () => {
     const { keyring, store } = setup({ keychain: false });
     await expect(keyring.importOwnKey(bob.armoredPrivateKey)).rejects.toMatchObject({ code: 'passphrase-required' });
-    await keyring.importOwnKey(bob.armoredPrivateKey, 'fresh');
+    // Breaks: a key imported on a computer without a key store is kept under one character.
+    await expect(keyring.importOwnKey(bob.armoredPrivateKey, 'fresh')).rejects.toMatchObject({ code: 'passphrase-required' });
+    expect(await keyring.listOwnKeys()).toEqual([]);
+    await keyring.importOwnKey(bob.armoredPrivateKey, 'fresh and long');
     const protectedCopy = store.getOwnKey(bob.info.fingerprint)!.secret.toString('utf8').slice('LOCK1:'.length);
     expect((await inspectKey(protectedCopy)).isPassphraseProtected).toBe(true);
 
@@ -230,16 +233,16 @@ describe('contact keys', () => {
   it('records an Autocrypt key only for the From address', async () => {
     const { keyring, store } = setup();
     const value = await header(bob);
-    expect(await keyring.recordAutocrypt({ fromAddress: 'mallory@evil.example', header: value, sentAt: '2026-09-01T00:00:00.000Z' })).toBe(false);
-    expect(await keyring.recordAutocrypt({ fromAddress: 'not a header', header: 'garbage', sentAt: '' })).toBe(false);
-    expect(await keyring.recordAutocrypt({ fromAddress: 'Bob@Example.org', header: value, sentAt: '2026-09-01T00:00:00.000Z' })).toBe(true);
+    expect(await keyring.recordAutocrypt({ fromAddress: 'mallory@evil.example', header: value, sentAt: '2026-09-01T00:00:00.000Z', vouched: false })).toBe(false);
+    expect(await keyring.recordAutocrypt({ fromAddress: 'not a header', header: 'garbage', sentAt: '', vouched: false })).toBe(false);
+    expect(await keyring.recordAutocrypt({ fromAddress: 'Bob@Example.org', header: value, sentAt: '2026-09-01T00:00:00.000Z', vouched: false })).toBe(true);
     expect(store.contactKeysFor('bob@example.org')[0]).toMatchObject({
       source: 'autocrypt',
       preferEncrypt: 'mutual',
       lastSeen: '2026-09-01T00:00:00.000Z',
     });
     // The same header again is remembered, not re-parsed or re-written.
-    expect(await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: value, sentAt: '2026-09-02T00:00:00.000Z' })).toBe(true);
+    expect(await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: value, sentAt: '2026-09-02T00:00:00.000Z', vouched: false })).toBe(true);
     expect(store.contactKeysFor('bob@example.org')[0].lastSeen).toBe('2026-09-01T00:00:00.000Z');
   });
 
@@ -247,14 +250,14 @@ describe('contact keys', () => {
   it('ignores Autocrypt keydata that is not a key', async () => {
     const { keyring } = setup();
     const value = buildAutocryptHeader({ addr: 'bob@example.org', preferEncrypt: 'mutual', keydata: Buffer.from('not a key') });
-    expect(await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: value, sentAt: '' })).toBe(false);
+    expect(await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: value, sentAt: '', vouched: false })).toBe(false);
   });
 
   // Breaks: an Autocrypt header overrode the key the user imported by hand.
   it('prefers a manual key over a newer Autocrypt one', async () => {
     const { keyring } = setup();
     await keyring.importContactKeys(bob.armoredPublicKey);
-    await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: await header(bobNew), sentAt: '2026-09-01T00:00:00.000Z' });
+    await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: await header(bobNew), sentAt: '2026-09-01T00:00:00.000Z', vouched: false });
     const [status] = await keyring.resolveRecipients(['bob@example.org'], { discover: false });
     expect(status).toMatchObject({ status: 'key', source: 'manual', fingerprint: bob.info.fingerprint });
   });
@@ -262,10 +265,138 @@ describe('contact keys', () => {
   // Breaks: of two Autocrypt keys, the stale one (seen earlier) was used after the sender rotated.
   it('uses the most recently seen Autocrypt key', async () => {
     const { keyring } = setup();
-    await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: await header(bobNew), sentAt: '2026-08-01T00:00:00.000Z' });
-    await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: await header(bob), sentAt: '2026-09-01T00:00:00.000Z' });
+    await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: await header(bobNew), sentAt: '2026-08-01T00:00:00.000Z', vouched: false });
+    await keyring.recordAutocrypt({ fromAddress: 'bob@example.org', header: await header(bob), sentAt: '2026-09-01T00:00:00.000Z', vouched: false });
     const [status] = await keyring.resolveRecipients(['bob@example.org'], { discover: false });
     expect(status).toMatchObject({ source: 'autocrypt', fingerprint: bob.info.fingerprint });
+  });
+});
+
+// LT-006 and LT-019: a forger writes under a contact's address and brings a key of his own along.
+describe('a key that only an unproven mail brought', () => {
+  const FORGED = '2026-10-01T00:00:00.000Z';
+  const offer = async (keyring: PgpKeyring, key: GeneratedKey, vouched: boolean, sentAt: string) =>
+    keyring.recordAutocrypt({
+      fromAddress: 'bob@example.org',
+      header: buildAutocryptHeader({
+        addr: 'bob@example.org', preferEncrypt: 'mutual', keydata: Buffer.from((await readAnyKey(key.armoredPublicKey)).write()),
+      }),
+      sentAt,
+      vouched,
+    });
+  const usedFor = async (keyring: PgpKeyring) => (await keyring.resolveRecipients(['bob@example.org'], { discover: false }))[0];
+
+  // Breaks: the next mail to Bob is encrypted for the forger, and Bob cannot read it.
+  it('never replaces a key from a mail that passed, however new it is, also after a restart', async () => {
+    const { keyring, deps } = setup();
+    await offer(keyring, bob, true, '2026-09-01T00:00:00.000Z');
+    await offer(keyring, bobNew, false, FORGED);
+    expect(await usedFor(keyring)).toMatchObject({ source: 'autocrypt-verified', fingerprint: bob.info.fingerprint });
+    const { keys } = await new PgpKeyring(deps).encryptionKeysFor('me@example.org', ['bob@example.org']);
+    expect(keys.map((key) => key.getFingerprint().toUpperCase())).toEqual([bob.info.fingerprint]);
+  });
+
+  // Breaks: on a server that writes no verdict no key is ever learned; or the
+  // first mail that passes with the same key does not count ("seen already").
+  it('is used while there is no better one, and is proven by a later mail that passed', async () => {
+    const { keyring } = setup();
+    await offer(keyring, bob, false, '2026-08-01T00:00:00.000Z');
+    expect(await usedFor(keyring)).toMatchObject({ status: 'key', source: 'autocrypt' });
+    await offer(keyring, bob, true, '2026-08-02T00:00:00.000Z');
+    expect(await usedFor(keyring)).toMatchObject({ source: 'autocrypt-verified', fingerprint: bob.info.fingerprint });
+  });
+
+  // Breaks: a sender who changed their key keeps getting mail for the old one.
+  it('still follows a sender to a new key in a mail that passed', async () => {
+    const { keyring } = setup();
+    await offer(keyring, bob, true, '2026-08-01T00:00:00.000Z');
+    await offer(keyring, bobNew, true, '2026-09-01T00:00:00.000Z');
+    expect((await usedFor(keyring))).toMatchObject({ fingerprint: bobNew.info.fingerprint });
+  });
+
+  // Breaks: after the update every older signed mail stays "Signed, unverified" for good, because the
+  // key was learned before the app asked who vouched for it; or old mail brings back a deleted key.
+  it('is proven by an older mail that passed, and by nothing else', async () => {
+    const { keyring, store, deps } = setup();
+    const headerOf = async (key: GeneratedKey, addr = 'bob@example.org') =>
+      buildAutocryptHeader({ addr, preferEncrypt: 'mutual', keydata: Buffer.from((await readAnyKey(key.armoredPublicKey)).write()) });
+    const prove = async (key: GeneratedKey, over: { fromAddress?: string; header?: string } = {}) =>
+      keyring.proveHeldKey({ fromAddress: 'Bob@example.org', header: await headerOf(key), ...over });
+    const sources = () => Object.fromEntries(store.contactKeysFor('bob@example.org').map((row) => [row.fingerprint, row.source]));
+    // Not held: not learned.
+    expect(await prove(bob)).toBe(false);
+    expect(sources()).toEqual({});
+    await offer(keyring, bob, false, '2026-08-01T00:00:00.000Z');
+    await offer(keyring, bobNew, false, FORGED);
+    // Nothing readable, somebody else's address, another key than the ones held.
+    expect(await prove(bob, { header: 'garbage' })).toBe(false);
+    expect(await prove(bob, { header: await headerOf(bob, 'mallory@evil.example') })).toBe(false);
+    expect(await prove(bob, { header: buildAutocryptHeader({ addr: 'bob@example.org', preferEncrypt: 'mutual', keydata: Buffer.from('no key') }) })).toBe(false);
+    expect(await prove(carol)).toBe(false);
+    expect(sources()).toEqual({ [bob.info.fingerprint]: 'autocrypt', [bobNew.info.fingerprint]: 'autocrypt' });
+
+    const onKeysChanged = vi.fn();
+    const later = new PgpKeyring({ ...deps, onKeysChanged });
+    const proveLater = async () => later.proveHeldKey({ fromAddress: 'bob@example.org', header: await headerOf(bob) });
+    expect(await proveLater()).toBe(true);
+    expect(onKeysChanged).toHaveBeenCalledOnce();
+    expect(later.signerTrust('bob@example.org', bob.info.fingerprint)).toBe('vouched');
+    expect(later.signerTrust('bob@example.org', bobNew.info.fingerprint)).toBe('conflicting');
+    expect(store.contactKeysFor('bob@example.org').find((row) => row.fingerprint === bob.info.fingerprint)?.lastSeen).toBe('2026-08-01T00:00:00.000Z');
+    // Opened again: nothing to write, and no open screen is made to ask again.
+    expect(await proveLater()).toBe(false);
+    expect(onKeysChanged).toHaveBeenCalledOnce();
+    // Deleted by the user: stays deleted.
+    later.deleteContactKey('bob@example.org', bob.info.fingerprint);
+    expect(await proveLater()).toBe(false);
+    expect(sources()).toEqual({ [bobNew.info.fingerprint]: 'autocrypt' });
+  });
+
+  // Breaks: a forged mail that brings its own key gets the green "Signed".
+  it('says what stands behind a signature, by address and key together', async () => {
+    const { keyring, store } = setup();
+    const trust = (key: GeneratedKey, from = 'Bob@example.org') => keyring.signerTrust(from, key.info.fingerprint);
+    expect(trust(bob)).toBe('unproven');
+    await offer(keyring, bobNew, false, FORGED);
+    expect(trust(bobNew)).toBe('unproven');
+    await offer(keyring, bob, true, '2026-09-01T00:00:00.000Z');
+    expect(trust(bob)).toBe('vouched');
+    expect(trust(bobNew)).toBe('conflicting');
+    // A key vouched for under the forger's own address proves nothing about Bob's.
+    store.upsertContactKey({ email: 'mallory@evil.example', fingerprint: bobNew.info.fingerprint, publicKey: bobNew.armoredPublicKey, source: 'autocrypt-verified', preferEncrypt: null, lastSeen: FORGED });
+    expect(trust(bobNew)).toBe('conflicting');
+    const own = await keyring.generateOwnKey({ name: 'Me', email: 'me@example.org' });
+    expect(keyring.signerTrust('me@example.org', own.fingerprint)).toBe('vouched');
+    expect(keyring.confirmContactKey('bob@example.org', bobNew.info.fingerprint)).toBe(true);
+    expect(trust(bobNew)).toBe('vouched');
+  });
+
+  // Breaks (LT-024, LT-135): an open composer or the Encryption page never hears of a key,
+  // or is told of one when nothing has changed.
+  it('tells of every change of a key, and of nothing else', async () => {
+    const { deps } = setup();
+    const onKeysChanged = vi.fn();
+    const keyring = new PgpKeyring({ ...deps, onKeysChanged });
+    const told = async (act: () => unknown) => {
+      onKeysChanged.mockClear();
+      await act();
+      return onKeysChanged.mock.calls.length > 0;
+    };
+    expect(await told(() => offer(keyring, bob, true, '2026-09-01T00:00:00.000Z'))).toBe(true);
+    expect(await told(() => offer(keyring, bob, true, '2026-09-02T00:00:00.000Z'))).toBe(false);
+    expect(await told(() => offer(keyring, bob, false, FORGED))).toBe(false);
+    expect(await told(() => keyring.importContactKeys(carol.armoredPublicKey))).toBe(true);
+    expect(await told(() => keyring.confirmContactKey('bob@example.org', bob.info.fingerprint))).toBe(true);
+    expect(await told(() => keyring.confirmContactKey('bob@example.org', 'NOT HELD'))).toBe(false);
+    expect(await told(() => keyring.deleteContactKey('bob@example.org', bob.info.fingerprint))).toBe(true);
+    expect(await told(() => keyring.deleteContactKey('bob@example.org', bob.info.fingerprint))).toBe(false);
+    let own = '';
+    expect(await told(async () => { own = (await keyring.generateOwnKey({ name: 'Me', email: 'me@example.org' })).fingerprint; })).toBe(true);
+    expect(await told(() => keyring.setSignByDefault(own, true))).toBe(true);
+    expect(await told(() => keyring.setSignByDefault('NOT HELD', true))).toBe(false);
+    expect(await told(() => keyring.listContactKeys())).toBe(false);
+    expect(await told(() => keyring.deleteOwnKey(own))).toBe(true);
+    expect(await told(() => keyring.deleteOwnKey(own))).toBe(false);
   });
 });
 
@@ -309,12 +440,37 @@ describe('recipients', () => {
         throw new Error('db locked');
       },
     });
-    expect((await unreadable.keyring.resolveRecipients(['bob@example.org'], { discover: true }))[0].status).toBe('none');
+    // Not "no key": nobody was asked, and the composer must not send in the clear on it.
+    expect((await unreadable.keyring.resolveRecipients(['bob@example.org'], { discover: true }))[0].status).toBe('unknown');
     expect(unreadable.lookup).not.toHaveBeenCalled();
 
     const off = setup({ prefs: () => ({ wkdLookup: false, keyserverLookup: false, autoEncrypt: true }) });
-    await off.keyring.resolveRecipients(['bob@example.org'], { discover: true });
+    expect((await off.keyring.resolveRecipients(['bob@example.org'], { discover: true }))[0].status).toBe('none');
     expect(off.lookup).not.toHaveBeenCalled();
+  });
+
+  // Breaks (gaps-2): a lookup that failed reads as "no key", now or for the five
+  // minutes it is remembered, and the message goes out in the clear; or it
+  // cannot be made again for a message that waits for it.
+  it('says "unknown" after a failed lookup, and asks again only when told to', async () => {
+    const answers: KeyLookupResult[] = [{ key: null, failed: true }, { key: null, failed: true }, discovered(bob)];
+    const { keyring, lookup } = setup({ lookup: async () => answers.shift()! });
+    const status = async (retryFailed?: boolean) => (await keyring.resolveRecipients(['bob@example.org'], { discover: true, retryFailed }))[0].status;
+    expect([await status(), await status()]).toEqual(['unknown', 'unknown']);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(await status(true)).toBe('unknown');
+    expect(await status(true)).toBe('key');
+    expect(lookup).toHaveBeenCalledTimes(3);
+  });
+
+  // Breaks: a message that waits makes the app ask again about an address that
+  // is known to have no key, at every try.
+  it('does not ask again about an address without a key', async () => {
+    const { keyring, lookup } = setup();
+    for (let i = 0; i < 3; i++) {
+      expect((await keyring.resolveRecipients(['bob@example.org'], { discover: true, retryFailed: true }))[0].status).toBe('none');
+    }
+    expect(lookup).toHaveBeenCalledTimes(1);
   });
 
   // Breaks: every keystroke re-queried a server that already said "no key", or an outage was cached for an hour.

@@ -85,7 +85,7 @@ export function aiRefusalSentence(reason: AIEndpointRefusal | AIKeyRefusal): str
 }
 
 /** For a refusal reason added later without a sentence of its own. */
-export const AI_REFUSED_FALLBACK_MESSAGE = 'Sarv Inbox cannot use this AI provider. Check it in Settings → AI.';
+export const AI_REFUSED_FALLBACK_MESSAGE = 'Sarv Inbox cannot use this AI provider. Check it in AI → Providers.';
 
 export function isAIEndpointRefusedError(error: unknown): error is AIEndpointRefusedError {
   return error instanceof AIEndpointRefusedError;

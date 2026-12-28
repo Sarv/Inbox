@@ -53,6 +53,7 @@ import { newMigratedDb } from '../../../../../../packages/storage-node/src/test-
 import { deleteDraftsForThread, registerDraftHandlers } from '../../../../electron/ipc/draft-handlers';
 import { resolveNamedOrActiveAccountTarget } from '../../../../electron/services/account-target';
 import { sendToWindow } from '../../../../electron/shared';
+import { agentWrote } from '../../../helpers/agent-drafts';
 
 // A provider whose Drafts folder is NOT one of the standard names, so only the
 // account's own folder list makes its copies drafts.
@@ -85,8 +86,10 @@ function addRow(db: Db, row: { id: string; tags: string; uid: number; folder?: s
 const idsLeft = (db: Db): string[] =>
   (db.prepare('SELECT id FROM emails ORDER BY id').all() as Array<{ id: string }>).map((r) => r.id);
 
-const storageOver = (db: unknown) => ({
+const storageOver = (db: unknown, aiDrafts: string[] = []) => ({
   db,
+  // Which drafts the AI wrote: a conversation-wide delete takes no others.
+  ...agentWrote(...aiDrafts),
   getFolders: async () => [
     { id: 'f-drafts', name: 'Drafts', path: DRAFTS, specialUse: '\\Drafts', type: 'drafts' },
     { id: 'f-sent', name: 'Sent', path: SENT, specialUse: '\\Sent', type: 'sent' },
@@ -132,7 +135,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
     const db = threadWithSentCopies();
     const deleteEmail = vi.fn(async () => ({ success: true }));
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => false, deleteEmail },
+      storage: storageOver(db, ['draft@x', 'pdraft@x', 'sent@x', 'stdsent@x']), syncEngine: { isConnected: () => false, deleteEmail },
     } as any);
 
     const res = await call('drafts:delete', { threadId: 't-1', accountId: 'acct-1' });
@@ -154,7 +157,7 @@ describe('draft deletes keep the reader\'s Sent copies', () => {
   it('the post-send cleanup removes only drafts', async () => {
     const db = threadWithSentCopies();
     vi.mocked(resolveNamedOrActiveAccountTarget).mockResolvedValue({
-      storage: storageOver(db), syncEngine: { isConnected: () => false },
+      storage: storageOver(db, ['draft@x', 'pdraft@x', 'sent@x', 'stdsent@x']), syncEngine: { isConnected: () => false },
     } as any);
 
     await deleteDraftsForThread('acct-1', 't-1');

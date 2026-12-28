@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
-import { formatCountdown, formatExpiryCountdown } from '../../../../src/utils/format-time';
+import { formatCountdown, formatExpiryCountdown, formatListDate } from '../../../../src/utils/format-time';
+import { onClock } from '../../../helpers/clock';
 
 // snoozeUntil is stored in SECONDS (the DB column), while Date.now() is in ms —
 // pinning the clock is the only way to test the conversion, and a unit mix-up
@@ -111,5 +112,27 @@ describe('formatExpiryCountdown', () => {
     vi.setSystemTime(NOW_MS);
     expect(formatExpiryCountdown(NOW_MS + 30_000)).toBe('30s');
     vi.useRealTimers();
+  });
+});
+
+describe('formatListDate', () => {
+  const now = new Date(2026, 11, 24, 18, 0);
+  const at = (...parts: [number, number, number, number, number]) => formatListDate(new Date(...parts).getTime() / 1000, now);
+
+  // Breaks: the list says "1:30 PM" on a computer that shows 13:30, beside a mail that says 13:30.
+  it('writes today\'s mail by the clock of the computer', () => {
+    expect(at(2026, 11, 24, 13, 30)).toBe('1:30 PM');
+    const back = onClock({ hourCycle: 'h23' });
+    try {
+      expect(at(2026, 11, 24, 13, 30)).toBe('13:30');
+    } finally {
+      back();
+    }
+  });
+
+  // Breaks: mail that is days old has only a clock time, as if it had come today.
+  it('gives older mail its day, and its year when that is another one', () => {
+    expect(at(2026, 11, 23, 23, 59)).toBe('Dec 23');
+    expect(at(2025, 11, 24, 13, 30)).toBe('Dec 24, 2025');
   });
 });

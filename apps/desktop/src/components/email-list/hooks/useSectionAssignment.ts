@@ -3,8 +3,8 @@ import { useRef, useEffect, useMemo, useCallback } from 'react';
 
 import type { InboxSection, SectionFilter } from '../../../config/inbox-types';
 import { SECTION_FILTER_LABELS } from '../../../config/inbox-types';
-import type { EmailThread, SectionData } from '../../../utils/thread-utils';
-import { sortThreadsForDisplay, threadStaysVisible } from '../../../utils/thread-utils';
+import type { EmailThread, ListFolder, SectionData } from '../../../utils/thread-utils';
+import { sortThreadsForDisplay, threadMatchesSection, threadStaysVisible, threadUnreadIn } from '../../../utils/thread-utils';
 import { getCachedCategorySlugs } from '../CategoryBadges';
 
 interface UseSectionAssignmentParams {
@@ -20,6 +20,14 @@ interface UseSectionAssignmentParams {
   /** The open email — its thread is exempt from the quick-filter re-check, so
    *  reading a mail (which auto-marks it read) can't yank the row you're on. */
   selectedEmailId?: string | null;
+  /** The folder the list shows: what is unread in it decides the section, as in the section queries. */
+  listFolder?: ListFolder;
+}
+
+/** What decides a thread's section: when it changes, the thread is placed again. */
+function sectionPropsOf(thread: EmailThread, listFolder: ListFolder): string {
+  const { unread, importantUnread } = threadUnreadIn(thread, listFolder);
+  return [thread.isStarred, thread.isImportant, unread, importantUnread].join();
 }
 
 export function useSectionAssignment({
@@ -31,11 +39,12 @@ export function useSectionAssignment({
   selectedVirtualFolder,
   viewFilter,
   selectedEmailId,
+  listFolder,
 }: UseSectionAssignmentParams) {
   // Stable section assignments — prevents emails from jumping between sections
   // when only read status changes. Recomputes when thread IDs change or star/important changes.
   const sectionAssignmentsRef = useRef<Map<string, string>>(new Map());
-  const sectionPropsRef = useRef<Map<string, { starred: boolean; important: boolean; hasUnread: boolean }>>(new Map());
+  const sectionPropsRef = useRef<Map<string, string>>(new Map());
 
   // Reset stable section assignments when inbox settings change
   useEffect(() => {
@@ -47,37 +56,19 @@ export function useSectionAssignment({
   useEffect(() => {
     sectionAssignmentsRef.current.clear();
     sectionPropsRef.current.clear();
-  }, [selectedFolderId]);
+  }, [selectedFolderId, listFolder]);
 
   // Helper to check if thread matches a filter
   const threadMatchesFilter = useCallback((thread: EmailThread, filter: SectionFilter): boolean => {
-    switch (filter) {
-      case 'important_unread':
-        if (isImportantView) {
-          return thread.hasUnread;
-        }
-        return thread.isImportant && thread.hasUnread;
-      case 'important':
-        if (isImportantView) {
-          return true;
-        }
-        return thread.isImportant;
-      case 'unread':
-        return thread.hasUnread;
-      case 'starred':
-        return thread.isStarred;
-      case 'everything_else':
-        return true;
-      case 'none':
-        return false;
-      default:
-        return false;
-    }
-  }, [isImportantView]);
+    // All of the Important view is important, whatever its rows are marked as.
+    if (isImportantView && filter === 'important_unread') return thread.hasUnread;
+    if (isImportantView && filter === 'important') return true;
+    return threadMatchesSection(thread, filter, listFolder);
+  }, [isImportantView, listFolder]);
 
   // Split threads into customizable sections
   const sectionedThreads = useMemo((): SectionData[] => {
-    // No sections for default inbox, virtual folders, or when no sections configured
+    // No sections for default inbox, virtual folders (All Inboxes is an inbox), or when no sections configured
     if (inboxType === 'default' || selectedVirtualFolder || inboxSections.length === 0) {
       return [];
     }
@@ -103,8 +94,7 @@ export function useSectionAssignment({
       if (!assignments.has(thread.threadId)) {
         threadsToAssign.push(thread);
       } else {
-        const prev = props.get(thread.threadId);
-        if (prev && (prev.starred !== thread.isStarred || prev.important !== thread.isImportant || prev.hasUnread !== thread.hasUnread)) {
+        if (props.get(thread.threadId) !== sectionPropsOf(thread, listFolder)) {
           assignments.delete(thread.threadId);
           threadsToAssign.push(thread);
         }
@@ -127,7 +117,7 @@ export function useSectionAssignment({
         limited.forEach(t => {
           usedIds.add(t.threadId);
           assignments.set(t.threadId, section.id);
-          props.set(t.threadId, { starred: t.isStarred, important: t.isImportant, hasUnread: t.hasUnread });
+          props.set(t.threadId, sectionPropsOf(t, listFolder));
         });
       }
 
@@ -137,7 +127,7 @@ export function useSectionAssignment({
         toAssign.forEach(t => {
           if (!assignments.has(t.threadId) && !usedIds.has(t.threadId)) {
             assignments.set(t.threadId, everyElse.id);
-            props.set(t.threadId, { starred: t.isStarred, important: t.isImportant, hasUnread: t.hasUnread });
+            props.set(t.threadId, sectionPropsOf(t, listFolder));
           }
         });
       }
@@ -154,7 +144,7 @@ export function useSectionAssignment({
       // "Filtered: Unread" would leave a just-read mail on screen.
       const sectionThreads = sortThreadsForDisplay(
         threads.filter(t => assignments.get(t.threadId) === section.id
-          && threadStaysVisible(t, viewFilter, categorySlugs, selectedEmailId))
+          && threadStaysVisible(t, viewFilter, categorySlugs, selectedEmailId, listFolder))
       );
 
       if (section.hideWhenEmpty && sectionThreads.length === 0) continue;
@@ -167,7 +157,7 @@ export function useSectionAssignment({
     }
 
     return result;
-  }, [threads, inboxType, inboxSections, selectedVirtualFolder, threadMatchesFilter, viewFilter, selectedEmailId]);
+  }, [threads, inboxType, inboxSections, selectedVirtualFolder, threadMatchesFilter, viewFilter, selectedEmailId, listFolder]);
 
-  return { sectionedThreads, threadMatchesFilter };
+  return { sectionedThreads };
 }

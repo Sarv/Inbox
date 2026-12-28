@@ -65,6 +65,16 @@ describe('updateEmail clears the UID when the primary folder changes', () => {
     expect(row(db, 'e3')!.uid).toBe(10);
   });
 
+  // Breaks: a sent copy or draft that exists only here reads as "was on the server" after a move,
+  // and is removed when the server turns out not to have it.
+  it('keeps 0 ("never had a server number") through a move', async () => {
+    add(db, 'local', 'f-sent', 0, 'Sent');
+    await repo.update('local', { folderId: 'f-trash', uid: null, tags: '|Trash|' } as never);
+    expect(row(db, 'local')).toEqual({ folderId: 'f-trash', uid: 0, tags: '|Trash|' });
+    await repo.update('local', { folderId: 'f-inbox', tags: '|INBOX|' });
+    expect(row(db, 'local')!.uid).toBe(0);
+  });
+
   it('leaves the UID untouched on a tags-only update (no folderId)', async () => {
     add(db, 'e4', 'f-inbox', 10, 'INBOX');
     await repo.update('e4', { tags: '|INBOX|starred|' });

@@ -22,6 +22,15 @@ const hover = async (element: Element) => {
   await act(async () => { element.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
 };
 
+describe('BannerBar text', () => {
+  // THE regression (S7-10): at 1200 px the end of the sentence, which says what to do, is cut off.
+  it('wraps instead of being cut off', () => {
+    view = render(<BannerBar tone="danger" icon={null}>Sign in again to go on receiving mail</BannerBar>);
+    const text = view.all('span').find((each) => each.textContent?.startsWith('Sign in') && each.children.length === 0)!;
+    expect(text.className).not.toContain('truncate');
+  });
+});
+
 describe('BannerBar dismiss', () => {
   it('names itself in the shared Tooltip within 40 ms, with no native title', async () => {
     const onDismiss = vi.fn();
@@ -45,7 +54,8 @@ describe('BannerBar dismiss', () => {
     view = render(<BannerBar tone="info" icon={null} onDismiss={vi.fn()}>Body</BannerBar>);
     await hover(dismissButton()!);
     await act(async () => { vi.advanceTimersByTime(40); });
-    expect(view.container.textContent).toBe('BodyDismiss');
+    expect(view.container.textContent).toBe('Body');
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe('Dismiss');
   });
 
   it('draws no dismiss without a handler', () => {

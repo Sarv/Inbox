@@ -136,6 +136,20 @@ describe('connectSmtp() — a refused STARTTLS on the sending server', () => {
     expect(state.smtpSecurityIssue).toBeNull();
   });
 
+  // The user tries another sending server in the form, and it is refused for its
+  // security; the account goes on sending with the settings it has. Breaks: the
+  // banner says "your messages wait in the Outbox" although nothing waits.
+  it('is not shown for settings the account does not go on with', async () => {
+    const { state } = await loadConnectionSlice({ activeAccountId: 'acct-a', smtpConnected: true }, {
+      smtp: { connect: vi.fn(async () => ({ success: false, error: SMTP_REFUSAL, code: 'STARTTLS_UNAVAILABLE', settingsKept: true })) },
+    });
+    // The form that asked says why.
+    await expect(state.connectSmtp(smtp)).rejects.toMatchObject({ message: SMTP_REFUSAL, code: 'STARTTLS_UNAVAILABLE' });
+    expect(state.smtpSecurityIssue ?? null).toBeNull();
+    expect(state.smtpSecurityCode ?? null).toBeNull();
+    expect(state.smtpConnected).toBe(true);
+  });
+
   it('leaves it alone for other failures', async () => {
     const { state } = await loadConnectionSlice({ activeAccountId: 'acct-a' }, {
       smtp: { connect: vi.fn(async () => ({ success: false, error: 'Invalid login' })) },

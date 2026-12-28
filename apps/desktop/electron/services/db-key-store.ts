@@ -16,7 +16,7 @@
  * and are protected, without rotation, when the OS store recovers.
  */
 import { randomBytes } from 'crypto';
-import { readFileSync, writeFileSync, existsSync, renameSync, rmSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, lstatSync, renameSync, rmSync } from 'fs';
 import { join } from 'path';
 
 import { createLogger } from '@sarvinbox/core';
@@ -53,10 +53,39 @@ const ENVELOPE_ERRORS: EnvelopeErrors = {
   unknownFormat: 'Unknown db-key file format',
 };
 
+/**
+ * There is a key file, and it is no use: it cannot be read, holds no key, or was
+ * sealed with a key that this key store does not have. Startup names the file then
+ * (core-db-recovery.ts). A key store that is not available is not this: it says
+ * nothing about the file.
+ */
+export class DbKeyFileError extends Error {
+  constructor(message: string, readonly why: 'unreadable' | 'no-key' | 'sealed-elsewhere') {
+    super(message);
+    this.name = 'DbKeyFileError';
+  }
+}
+
 function deserialize(buf: Buffer): string {
-  const key = openString(buf, ENVELOPE_ERRORS);
-  if (!/^[a-f0-9]{64}$/i.test(key)) throw new Error('Invalid database encryption key');
+  let key: string;
+  try {
+    key = openString(buf, ENVELOPE_ERRORS);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    if (message === ENVELOPE_ERRORS.locked) throw error;
+    if (message === ENVELOPE_ERRORS.unknownFormat) throw new DbKeyFileError(message, 'no-key');
+    throw new DbKeyFileError('The database key was sealed with another key', 'sealed-elsewhere');
+  }
+  if (!/^[a-f0-9]{64}$/i.test(key)) throw new DbKeyFileError('Invalid database encryption key', 'no-key');
   return key;
+}
+
+function readKeyFile(path: string): Buffer {
+  try {
+    return readFileSync(path);
+  } catch {
+    throw new DbKeyFileError('The db-key file could not be read', 'unreadable');
+  }
 }
 
 function needsProtection(buf: Buffer): boolean {
@@ -109,7 +138,7 @@ export function getDbEncryptionKey(): string {
   }
   const path = filePath();
   if (existsSync(path)) {
-    const sealed = readFileSync(path);
+    const sealed = readKeyFile(path);
     cachedKey = deserialize(sealed);
     noteFirstUnseal(logger, 'database key', sealed);
     cachedKeyNeedsProtection = needsProtection(sealed);
@@ -123,6 +152,15 @@ export function getDbEncryptionKey(): string {
   cachedKeyNeedsProtection = isPlaintextEnvelope(sealed);
   logger.info(`[DbKeyStore] Generated new database encryption key: protection=${envelopeProtection(sealed)}`);
   return hex;
+}
+
+/**
+ * True only when there certainly is no key file. Startup asks before it opens the
+ * core DB: beside encrypted databases that means the file was lost, and a new key
+ * would open none of them (core-db-recovery.ts).
+ */
+export function isDbKeyMissing(): boolean {
+  return !cachedKey && lstatSync(filePath(), { throwIfNoEntry: false }) === undefined;
 }
 
 /** Whether the OS store can protect a new key now, independent of existing-key protection. */

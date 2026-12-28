@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { toldInNotices } from '../../../../helpers/action-notices';
+
 // Reporting a message as spam also withdraws its sender's trust — main does it
 // (spam-verdict-actions: `untrustSender`). What breaks if this file goes red:
 // the renderer keeps its copy of the trusted senders, so the sender's OTHER
@@ -24,7 +26,7 @@ const loadSlice = async (moveToSpam: (...args: unknown[]) => Promise<{ success: 
     loadFolders: vi.fn(),
     refreshCategoryCounts: vi.fn(),
   };
-  return { get, listTrustedSenders };
+  return { get, listTrustedSenders, told: await toldInNotices() };
 };
 
 afterEach(() => {
@@ -43,13 +45,22 @@ describe('moveToSpam — trusted senders follow the report', () => {
     expect(listTrustedSenders).toHaveBeenCalledWith('acct-b');
   });
 
+  // Breaks: main takes the report of a conversation for one of a single mail and
+  // blocks whoever answered last, or a report from one mail's menu for the whole.
+  it('says whether the whole conversation was reported', async () => {
+    const { get } = await loadSlice(async () => ({ success: true }));
+    await get().moveToSpam('e1', true);
+    expect(window.electronAPI.emails.moveToSpam).toHaveBeenCalledExactlyOnceWith('e1', 'acct-b', true);
+  });
+
   // A report main refused changed nothing — trust included — so nothing is re-read.
   it('re-reads nothing when the report was refused', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { get, listTrustedSenders } = await loadSlice(async () => ({ success: false, error: 'offline' }));
+    const { get, listTrustedSenders, told } = await loadSlice(async () => ({ success: false, error: 'This account has no Spam folder.' }));
     await get().moveToSpam('e1');
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(listTrustedSenders).not.toHaveBeenCalled();
     expect(get().emails.map((e: { id: string }) => e.id)).toEqual(['e1']); // rolled back
+    // Breaks: the message silently comes back and nobody knows why.
+    expect(told).toHaveBeenCalledExactlyOnceWith('This account has no Spam folder.');
   });
 });

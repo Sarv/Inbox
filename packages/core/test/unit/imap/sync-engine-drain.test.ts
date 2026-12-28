@@ -41,7 +41,7 @@ describe('SyncEngine.drainFolderChunk — converges past cross-folder no-ops', (
     // INBOX) → oldest-first NO-OPS. uid 301..400 are genuinely missing.
     for (let i = 1; i <= 400; i++) server.addMessage(INBOX, { uid: i, messageId: `<d${i}@t>` });
     for (let i = 1; i <= 300; i++) {
-      db.seedEmail({ folderId: db.folderId('Archive'), uid: i, tags: `|Archive|${INBOX}|`, messageId: `<d${i}@t>` });
+      db.seedEmail({ folderId: db.folderId('Archive'), uid: i, tags: `|Archive|${INBOX}|`, messageId: `<d${i}@t>`, subject: `Message ${i}`, date: Date.UTC(2026, 0, 1) / 1000 });
     }
 
     // Call 1: fetches the oldest 300 — all present-by-tag no-ops. NOT done (old bug:

@@ -154,6 +154,25 @@ export function setSmtpClientFor(accountId: string, client: SMTPClient | null): 
 
 export function registerAccountRuntime(accountId: string, rt: AccountRuntime): void {
   runtimes.set(accountId, rt);
+  sizePageCaches();
+}
+
+/** Page cache of the account on screen, and of every other open one, in KB. */
+export const ACTIVE_CACHE_KB = 32_768;
+export const BACKGROUND_CACHE_KB = 8_192;
+
+/**
+ * Give the active account's database the large page cache and every other the
+ * small one. Mailboxes are encrypted, so a page that falls out of a small cache
+ * is decrypted again on every scan of the list. A database that refuses keeps
+ * the size it has: that only makes it slower, and must not fail a switch.
+ */
+function sizePageCaches(): void {
+  for (const [id, { storage }] of runtimes) {
+    try {
+      storage?.setCacheSize(id === currentAccountId ? ACTIVE_CACHE_KB : BACKGROUND_CACHE_KB);
+    } catch { /* see above */ }
+  }
 }
 
 /**
@@ -193,7 +212,9 @@ export function rekeyRuntime(oldId: string, newId: string): void {
  */
 export function setCurrentAccount(accountId: string | null): AccountRuntime {
   currentAccountId = accountId ?? DEFAULT_SLOT;
-  return currentRuntime();
+  const runtime = currentRuntime();
+  sizePageCaches();
+  return runtime;
 }
 
 /**
@@ -210,6 +231,7 @@ export function claimDefaultRuntime(accountId: string): boolean {
     // know — tell it, so the shared contact directory files this mailbox's
     // contacts under the account id every other mailbox uses.
     def.storage.adoptAccountId(accountId);
+    sizePageCaches();
     return true;
   }
   return false;

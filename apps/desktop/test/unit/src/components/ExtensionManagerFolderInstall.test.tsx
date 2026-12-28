@@ -22,7 +22,7 @@ const buildApi = () => ({
   enable: vi.fn(async () => ({ success: true })),
   disable: vi.fn(async () => ({ success: true })),
   uninstall: vi.fn(async () => ({ success: true })),
-  selectAndInstall: vi.fn(async (): Promise<{ success: boolean; error?: string }> => ({ success: true })),
+  selectAndInstall: vi.fn(async (): Promise<{ success: boolean; error?: string; code?: string }> => ({ success: true })),
   browse: vi.fn(async () => ({ success: true, data: { items: [], registries: [] } })),
   registryDetail: vi.fn(async () => ({ success: false })),
   installFromRegistry: vi.fn(async () => ({ success: true })),
@@ -121,10 +121,10 @@ describe('ExtensionManager install from folder', () => {
     expect(api.list).toHaveBeenCalledTimes(listCalls + 1);
   });
 
-  // Regression: a picker closed without a folder (success: false) is not an
-  // install, so the list is left alone.
-  it('does not reload the list when no folder was installed', async () => {
-    api.selectAndInstall.mockResolvedValueOnce({ success: false, error: 'No folder selected' });
+  // Regression: a picker closed without a folder is neither an install nor a
+  // failure, so the list is left alone and nothing is reported.
+  it('does nothing when the folder picker is closed', async () => {
+    api.selectAndInstall.mockResolvedValueOnce({ success: false, error: 'No folder selected', code: 'CANCELLED' });
     const view = await mount();
     const listCalls = api.list.mock.calls.length;
     await click(button(view, 'Install from folder'));
@@ -132,6 +132,25 @@ describe('ExtensionManager install from folder', () => {
 
     expect(api.selectAndInstall).toHaveBeenCalledTimes(1);
     expect(api.list).toHaveBeenCalledTimes(listCalls);
+    expect(view.container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  // Regression: a folder install that failed changed nothing on screen, so the button looked
+  // dead, and an extension the attempt left behind did not show until Refresh was pressed.
+  it('says why it failed beside the button, and shows what is installed now', async () => {
+    api.selectAndInstall.mockResolvedValueOnce({ success: false, error: 'This extension could not start. It was not installed.' });
+    const view = await mount();
+    const listCalls = api.list.mock.calls.length;
+    await click(button(view, 'Install from folder'));
+    await click(button(view, 'Choose folder'));
+
+    expect(view.container.querySelector('[role="alert"]')?.textContent).toBe('This extension could not start. It was not installed.');
+    expect(api.list).toHaveBeenCalledTimes(listCalls + 1);
+
+    // The next attempt starts clean: an old failure beside a success reads as another failure.
+    await click(button(view, 'Install from folder'));
+    await click(button(view, 'Choose folder'));
+    expect(view.container.querySelector('[role="alert"]')).toBeNull();
   });
 
   // Regression: a failed install is reported through the shared logger (so it
@@ -148,5 +167,7 @@ describe('ExtensionManager install from folder', () => {
     const errors = sink.mock.calls.filter(([level, name]) => level === 'error' && name === 'ExtensionManager');
     expect(errors).toHaveLength(1);
     expect(String(errors[0][2])).toContain('Failed to install extension');
+    expect(JSON.stringify(errors)).not.toContain('IPC gone');
+    expect(view.container.querySelector('[role="alert"]')?.textContent).toContain('Could not install the extension');
   });
 });

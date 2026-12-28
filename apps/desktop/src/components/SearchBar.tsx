@@ -1,8 +1,12 @@
 import { Search, SlidersHorizontal } from 'lucide-react';
 
-import { QUICK_SEARCH_SUGGESTIONS } from '../config/search-suggestions';
+import { completeLastWord, QUICK_SEARCH_SUGGESTIONS } from '../config/search-suggestions';
+import { useEmailStore } from '../store/email-store';
+import { isQuickFilterOn } from '../store/inbox-quick-filter';
 
 import { AdvancedSearchPanel } from './AdvancedSearchPanel';
+import { SortOrderNote } from './email-list/SortOrderNote';
+import { Tooltip } from './Tooltip';
 
 interface SearchBarProps {
   placeholder: string;
@@ -22,6 +26,21 @@ interface SearchBarProps {
   trailing?: React.ReactNode;
   below?: React.ReactNode;
   searchSuggestions?: string[];
+}
+
+/**
+ * Enter and the down arrow go from the box to the results: the keys of the list
+ * work only outside a text field, so the next j was typed into the search. Not
+ * the Enter that ends a word in an input method. Text that was not searched for
+ * yet is, also with the down arrow: the keys would act on mail that has nothing
+ * to do with what stands in the box.
+ */
+function leaveForResults(event: React.KeyboardEvent<HTMLInputElement>): void {
+  if (event.nativeEvent.isComposing || (event.key !== 'Enter' && event.key !== 'ArrowDown')) return;
+  event.preventDefault();
+  const box = event.currentTarget;
+  if (event.key === 'Enter' || box.value !== useEmailStore.getState().searchQuery) box.form?.requestSubmit();
+  box.blur();
 }
 
 export function SearchBar({
@@ -45,8 +64,9 @@ export function SearchBar({
 }: SearchBarProps) {
   return (
     <div className={`${viewMode === 'no-split' ? 'px-4 py-3' : 'p-4'} border-b border-border overflow-visible`}>
-      <div className="flex items-center gap-2 overflow-visible">
-        <div className="relative flex-1 overflow-visible">
+      {/* In the narrow list `trailing` (where to search) goes under the box. */}
+      <div className="flex flex-wrap items-center gap-2 overflow-visible">
+        <div className="relative flex-1 min-w-[16rem] overflow-visible">
           <form onSubmit={onSearch} className="relative flex items-center">
             <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <input
@@ -54,6 +74,7 @@ export function SearchBar({
               placeholder={placeholder}
               value={localSearchQuery}
               onChange={(e) => setLocalSearchQuery(e.target.value)}
+              onKeyDown={leaveForResults}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setTimeout(() => setSearchFocused(false), 200)}
               className="w-full pl-10 pr-20 py-2 bg-background border border-input rounded-full focus:outline-none focus:ring-2 focus:ring-ring text-sm"
@@ -67,16 +88,21 @@ export function SearchBar({
                 Clear
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setShowAdvancedSearch(!showAdvancedSearch)}
-              className={`absolute right-2 top-1/2 transform -translate-y-1/2 p-1.5 rounded-full transition-colors ${
-                showAdvancedSearch ? 'bg-primary/10 text-primary' : 'hover:bg-accent text-muted-foreground hover:text-foreground'
-              }`}
-              title="Advanced search"
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-            </button>
+            {/* Placed without a transform, which would move the tooltip's own `fixed` box. */}
+            <Tooltip content="Advanced search" delayMs={40} hidden={showAdvancedSearch} className="absolute right-2 inset-y-0 flex items-center">
+              <button
+                type="button"
+                aria-label="Advanced search"
+                aria-haspopup="dialog"
+                aria-expanded={showAdvancedSearch}
+                onClick={() => setShowAdvancedSearch(!showAdvancedSearch)}
+                className={`p-1.5 rounded-full transition-colors ${
+                  showAdvancedSearch ? 'bg-primary/10 text-primary' : 'hover:bg-accent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <SlidersHorizontal className="h-4 w-4" />
+              </button>
+            </Tooltip>
           </form>
 
           {searchFocused && !showAdvancedSearch && !localSearchQuery && (
@@ -89,9 +115,15 @@ export function SearchBar({
                     <button
                       key={suggestion.query}
                       onClick={() => {
+                        setSearchFocused(false);
+                        // A click on the filter that is on takes it off again.
+                        const state = useEmailStore.getState();
+                        if (isQuickFilterOn(state, suggestion.query)) {
+                          void state.setInboxFilter(null);
+                          return;
+                        }
                         setLocalSearchQuery(suggestion.query);
                         search(suggestion.query, getSearchContext());
-                        setSearchFocused(false);
                       }}
                       className="flex items-center gap-1.5 px-2.5 py-1.5 bg-muted/50 hover:bg-muted rounded-full text-sm transition-colors"
                     >
@@ -114,10 +146,13 @@ export function SearchBar({
           <AdvancedSearchPanel
             isOpen={showAdvancedSearch}
             onClose={() => setShowAdvancedSearch(false)}
-            onSearch={(query, skipAI) => {
+            onSearch={(query) => {
               setLocalSearchQuery(query);
               if (query.trim()) {
-                search(query, { ...getSearchContext(), skipAI });
+                search(query, getSearchContext());
+              } else {
+                // An empty form asks for nothing: old results must not stay under an empty box.
+                onClear();
               }
             }}
             initialQuery={initialQuery}
@@ -132,7 +167,7 @@ export function SearchBar({
             <button
               key={term}
               onClick={() => {
-                const newQuery = localSearchQuery.trim() + ' ' + term;
+                const newQuery = completeLastWord(localSearchQuery, term);
                 setLocalSearchQuery(newQuery);
                 search(newQuery, getSearchContext());
               }}
@@ -144,6 +179,8 @@ export function SearchBar({
         </div>
       )}
       {below}
+      {/* Search results are always newest first, whatever the inbox order is. */}
+      {!showClearButton && <SortOrderNote />}
     </div>
   );
 }

@@ -33,18 +33,18 @@ type AssessmentInput = Omit<Parameters<typeof assessEmailSecurity>[0], 'rules' |
 export function useEmailSecurity(input: AssessmentInput): SecurityAssessment {
   const { sets } = useLinkRules();
   const trustedSender = useTrustedSenders(input.accountId).isTrusted(input.fromAddress);
-  const { emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi } = input;
+  const { emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, spamUserVerdict, bimi } = input;
   const hasBimi = 'bimi' in input;
   return useMemo(
     () => {
       const asked = {
-        fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, rules: sets, trustedSender,
+        fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, spamUserVerdict, rules: sets, trustedSender,
         // Passing `bimi: undefined` is not the same as omitting it — the
         // library reads a present key as "the brand lookup has answered".
         ...(hasBimi ? { bimi } : {}),
       };
       return emailId ? assessMessageSecurity(emailId, asked) : assessEmailSecurity(asked);
     },
-    [emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, bimi, hasBimi, sets, trustedSender],
+    [emailId, fromName, fromAddress, html, bodyLoaded, authStatus, spamScore, spamReasons, spamUserVerdict, bimi, hasBimi, sets, trustedSender],
   );
 }

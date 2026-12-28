@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createQuotaBackoff,
+  NETWORK_CHANGE_GRACE_MS,
+  NETWORK_CHANGE_TIMEOUT_PARK_MS,
   QUOTA_BACKOFF_BASE_MS,
   QUOTA_BACKOFF_CAP_MS,
   TIMEOUT_BACKOFF_MS,
@@ -234,5 +236,62 @@ describe('createQuotaBackoff — thundering-herd coalescing', () => {
     bo.parkOnError('acct-a', timeoutError(), 0); // parked on timeout
     const q = bo.parkOnError('acct-a', quotaError(), 1_000); // different reason, still parked
     expect(q).toEqual({ reason: 'quota', backoffMs: QUOTA_BACKOFF_BASE_MS, attempt: 1 });
+  });
+});
+
+// The 2-minute park after a timeout is right for a throttling server and wrong
+// for a laptop that has just woken up. What breaks if this goes red: the first
+// connect after a sleep hangs, and the account is not tried again for minutes —
+// or the exception reaches the server's own connection limit and the storm is back.
+describe('after a wake or a network change', () => {
+  it('forgets the timeouts of every account, and holds new ones only briefly', () => {
+    const bo = createQuotaBackoff();
+    bo.parkOnError('acct-a', timeoutError(), 0);
+    bo.parkOnError('acct-b', connectTimeoutError(), 0);
+    bo.networkChanged(1_000);
+    expect(bo.remainingMs('acct-a', 1_000)).toBe(0);
+    expect(bo.remainingMs('acct-b', 1_000)).toBe(0);
+    // The pool and the primary time out together: still held for a moment.
+    expect(bo.parkOnError('acct-a', timeoutError(), 2_000)).toEqual({ reason: 'timeout', backoffMs: NETWORK_CHANGE_TIMEOUT_PARK_MS, attempt: 1 });
+    expect(bo.remainingMs('acct-a', 2_000)).toBe(NETWORK_CHANGE_TIMEOUT_PARK_MS);
+    // Free again for the try 15 seconds and the one a minute after the wake.
+    expect(bo.remainingMs('acct-a', 15_000)).toBe(0);
+    bo.parkOnError('acct-a', timeoutError(), 40_000);
+    expect(bo.remainingMs('acct-a', 60_000)).toBe(0);
+  });
+
+  it('is back to the long, growing pauses once the network has had its time', () => {
+    const bo = createQuotaBackoff();
+    bo.parkOnError('acct-a', timeoutError(), 0);
+    bo.networkChanged(0);
+    bo.parkOnError('acct-a', timeoutError(), 10_000);
+    const later = NETWORK_CHANGE_GRACE_MS;
+    expect(bo.parkOnError('acct-a', timeoutError(), later)).toEqual({ reason: 'timeout', backoffMs: TIMEOUT_BACKOFF_MS, attempt: 1 });
+    expect(bo.parkOnError('acct-a', timeoutError(), later + TIMEOUT_BACKOFF_MS).attempt).toBe(2);
+  });
+
+  // The server itself said "too many connections": no wake changes that.
+  it('keeps a quota pause, and its growth, in full', () => {
+    const bo = createQuotaBackoff();
+    bo.parkOnError('acct-a', quotaError(), 0);
+    bo.networkChanged(1_000);
+    bo.forgetTimeout('acct-a');
+    expect(bo.remainingMs('acct-a', 1_000)).toBe(QUOTA_BACKOFF_BASE_MS - 1_000);
+    expect(bo.parkOnError('acct-a', quotaError(), QUOTA_BACKOFF_BASE_MS)).toMatchObject({ reason: 'quota', attempt: 2, backoffMs: QUOTA_BACKOFF_BASE_MS * 2 });
+  });
+});
+
+// Reconnect clicked by the user. Breaks: the click is swallowed by a pause an
+// earlier timeout caused, with nothing sent to the server.
+describe('forgetTimeout', () => {
+  it('frees that account now, and the next timeout still counts as one more', () => {
+    const bo = createQuotaBackoff();
+    bo.parkOnError('acct-a', timeoutError(), 0);
+    bo.parkOnError('acct-b', timeoutError(), 0);
+    bo.forgetTimeout('acct-a');
+    bo.forgetTimeout(null);
+    expect(bo.remainingMs('acct-a', 1)).toBe(0);
+    expect(bo.remainingMs('acct-b', 1)).toBeGreaterThan(0);
+    expect(bo.parkOnError('acct-a', timeoutError(), 30_000)).toMatchObject({ attempt: 2, backoffMs: TIMEOUT_BACKOFF_MS * 2 });
   });
 });

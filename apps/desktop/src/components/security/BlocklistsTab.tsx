@@ -85,6 +85,9 @@ export function BlocklistsTab() {
   const endpointNotSarv = sarvOffered && draftEndpoint !== '' && matchReputationOrigin(draftEndpoint, sarvOrigin) === null;
 
   const sarv = prefs.provider === 'sarv';
+  // Off, nobody is asked, whatever is ticked: what the switch governs is dimmed, and its
+  // choices are kept for when it is on again.
+  const governed = prefs.enabled ? '' : 'opacity-50';
 
   return (
     <div className="w-full p-6 space-y-8">
@@ -124,7 +127,7 @@ export function BlocklistsTab() {
           />
           <span className="font-medium">Ask blocklists about incoming mail</span>
         </label>
-        <label className="flex items-start gap-3 text-sm cursor-pointer pl-7">
+        <label className={`flex items-start gap-3 text-sm cursor-pointer pl-7 ${governed}`}>
           <input
             type="checkbox"
             checked={prefs.links}
@@ -151,11 +154,12 @@ export function BlocklistsTab() {
         <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-3">
           Who is asked
         </h2>
-        <div className="rounded-lg border border-border divide-y divide-border">
+        <div className={`rounded-lg border border-border divide-y divide-border ${governed}`}>
           <label className="flex items-start gap-3 px-3 py-3 text-sm cursor-pointer hover:bg-accent/40 transition-colors">
             <input
               type="radio"
               name="blocklist-provider"
+              disabled={!prefs.enabled}
               checked={!sarv}
               onChange={() => save({ ...prefs, provider: 'local' })}
               className="h-4 w-4 mt-0.5 accent-primary"
@@ -174,6 +178,7 @@ export function BlocklistsTab() {
             <input
               type="radio"
               name="blocklist-provider"
+              disabled={!prefs.enabled}
               checked={sarv}
               onChange={() => save({ ...prefs, provider: 'sarv' })}
               className="h-4 w-4 mt-0.5 accent-primary"
@@ -213,7 +218,7 @@ export function BlocklistsTab() {
             Sarv service
           </h2>
           <div className="rounded-lg border border-border bg-card p-4 space-y-3">
-            <Tooltip content="The service's https address" delayMs={40}>
+            <Tooltip content="The service's https address" delayMs={40} className="block">
               <input
                 type="url"
                 value={endpointDraft}
@@ -263,7 +268,12 @@ export function BlocklistsTab() {
             <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-3">
               Lists to query
             </h2>
-            <div className="rounded-lg border border-border divide-y divide-border">
+            {!prefs.enabled && (
+              <p className="mb-2 text-xs text-muted-foreground">
+                None of them is asked while the switch above is off. What you ticked is kept.
+              </p>
+            )}
+            <div className={`rounded-lg border border-border divide-y divide-border ${governed}`}>
               {BLOCKLISTS.map((list) => {
                 const on = prefs.zones.includes(list.name);
                 return (
@@ -274,6 +284,7 @@ export function BlocklistsTab() {
                     <input
                       type="checkbox"
                       checked={on}
+                      disabled={!prefs.enabled}
                       onChange={() => toggleZone(list.name)}
                       className="h-4 w-4 accent-primary"
                       aria-label={`Query ${list.zone}`}
@@ -298,7 +309,7 @@ export function BlocklistsTab() {
             <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-3">
               Resolvers
             </h2>
-            <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+            <div className={`rounded-lg border border-border bg-card p-4 space-y-3 ${governed}`}>
               <div className="flex items-start gap-3">
                 <Server className="h-5 w-5 mt-0.5 text-primary flex-shrink-0" />
                 <div className="text-sm text-muted-foreground">
@@ -309,13 +320,14 @@ export function BlocklistsTab() {
                   own to get answers.
                 </div>
               </div>
-              <Tooltip content="One or more resolver addresses, comma separated" delayMs={40}>
+              <Tooltip content="One or more resolver addresses, comma separated" delayMs={40} className="block">
                 <input
                   type="text"
                   value={serversDraft}
                   onChange={(event) => setServersDraft(event.target.value)}
                   onBlur={commitServers}
-                  placeholder={"Leave empty to use this computer's own DNS settings"}
+                  disabled={!prefs.enabled}
+                  placeholder="Leave empty to use this computer’s DNS"
                   aria-label="Resolver addresses for blocklist queries"
                   className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                 />

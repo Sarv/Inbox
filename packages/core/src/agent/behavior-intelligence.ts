@@ -17,6 +17,7 @@ import type { ContactType, UserActionType } from '../types/agent';
 import type { EmailRecord } from '../types/models';
 import { parseAddresses } from '../utils/email-address';
 import { logger } from '../utils/logger';
+import { atSameCompany } from '../utils/same-company';
 
 import { computeContentUrgency } from './signals/content-urgency';
 import { computeEngagementDepth } from './signals/engagement-depth';
@@ -35,8 +36,9 @@ import type {
 // ========== Deps interface ==========
 
 export interface BehaviorIntelligenceDeps {
-  userEmail: string;
-  userName: string; // For name-mention detection
+  /** The user in the email's own account. Read for every email: one scorer scores the mail of every account. */
+  readonly userEmail: string;
+  readonly userName: string; // For name-mention detection
   /** Get all signal data for a sender in one call */
   getSenderSignalData: (senderEmail: string) => SenderHistoricalStats;
   /** Get thread participation stats */
@@ -59,7 +61,8 @@ const WEIGHTS = {
 // ========== Main Class ==========
 
 export class BehaviorIntelligence {
-  private peakHoursCache: number[] | null = null;
+  /** Per account (by its own address): when this user is at work there. */
+  private peakHoursCache = new Map<string, number[]>();
 
   constructor(private deps: BehaviorIntelligenceDeps) {}
 
@@ -70,9 +73,7 @@ export class BehaviorIntelligence {
   scoreEmail(email: EmailRecord): PriorityScore {
     const now = Math.floor(Date.now() / 1000);
     const sender = (email.fromAddress || '').toLowerCase();
-    const userDomain = this.deps.userEmail.split('@')[1]?.toLowerCase() || '';
-    const senderDomain = sender.split('@')[1] || '';
-    const isInternal = !!(userDomain && senderDomain === userDomain);
+    const isInternal = atSameCompany(sender, this.deps.userEmail);
 
     // Gather data
     let senderData: SenderHistoricalStats;
@@ -262,13 +263,17 @@ export class BehaviorIntelligence {
   }
 
   private getPeakHours(): number[] {
-    if (this.peakHoursCache) return this.peakHoursCache;
-    try {
-      this.peakHoursCache = this.deps.getPeakHours();
-    } catch {
-      this.peakHoursCache = [9, 10, 11, 14, 15]; // default business hours
+    const account = this.deps.userEmail;
+    let hours = this.peakHoursCache.get(account);
+    if (!hours) {
+      try {
+        hours = this.deps.getPeakHours();
+      } catch {
+        hours = [9, 10, 11, 14, 15]; // default business hours
+      }
+      this.peakHoursCache.set(account, hours);
     }
-    return this.peakHoursCache;
+    return hours;
   }
 }
 

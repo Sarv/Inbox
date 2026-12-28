@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 
-import { applyFolderDrift, planFolderDrift } from '../../../src/utils/folder-drift';
+import { applyFolderDrift, firstUidToAsk, planFolderDrift } from '../../../src/utils/folder-drift';
 
 /**
  * The STATUS-poll policy for non-INBOX folders. IDLE watches INBOX only, so this
@@ -257,6 +257,46 @@ describe('planFolderDrift', () => {
 });
 
 /**
+ * New mail in a folder nobody watches: another device moved it there, or a rule
+ * on the server. IDLE tells of the Inbox only.
+ */
+describe('planFolderDrift — new mail', () => {
+  const base = { previousUnseen: 0, currentUnseen: 0, serverMessages: 10, localTotal: 10, localUnread: 0 };
+  const from = (over: object) => planFolderDrift({ ...base, serverUidNext: 41, nextUid: 38, ...over }).fetchMailFrom;
+
+  // Breaks (MOVED-MAIL-MISSING-UNTIL-FOLDER-OPENED): mail moved on the phone is in no list and no search.
+  it('is fetched from the first UID that was not asked for', () => {
+    expect(from({})).toBe(38);
+    // However many conversations are stored: the numbers of two units do not compare.
+    expect(from({ localTotal: 500 })).toBe(38);
+  });
+
+  // Breaks: every check fetches the same mail again, in every folder, for ever.
+  it('is not looked for once it was asked for, nor in an empty folder', () => {
+    expect(from({ nextUid: 41 })).toBeUndefined();
+    expect(from({ nextUid: 60 })).toBeUndefined();
+    expect(from({ serverMessages: 0 })).toBeUndefined();
+  });
+
+  // Breaks: the Inbox, Spam or a folder that is switched off is downloaded by the check; or a server without UIDNEXT makes it ask for everything.
+  it('is not looked for in a folder that is not this check\'s, or without a UIDNEXT', () => {
+    expect(from({ nextUid: undefined })).toBeUndefined();
+    for (const serverUidNext of [undefined, 0, Number.NaN]) expect(from({ serverUidNext })).toBeUndefined();
+  });
+
+  // Breaks: the first check after a start downloads whole folders, or misses what came while the app was closed.
+  it.each([
+    ['what came since the last mail stored', 1000, 990, 991],
+    ['nothing that is stored', 1000, 999, 1000],
+    ['no more than the last 50', 1000, 100, 950],
+    ['the last 50 of a folder never read', 1000, null, 950],
+    ['all of a small folder never read', 8, undefined, 1],
+  ])('begins with %s', (_what, uidNext, highest, first) => {
+    expect(firstUidToAsk(uidNext, highest)).toBe(first);
+  });
+});
+
+/**
  * Carrying out a plan. The non-INBOX sweep is the ONLY thing that notices a mail
  * read/starred in webmail outside INBOX (IDLE watches INBOX only), so the order
  * here is load-bearing: reconcile the ROWS, recount FROM the rows, and only then
@@ -272,6 +312,7 @@ describe('applyFolderDrift', () => {
     const targets = {
       refreshFolderFlags: vi.fn(async () => { calls.push('flags'); return 3; }),
       syncFolderContent: vi.fn(async () => { calls.push('content'); }),
+      fetchNewMail: vi.fn(async () => { calls.push('new mail'); return 2; }),
       recount: vi.fn(async () => { calls.push('recount'); }),
       readCounts: vi.fn(async () => { calls.push('read'); return { unreadCount: 1, totalCount: 100 }; }),
       notify: vi.fn(() => { calls.push('notify'); }),
@@ -386,6 +427,26 @@ describe('applyFolderDrift', () => {
       targets as any,
     );
     expect(targets.notify).toHaveBeenCalledWith('Archive');
+  });
+
+  // Breaks: the open list and the numbers do not show the mail that has just come, or are read again for nothing.
+  it('fetches new mail last, and tells the window when some came', async () => {
+    const plan = { reconcileFlags: false, reconcileDeletions: true, recountFromRows: false, fetchMailFrom: 38 };
+    const some = makeTargets();
+    await applyFolderDrift(plan, folder, some.targets as any);
+    expect(some.calls).toEqual(['content', 'new mail', 'notify']);
+    expect(some.targets.fetchNewMail).toHaveBeenCalledWith('Archive', 38);
+    const none = makeTargets({ fetchNewMail: vi.fn(async () => 0) });
+    await applyFolderDrift(plan, folder, none.targets as any);
+    expect(none.targets.notify).not.toHaveBeenCalled();
+  });
+
+  // Breaks: one folder that does not answer ends the check for all that follow.
+  it('reports new mail that could not be fetched without throwing', async () => {
+    const { targets } = makeTargets({ fetchNewMail: vi.fn(async () => { throw new Error('timed out'); }) });
+    await applyFolderDrift({ reconcileFlags: false, reconcileDeletions: false, recountFromRows: false, fetchMailFrom: 38 }, folder, targets as any);
+    expect(targets.onError).toHaveBeenCalledWith('new mail', 'Archive', expect.any(Error));
+    expect(targets.notify).not.toHaveBeenCalled();
   });
 
   // readCounts returning null (folder row gone mid-sweep) must not crash the

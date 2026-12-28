@@ -1,5 +1,7 @@
 import { useEmailStore } from '../store/email-store';
 
+import { openMailScreen } from './open-mail-screen';
+
 /**
  * Open a message the way a notification click opens it.
  *
@@ -13,6 +15,9 @@ import { useEmailStore } from '../store/email-store';
  *  2. Switch account before selecting, when the mail belongs to another one.
  *     Selecting first would target the wrong account's list.
  *
+ * Both wait while App asks about unsaved text in Settings, and neither happens
+ * when the user stays there.
+ *
  * The selection is attempted even if the account switch rejects: a failed
  * switch should not swallow the click entirely.
  *
@@ -22,21 +27,21 @@ import { useEmailStore } from '../store/email-store';
 export function openEmailFromNotification(emailId: string, accountId?: string, threadId?: string): void {
   if (!emailId) return;
 
-  document.dispatchEvent(new CustomEvent('sarvinbox:open-mail'));
+  openMailScreen(() => {
+    const store = useEmailStore.getState() as any;
+    const select = () => {
+      try {
+        if (threadId) store.openThread?.(emailId, threadId, accountId);
+        else store.selectEmail?.(emailId);
+      } catch {
+        /* the list is not mounted yet; nothing to select into */
+      }
+    };
 
-  const store = useEmailStore.getState() as any;
-  const select = () => {
-    try {
-      if (threadId) store.openThread?.(emailId, threadId, accountId);
-      else store.selectEmail?.(emailId);
-    } catch {
-      /* the list is not mounted yet; nothing to select into */
+    if (accountId && accountId !== store.activeAccountId && typeof store.selectAccount === 'function') {
+      store.selectAccount(accountId).then(select).catch(select);
+    } else {
+      select();
     }
-  };
-
-  if (accountId && accountId !== store.activeAccountId && typeof store.selectAccount === 'function') {
-    store.selectAccount(accountId).then(select).catch(select);
-  } else {
-    select();
-  }
+  });
 }

@@ -1,5 +1,9 @@
 import { Loader2, Mail } from 'lucide-react';
 
+import { formatListDate } from '../../utils/format-time';
+import { senderName } from '../../utils/thread-utils';
+import { previewText } from '../email-list/snippet-text';
+
 import type { CategoryEmailListProps } from './types';
 
 export function CategoryEmailList({
@@ -46,17 +50,17 @@ export function CategoryEmailList({
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <span className={`font-medium truncate ${!(email.tags || '').includes('|read|') ? 'text-foreground' : 'text-muted-foreground'}`}>
-                  {email.fromName || email.fromAddress}
+                  {senderName(email)}
                 </span>
                 <span className="text-xs text-muted-foreground whitespace-nowrap">
-                  {new Date(email.date * 1000).toLocaleDateString()}
+                  {formatListDate(email.date)}
                 </span>
               </div>
               <p className={`truncate ${!(email.tags || '').includes('|read|') ? 'font-medium' : ''}`}>
                 {email.subject || '(no subject)'}
               </p>
               <p className="text-sm text-muted-foreground truncate">
-                {email.cleanBody?.substring(0, 100) || '(no content)'}
+                {previewText(email.cleanBody, 100) || '(no content)'}
               </p>
             </div>
           </div>

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { UpdateState } from '../../../../../electron/services/update-policy';
 import { UpdatesSection } from '../../../../../src/components/settings/UpdatesSection';
+import { dateAndTime } from '../../../../../src/utils/clock';
 import { act, fire, render, settle, toggle } from '../../../../helpers/render';
 
 /**
@@ -123,12 +124,12 @@ describe('UpdatesSection', () => {
 
   // Stored UTC, rendered in the reader's own zone at render time — the repo
   // rule. A preformatted server-side string would show the wrong clock abroad.
-  it('renders the last-checked time in the reader locale', async () => {
+  it('renders the last-checked time in the reader zone, on the computer clock', async () => {
     const checkedAt = Date.parse('2026-09-25T06:00:00Z');
     const view = await mount(state({ phase: 'up-to-date', checkedAt }));
 
     expect(view.container.textContent).toContain(
-      `Last checked ${new Date(checkedAt).toLocaleString()}`,
+      `Last checked ${dateAndTime(checkedAt)}`,
     );
     view.unmount();
   });

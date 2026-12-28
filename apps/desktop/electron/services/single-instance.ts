@@ -210,6 +210,8 @@ export function shouldKillLauncherOnQuit(state: {
 export interface InstanceHeartbeat {
   pid: number;
   ts: number;
+  /** A mailbox is being upgraded, which holds the main thread: no beat comes until it is done. */
+  upgrading?: boolean;
 }
 
 /**

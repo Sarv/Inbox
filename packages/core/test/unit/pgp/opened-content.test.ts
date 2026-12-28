@@ -91,6 +91,21 @@ describe('readOpenedContent', () => {
     expect(view.attachments[0].content.toString()).toBe('%PDF-1.4 plan');
   });
 
+  // Breaks: a PDF placed in the text of an encrypted message is decrypted, and
+  // then shown nowhere, although the same file in an ordinary mail is listed.
+  it('lists an inline file by the rule ordinary mail uses', async () => {
+    const inner = Buffer.from([
+      'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=B', '',
+      '--B', 'Content-Type: text/plain', '', 'Our offer:',
+      '--B', 'Content-Type: application/pdf; name="offer.pdf"', 'Content-Disposition: inline; filename="offer.pdf"', '', '%PDF-1.4',
+      '--B', 'Content-Type: image/png', 'Content-Disposition: inline', '', 'png',
+      '--B--', '',
+    ].join('\r\n'));
+    const view = await readOpenedContent({ type: 'mime', bytes: inner });
+    // The nameless picture too: there is no page that could be drawing it.
+    expect(view.attachments.map((file) => file.name)).toEqual(['offer.pdf', 'Attachment 3.png']);
+  });
+
   // Breaks: a text-only decrypted message shows as empty.
   it('falls back to the text part when there is no HTML', async () => {
     const inner = await new MailComposer({ from: 'a@example.org', text: 'only text' }).compile().build();

@@ -8,6 +8,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { errorDiagnostic } from '../utils/error-diagnostic';
 import { logger } from '../utils/logger';
 
 import { loadExtension, discoverExtensions, type LoadedExtension } from './extension-loader';
@@ -140,7 +141,7 @@ export class ExtensionRegistry {
 
       logger.debug(`Loaded registry state: ${this.extensions.size} extensions`);
     } catch (error) {
-      logger.error('Failed to load registry state:', error);
+      logger.error('Failed to load registry state:', errorDiagnostic(error));
     }
   }
 
@@ -156,7 +157,7 @@ export class ExtensionRegistry {
     try {
       fs.writeFileSync(this.statePath, JSON.stringify(state, null, 2), 'utf-8');
     } catch (error) {
-      logger.error('Failed to save registry state:', error);
+      logger.error('Failed to save registry state:', errorDiagnostic(error));
     }
   }
 

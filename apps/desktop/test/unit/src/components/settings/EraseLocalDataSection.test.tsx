@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AdvancedTab } from '../../../../../src/components/settings/AdvancedTab';
 import { EraseLocalDataSection } from '../../../../../src/components/settings/EraseLocalDataSection';
+import { defaultSettings } from '../../../../../src/components/settings/types';
 import type { LocalDataProfiles as Profiles } from '../../../../../src/types/local-data';
 import { act, cleanup, fire, render, settle, toggle, typeInto, type Mounted } from '../../../../helpers/render';
 
@@ -32,10 +33,10 @@ describe('EraseLocalDataSection', () => {
   it('is available in Advanced beside the existing storage and threading settings', async () => {
     const getUsage = vi.fn(async () => ({ success: true, data: [] }));
     window.electronAPI = { localData: { getProfiles, erase }, storage: { getUsage } } as unknown as typeof window.electronAPI;
-    const view = render(<AdvancedTab />); await settle();
+    const view = render(<AdvancedTab settings={defaultSettings} updateSetting={vi.fn()} />); await settle();
     expect(view.byLabel('Erase all local data')).not.toBeNull();
-    expect(view.container.textContent).toContain('Conversation Threading');
-    expect(view.container.textContent).toContain('No open account databases to compress');
+    expect(view.container.textContent).toContain('Group older emails');
+    expect(view.container.textContent).toContain('There is no mail on this computer to compress');
     expect(getUsage).toHaveBeenCalledOnce(); expect(erase).not.toHaveBeenCalled();
   });
 

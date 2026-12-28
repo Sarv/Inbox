@@ -10,7 +10,8 @@ interface AssistantShortcutGateOptions {
 
 /**
  * Whether Mail's single-key shortcuts (d = Trash, e = Archive, r = Reply) are
- * armed while the Inbox Agent is on screen.
+ * armed on the screen the user is looking at: in Mail, and on a cited email
+ * open beside the Inbox Agent. Nowhere else.
  *
  * They are off whenever the chat was the surface used last, which
  * `AssistantWorkspace` reports through `setAssistantFocused`. That covers the
@@ -27,6 +28,10 @@ export function useAssistantShortcutGate({ onboarding, section, source }: Assist
   return {
     setAssistantFocused,
     enabled: !onboarding && !assistantFocused && (section !== 'assistant' || !!source),
-    allowListNavigation: section !== 'assistant' && !assistantFocused,
+    // Mail stays loaded behind Calendar, Contacts, Settings and the rest, with
+    // its email still selected. There d, e and r belong to the screen the user
+    // sees, so only the keys that open something (?, c, "g then ...") stay on.
+    mailActions: section === 'mail' || (section === 'assistant' && !!source),
+    allowListNavigation: section === 'mail' && !assistantFocused,
   };
 }

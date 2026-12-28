@@ -26,12 +26,19 @@
  * body. They are repaired LOCALLY from raw_body, so they drain even while the
  * account is offline. Rows whose raw body is ALSO empty are a different tier
  * entirely (never downloaded — the body-prefetch's job) and are dropped by a
- * cheap probe rather than spending the repair budget; see drainEmptyBodies.
+ * cheap probe rather than spending the repair budget; see drainEmptyBodies. A
+ * message that was read and has no text (`body_empty`) is neither.
+ *
+ * Each tick also carries the one-time second look at mail an older version
+ * stored (`stored-body-recheck.ts`).
  */
-import { accountLogLabel, createLogger, createLoopYielder, isDeferredFetchError, isFirstSplitCurrent, repairedCleanBody } from '@sarvinbox/core';
+import { accountLogLabel, createLogger, createLoopYielder, errorDiagnostic, isDeferredFetchError, isFirstSplitCurrent, repairedCleanBody } from '@sarvinbox/core';
 import { areBodyLengthsReady, cleanBodyExpression, rawBodyExpression, rawBodyLengthExpression } from '@sarvinbox/storage-node';
 
 import { getAllAccountRuntimes } from '../shared';
+
+import { isConnectionRecentlyUnstable } from './connection-health';
+import { recheckStoredBodies } from './stored-body-recheck';
 
 const logger = createLogger('body-reheal');
 
@@ -47,6 +54,7 @@ const REPLACEMENT_CODEPOINT = 65533; // U+FFFD
 let firstTimeout: ReturnType<typeof setTimeout> | null = null;
 let tickInterval: ReturnType<typeof setInterval> | null = null;
 let running = false;
+let stopped = false;
 
 interface CorruptRow { id: string; uid: number; folderId: string; threadId: string | null }
 
@@ -90,14 +98,15 @@ async function scanAccount(accountId: string, storage: any): Promise<void> {
     `SELECT id, uid, folder_id AS folderId, thread_id AS threadId,
             (instr(${cleanBodyExpression('emails')}, char(${REPLACEMENT_CODEPOINT})) > 0
              OR instr(${rawBodyExpression('emails')}, char(${REPLACEMENT_CODEPOINT})) > 0) AS bad,
-            LENGTH(COALESCE(${cleanBodyExpression('emails')}, '')) AS cleanLen
+            LENGTH(COALESCE(${cleanBodyExpression('emails')}, '')) AS cleanLen,
+            body_empty AS bodyEmpty
        FROM emails
       WHERE id > ?
       ORDER BY id
       LIMIT ${SCAN_CHUNK}`,
   );
   for (;;) {
-    const rows = stmt.all(cursor) as Array<CorruptRow & { uid: number | null; bad: number; cleanLen: number }>;
+    const rows = stmt.all(cursor) as Array<CorruptRow & { uid: number | null; bad: number; cleanLen: number; bodyEmpty: number }>;
     if (rows.length === 0) break;
     for (const r of rows) {
       // uid 0 is deliberate, not a skip: a row can carry NO uid (Gmail blanks it
@@ -107,7 +116,7 @@ async function scanAccount(accountId: string, storage: any): Promise<void> {
       // one class of row that is ALSO the hardest to notice, since it never
       // re-syncs on its own either.
       if (r.bad > 0 && !attempted.has(r.id)) q.push({ id: r.id, uid: r.uid ?? 0, folderId: r.folderId, threadId: r.threadId });
-      else if (r.cleanLen === 0) emptyIds.push(r.id);
+      else if (r.cleanLen === 0 && !r.bodyEmpty) emptyIds.push(r.id);
     }
     cursor = rows[rows.length - 1].id;
     await new Promise((resolve) => setImmediate(resolve));
@@ -284,6 +293,20 @@ async function drainAccount(
   return { repaired, failed, skippedOffline: 0 };
 }
 
+/** The second look at mail an older version stored, on a connection that can carry it. */
+async function recheckOlderMail(accountId: string, storage: any, engine: any): Promise<void> {
+  if (!engine.isConnected?.() || isConnectionRecentlyUnstable(engine)) return;
+  try {
+    const { cleared, reread, failed, threadIds } = await recheckStoredBodies(storage, engine, () => stopped);
+    for (const threadId of threadIds) dropStaleFirstSplit(storage, threadId);
+    if (cleared || reread || failed) {
+      logger.info(`Body re-check ${accountLogLabel(accountId)}: ${cleared} stored sources cleared, ${reread} read again for their files, ${failed} failed`);
+    }
+  } catch (error) {
+    logger.warn(`Body re-check: account ${accountLogLabel(accountId)} stopped early`, errorDiagnostic(error));
+  }
+}
+
 async function tick(): Promise<void> {
   if (running) return;
   running = true;
@@ -314,6 +337,7 @@ async function tick(): Promise<void> {
             `${local.notDownloaded} body not downloaded yet, ${localRemaining} queued`,
           );
         }
+        await recheckOlderMail(accountId, storage, engine);
       } catch (error) {
         // Isolate one account's failure so the loop still covers the rest — at
         // WARN, because at debug a permanently-failing account looked identical
@@ -330,6 +354,7 @@ async function tick(): Promise<void> {
 
 export function startBodyRehealScheduler(): void {
   if (firstTimeout || tickInterval) return;
+  stopped = false;
   firstTimeout = setTimeout(() => {
     void tick();
     tickInterval = setInterval(() => void tick(), TICK_MS);
@@ -342,4 +367,5 @@ export function stopBodyRehealScheduler(): void {
   if (firstTimeout) { clearTimeout(firstTimeout); firstTimeout = null; }
   if (tickInterval) { clearInterval(tickInterval); tickInterval = null; }
   running = false;
+  stopped = true;
 }

@@ -43,11 +43,13 @@ import {
   failureCause,
   isNewerCompatibleRelease,
   isTrustedRegistryUrl,
+  lacksProgramFiles,
   mergeRegistries,
   mergeRegistryDetail,
   parseExtensionsConfig,
   parseRegistryDocument,
   registryMirrorUrl,
+  resolveWithinDir,
   type CatalogItem,
   type ExtensionPermission,
   type ParsedExtensionsConfig,
@@ -62,7 +64,8 @@ import { getExtensionManager } from '../shared';
 import { publicErrorMessage } from '../utils/ipc-failure';
 import { logPath } from '../utils/log-path';
 
-import { isAllowedArchiveEntry } from './extension-archive-rules.mjs';
+import { readMeta, writeMeta } from './core-db';
+import { isAllowedArchiveEntry, missingPanelPages } from './extension-archive-rules.mjs';
 import { chromiumFetch } from './net-fetch';
 
 const logger = createLogger('extension-marketplace');
@@ -129,6 +132,8 @@ export const INSTALL_REFUSAL = Object.freeze({
   ARCHIVE_MISMATCH: 'EXTENSION_ARCHIVE_MISMATCH',
   /** The archive's bytes do not match the published checksum. */
   CHECKSUM_MISMATCH: 'EXTENSION_CHECKSUM_MISMATCH',
+  /** The archive does not hold a panel page its manifest names, where the app unpacks one from. */
+  ARCHIVE_INCOMPLETE: 'EXTENSION_ARCHIVE_INCOMPLETE',
 } as const);
 
 /** An install refusal carrying its {@link INSTALL_REFUSAL} code. */
@@ -526,11 +531,14 @@ export async function fetchCatalog(options: { force?: boolean } = {}): Promise<M
   );
 
   const manager = getExtensionManager();
-  const installed = (manager?.getInstalledExtensions() ?? []).map((extension) => ({
+  const installed = await Promise.all((manager?.getInstalledExtensions() ?? []).map(async (extension) => ({
     id: extension.id,
     version: extension.version,
     enabled: extension.enabled,
-  }));
+    // Builds up to 1.5.4 left the panel folder out of every install from the registry. Such a copy is
+    // offered again at its own version: nothing else would ever put its files back.
+    incomplete: await lacksProgramFiles(manager?.getRegistry().getLoaded(extension.id)?.path ?? extension.path),
+  })));
 
   return {
     items: buildCatalog({
@@ -541,6 +549,25 @@ export async function fetchCatalog(options: { force?: boolean } = {}): Promise<M
     registries: statuses,
     fetchedAt: Date.now(),
   };
+}
+
+/**
+ * Whether a panel page is in an extension's folder. Only "it is not there" answers no:
+ * a folder that cannot be read right now says nothing about what is in it.
+ */
+function hasPanelPage(root: string, page: string): boolean {
+  let file: string;
+  try {
+    file = resolveWithinDir(root, page);
+  } catch {
+    return false;
+  }
+  try {
+    return fs.lstatSync(file).isFile();
+  } catch (error) {
+    const { code } = errorDiagnostic(error);
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
 }
 
 /** Look one entry up across the configured registries, cache-first. */
@@ -773,6 +800,15 @@ export async function installFromRegistry(
         `Archive asks for different permissions (${inArchive.join(', ')}) than the registry listed. Nothing was installed.`
       );
     }
+    // Checked while the copy the user has is still in place: an extension whose panel
+    // did not come out of the archive would install, and open on "Panel file not found".
+    const missingPages = missingPanelPages(manifest, (page) => hasPanelPage(staging, page));
+    if (missingPages.length > 0) {
+      throw installRefusal(
+        INSTALL_REFUSAL.ARCHIVE_INCOMPLETE,
+        `Archive holds no ${missingPages.join(', ')} for its panel (panel pages belong in panel/). Nothing was installed.`
+      );
+    }
 
     // Reinstalling over an existing copy is how an update lands: the registry
     // refuses a duplicate id, so the old one goes first.
@@ -782,7 +818,9 @@ export async function installFromRegistry(
     }
 
     try {
-      const installed = await manager.installExtension(staging);
+      // An extension that was not here before and whose own code cannot start is taken away
+      // again. A new version of one that was stays: the old copy is already gone.
+      const installed = await manager.installExtension(staging, { undoIfItCannotStart: !previous });
       logger.info(`Installed ${installed.id} v${installed.version} from ${entry.sourceUrl}`);
       return { id: installed.id, version: installed.version };
     } finally {
@@ -811,6 +849,37 @@ function seedDirFor(extensionId: string): string | null {
   return candidates.find((dir) => fs.existsSync(path.join(dir, 'sarvinbox-extension.json'))) ?? null;
 }
 
+/** Set once a profile has (or had) this system extension, so removing it lasts. */
+const systemInstallMarker = (id: string): string => `system-extension:installed:${id}`;
+
+/** Remember that this profile has had the extension. Not written: the next launch asks again. */
+function markSystemExtensionInstalled(id: string): void {
+  try {
+    writeMeta(systemInstallMarker(id), '1');
+  } catch (error) {
+    logger.warn(`Could not remember that "${id}" was installed: ${failureCause(error)}`);
+  }
+}
+
+/**
+ * The system extensions this profile has never had. One that is installed
+ * already is marked and left alone, so removing it later lasts too. Whether a
+ * marker is missing or could not be read are different facts, and only the first
+ * is a reason to install something.
+ */
+function systemExtensionsToInstall(ids: readonly string[], installed: ReadonlySet<string>): string[] {
+  return ids.filter((id) => {
+    try {
+      if (readMeta(systemInstallMarker(id)) !== null) return false;
+    } catch (error) {
+      logger.warn(`Not installing "${id}": could not read whether this profile had it before: ${failureCause(error)}`);
+      return false;
+    }
+    if (installed.has(id)) markSystemExtensionInstalled(id);
+    return !installed.has(id);
+  });
+}
+
 /**
  * Install and enable everything `extensions.config.json` names as a system
  * extension.
@@ -818,8 +887,11 @@ function seedDirFor(extensionId: string): string | null {
  * These are the ones the build decided a new profile should start with, so
  * there is no permission prompt - the choice was made when the app was built,
  * and the permissions are listed in the Extensions panel like any other. It
- * runs once per extension: anything already installed is left alone, including
- * one the user has since disabled or removed on purpose.
+ * runs once per extension and profile, which a marker in the core DB records:
+ * anything already installed is left alone, one the user has since disabled
+ * stays disabled, and one they removed does not come back. The marker is
+ * written after a successful install only, so a first run that failed is tried
+ * again at the next launch.
  *
  * The build's own verified copy goes in first, so first run is instant and
  * works offline. The registry is then asked once, for two things: every
@@ -837,7 +909,7 @@ export async function installSystemExtensions(): Promise<void> {
   if (!manager) return;
 
   const alreadyInstalled = new Set(manager.getInstalledExtensions().map((installed) => installed.id));
-  const wanted = systemExtensions.filter((id) => !alreadyInstalled.has(id));
+  const wanted = systemExtensionsToInstall(systemExtensions, alreadyInstalled);
   if (wanted.length === 0) return;
 
   const fromNetwork: string[] = [];
@@ -849,8 +921,9 @@ export async function installSystemExtensions(): Promise<void> {
       continue;
     }
     try {
-      const installed = await manager.installExtension(seed);
+      const installed = await manager.installExtension(seed, { undoIfItCannotStart: true });
       await manager.enableExtension(id);
+      markSystemExtensionInstalled(id);
       seeded.push({ id, version: installed.version });
       logger.info(`System extension "${id}" v${installed.version} installed from the bundled copy`);
     } catch (error) {
@@ -875,6 +948,7 @@ export async function installSystemExtensions(): Promise<void> {
     try {
       await installFromRegistry(id, entry.permissions);
       await manager.enableExtension(id);
+      markSystemExtensionInstalled(id);
       logger.info(`System extension "${id}" installed and enabled`);
     } catch (error) {
       // One failure must not stop the rest: a first run that cannot reach

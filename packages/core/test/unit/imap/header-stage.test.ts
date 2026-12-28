@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { autocryptSighting, headerStage } from '../../../src/imap/header-stage';
+import { autocryptSighting, headerStage, vouchedAutocryptHeader } from '../../../src/imap/header-stage';
 import type { IMAPMessage } from '../../../src/types/imap';
 
 /**
@@ -38,6 +38,18 @@ const message = (over: Partial<IMAPMessage> = {}): IMAPMessage => ({
 }) as IMAPMessage;
 
 describe('headerStage', () => {
+  // The rules compare ONE Reply-To with the sender. Handed the whole list they
+  // would judge its last address, and mail with two reply addresses would gain
+  // or lose spam points with this version.
+  it('scores the first Reply-To address, as before, when there are several', () => {
+    const withReplyTo = (...addresses: string[]) => headerStage(message({
+      envelope: { ...message().envelope, replyTo: addresses.map((address) => ({ address, name: null })) },
+    })).spam;
+    expect(withReplyTo('a@elsewhere.example', 'b@test.local')).toEqual(withReplyTo('a@elsewhere.example'));
+    expect(withReplyTo('b@test.local', 'a@elsewhere.example')).toEqual(withReplyTo('b@test.local'));
+    expect(withReplyTo('a@elsewhere.example')).not.toEqual(withReplyTo('b@test.local'));
+  });
+
   it('parses the authentication block the receiving server recorded', () => {
     const { auth } = headerStage(message({
       authHeaders: 'Authentication-Results: mx.test.local; spf=pass; dkim=pass; dmarc=pass',
@@ -288,10 +300,11 @@ describe('autocryptSighting', () => {
   // Breaks: the keyring never sees the sender's key, or sees it under the
   // wrong address or date.
   it('reads the one Autocrypt header with the envelope From and a UTC date', () => {
-    expect(autocryptSighting(message({ rawHeaders: `Autocrypt: ${header}\r\n` }))).toEqual({
+    expect(autocryptSighting(message({ rawHeaders: `Autocrypt: ${header}\r\n` }), null)).toEqual({
       fromAddress: 'sender@test.local',
       header,
       sentAt: '2026-01-01T00:00:00.000Z',
+      vouched: false,
     });
   });
 
@@ -303,24 +316,119 @@ describe('autocryptSighting', () => {
       rawHeaders: `Autocrypt: ${header}\r\n`,
       envelope: { ...message().envelope, date: new Date('2030-01-01T00:00:00Z') },
     });
-    expect(autocryptSighting(future)?.sentAt).toBe('2026-01-01T00:00:05.000Z');
+    expect(autocryptSighting(future, null)?.sentAt).toBe('2026-01-01T00:00:05.000Z');
   });
 
   // Breaks: with two headers, one of which cannot be the sender's, the
   // keyring would learn whichever came first. The spec says: treat as none.
   it('ignores a message with more than one Autocrypt header, or none', () => {
-    expect(autocryptSighting(message({ rawHeaders: `Autocrypt: ${header}\r\nAutocrypt: ${header}\r\n` }))).toBeNull();
-    expect(autocryptSighting(message({ rawHeaders: 'Subject: hi\r\n' }))).toBeNull();
-    expect(autocryptSighting(message())).toBeNull();
+    expect(autocryptSighting(message({ rawHeaders: `Autocrypt: ${header}\r\nAutocrypt: ${header}\r\n` }), null)).toBeNull();
+    expect(autocryptSighting(message({ rawHeaders: 'Subject: hi\r\n' }), null)).toBeNull();
+    expect(autocryptSighting(message(), null)).toBeNull();
   });
 
   // Breaks: a header with nothing to check its addr against would be accepted
   // for any address it names.
   it('ignores a message with no From address or no usable date', () => {
     const base = message({ rawHeaders: `Autocrypt: ${header}\r\n` });
-    expect(autocryptSighting({ ...base, envelope: { ...base.envelope, from: [] } })).toBeNull();
+    expect(autocryptSighting({ ...base, envelope: { ...base.envelope, from: [] } }, null)).toBeNull();
     expect(
-      autocryptSighting({ ...base, date: new Date('nope'), envelope: { ...base.envelope, date: null } }),
+      autocryptSighting({ ...base, date: new Date('nope'), envelope: { ...base.envelope, date: null } }, null),
     ).toBeNull();
+  });
+});
+
+/**
+ * Whether the sender's domain vouched for a mail that brings an OpenPGP key along.
+ *
+ * `Authentication-Results` is plain text. On a server that writes none, one the
+ * sender typed is the topmost, and it says whatever he likes. What he cannot do is
+ * put a line above the one his delivery got from the receiving server.
+ */
+describe('whether a key in a mail was vouched for', () => {
+  const KEY = 'Autocrypt: addr=sender@test.local; keydata=AAAA';
+  const PASS = 'Authentication-Results: mx.test.local; spf=pass; dkim=pass; dmarc=pass header.from=test.local';
+  const FAIL = 'Authentication-Results: mx.test.local; spf=fail; dkim=none; dmarc=fail header.from=test.local';
+  const DELIVERED = 'Received: from mta.example ([8.8.4.4])\r\n\tby mx.test.local (Postfix) with ESMTPS id 1;\r\n\tThu, 1 Jan 2026 00:00:01 +0000';
+  const STORED = 'Received: from mx.test.local by store.test.local with LMTP id 2; Thu, 1 Jan 2026 00:00:02 +0000';
+  const FROM = 'From: Sender <sender@test.local>';
+
+  /** The verdict on arrival, and for the same mail opened again later. */
+  const verdicts = (lines: string[], host: string | null = null, over: Partial<IMAPMessage> = {}) => {
+    const rawHeaders = `${lines.join('\r\n')}\r\n\r\n`;
+    const authHeaders = lines.filter((line) => /^auth/i.test(line)).join('\r\n') || undefined;
+    const fetched = message({ rawHeaders, authHeaders, ...over });
+    return {
+      arrived: autocryptSighting(fetched, headerStage(fetched).auth)?.vouched,
+      opened: vouchedAutocryptHeader(`${rawHeaders}body\r\n\r\nAuthentication-Results: x; dmarc=pass`, host) !== null,
+    };
+  };
+  const yes = { arrived: true, opened: true };
+  const no = { arrived: false, opened: false };
+
+  // Breaks (LT-006, LT-019): on a server that writes no result of its own, a forged mail that types a
+  // passing one is shown as "Signed" in green, and the next reply is encrypted for the forger.
+  it.each([
+    ['below the delivery', [DELIVERED, PASS, KEY, FROM]],
+    ['below a delivery and the hand-over to the store', [STORED, DELIVERED, PASS, KEY, FROM]],
+    ['under a hand-over he typed as well', [DELIVERED, STORED, PASS, DELIVERED, KEY, FROM]],
+    ['with a greeting that names a hand-over', [
+      'Received: from with LMTP (evil.example [8.8.4.4]) by mx.test.local with ESMTP id 1; Thu, 1 Jan 2026 00:00:01 +0000', PASS, DELIVERED, KEY, FROM,
+    ]],
+    ['delivered by a server that names no protocol', ['Received: from evil.example by mx.test.local; Thu, 1 Jan 2026 00:00:01 +0000', PASS, DELIVERED, KEY, FROM]],
+    ['with no delivery line at all', [PASS, KEY, FROM]],
+    ['with hand-overs only', [STORED, PASS, STORED, KEY, FROM]],
+    ['on a server that lists the fields in the order they were asked for', [FROM, PASS, KEY, DELIVERED]],
+  ])('not by a result the sender may have typed: %s', (_where, lines) => {
+    expect(verdicts(lines)).toEqual(no);
+  });
+
+  // Breaks: nobody's signed mail is ever shown as "Signed", because the server's own word does not count.
+  it.each([
+    ['right above the delivery', [PASS, DELIVERED, KEY, FROM]],
+    ['under the hand-over to the store', [STORED, PASS, DELIVERED, KEY, FROM]],
+    ['under several hand-overs', ['Received: from a by b with HTTPS; Thu, 1 Jan 2026 00:00:03 +0000', STORED.replace('LMTP', 'LMTPA'), PASS, DELIVERED, KEY, FROM]],
+    ['above one the sender typed', [PASS, DELIVERED, FAIL, KEY, FROM]],
+  ])('by the result the receiving server wrote: %s', (_where, lines) => {
+    expect(verdicts(lines)).toEqual(yes);
+  });
+
+  // Breaks: a mail the server refused to vouch for counts, because the sender typed a pass below it.
+  it('not when the server itself says otherwise', () => {
+    expect(verdicts([FAIL, DELIVERED, PASS, KEY, FROM])).toEqual(no);
+    expect(verdicts([FAIL.replace('dmarc=fail', 'dmarc=none'), DELIVERED, PASS, KEY, FROM])).toEqual(no);
+    // It wrote something, but nothing about DMARC.
+    for (const own of ['Authentication-Results: mx.test.local; spf=pass', 'Authentication-Results: mx.test.local; none', 'Authentication-Results: mx.test.local']) {
+      expect(verdicts([own, DELIVERED, PASS, KEY, FROM])).toEqual(no);
+    }
+    // The verdict came from another line than the one that stands in the right place.
+    expect(verdicts([FAIL, DELIVERED, PASS, KEY, FROM], null, { authHeaders: PASS })).toEqual(no);
+  });
+
+  // Breaks: Gmail and Microsoft accounts, whose servers put more lines above their result, never show "Signed".
+  it('by a provider whose own result is known', () => {
+    const GMAIL = PASS.replace('mx.test.local', 'mx.google.com');
+    const RELAYED = 'Received: by 2002:a05:6a10:1 with SMTP id a1; Thu, 1 Jan 2026 00:00:02 +0000';
+    const gmail = { authserv: ['mx.google.com'] };
+    expect(verdicts([RELAYED, GMAIL, DELIVERED, KEY, FROM], 'imap.gmail.com', gmail)).toEqual(yes);
+    // Somebody else's name on it: not Gmail's, wherever it stands.
+    expect(verdicts([PASS, RELAYED, DELIVERED, KEY, FROM], 'imap.gmail.com', gmail)).toEqual(no);
+    const OUTLOOK = 'Received: from a.prod.outlook.com by b.prod.outlook.com with Microsoft SMTP Server id 15.20; Thu, 1 Jan 2026 00:00:02 +0000';
+    const UNNAMED = PASS.replace('mx.test.local; ', '');
+    expect(verdicts([OUTLOOK, UNNAMED, DELIVERED, KEY, FROM], 'outlook.office365.com', { topmostAuthIsServers: true })).toEqual(yes);
+    expect(verdicts([OUTLOOK, UNNAMED, DELIVERED, KEY, FROM])).toEqual(no);
+  });
+
+  // Breaks: opening a stored mail throws, or takes a key out of a mail that carries none or two.
+  it('says nothing about a source without exactly one key', () => {
+    const source = (...lines: string[]) => [PASS, DELIVERED, ...lines, FROM].join('\n');
+    expect(vouchedAutocryptHeader(source(KEY), null)).toBe('addr=sender@test.local; keydata=AAAA');
+    expect(vouchedAutocryptHeader(source(KEY, KEY), null)).toBeNull();
+    expect(vouchedAutocryptHeader(source(), null)).toBeNull();
+    expect(vouchedAutocryptHeader('', null)).toBeNull();
+    // A key in the body is not a header.
+    expect(vouchedAutocryptHeader(`${source()}\n\n${KEY}`, null)).toBeNull();
+    // Stray lines: a folded one at the very start, and one that is no header.
+    expect(vouchedAutocryptHeader(` stray\nnot a header\n${source(KEY)}`, null)).not.toBeNull();
   });
 });

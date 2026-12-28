@@ -29,8 +29,8 @@ const prune = (times: number[], now: number): number[] =>
   times.filter((t) => now - t < INSTABILITY_WINDOW_MS);
 
 /**
- * Record a connection-instability incident (a drop or a reconnect attempt) for
- * this engine. `now` is injectable for tests.
+ * Record a connection-instability incident (one outage: a drop with its own
+ * reconnect attempts) for this engine. `now` is injectable for tests.
  */
 export function markConnectionUnstable(engine: EngineKey | null | undefined, now: number = Date.now()): void {
   if (!engine) return;
@@ -50,6 +50,30 @@ export function isConnectionRecentlyUnstable(engine: EngineKey | null | undefine
   if (times.length === 0) incidents.delete(engine);
   else incidents.set(engine, times);
   return times.length >= INSTABILITY_MIN_INCIDENTS;
+}
+
+/**
+ * For a background job that runs in rounds: whether it must hold off from this
+ * connection now. Writes one log line when the wait starts and one when it
+ * ends, never one per skipped round: a job that comes back every three seconds
+ * filled the log with them for as long as the connection churned.
+ * `label` is what the log calls the account (`accountLogLabel`).
+ */
+export function createChurnWait(
+  log: { info: (message: string) => void },
+  job: string,
+): (engine: EngineKey, label: string) => boolean {
+  const waiting = new WeakSet<EngineKey>();
+  return (engine, label) => {
+    const churning = isConnectionRecentlyUnstable(engine);
+    if (churning && !waiting.has(engine)) {
+      waiting.add(engine);
+      log.info(`[${job}] skipping ${label} — connection churning, letting it settle`);
+    } else if (!churning && waiting.delete(engine)) {
+      log.info(`[${job}] ${label} — connection settled, going on`);
+    }
+    return churning;
+  };
 }
 
 /** Test-only: clear all tracked instability. */

@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback } from 'react';
 
 import { prettyKey } from '../../config/keyboard-shortcuts';
 import { useEmailStore } from '../../store/email-store';
+import { repliesToAllByDefault } from '../../utils/app-settings';
 
 interface ShortcutTrainingStepProps {
   onNext: () => void;
@@ -22,9 +23,13 @@ const TRAINING_SHORTCUTS: TrainingShortcut[] = [
   { key: 'd', label: 'd', description: 'Delete' },
   { key: 's', label: 's', description: 'Star / Unstar' },
   { key: 'c', label: 'c', description: 'Compose new email' },
-  { key: 'r', label: 'r', description: 'Reply' },
+  { key: 'r', label: 'r', description: 'Reply to the sender' },
   { key: '/', label: '/', description: 'Search' },
 ];
+
+/** What the key does for this user: whom r answers is a setting. */
+const descriptionOf = ({ key, description }: TrainingShortcut): string =>
+  (key === 'r' && repliesToAllByDefault() ? 'Reply to all' : description);
 
 export function ShortcutTrainingStep({ onNext }: ShortcutTrainingStepProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -114,7 +119,7 @@ export function ShortcutTrainingStep({ onNext }: ShortcutTrainingStepProps) {
             </div>
           ) : (
             <>
-              <div className="text-muted-foreground text-sm mb-3">{current.description}</div>
+              <div className="text-muted-foreground text-sm mb-3">{descriptionOf(current)}</div>
               <div className="inline-flex items-center justify-center min-w-[3rem] h-12 px-4 bg-background border-2 border-border rounded-lg text-xl font-mono font-bold shadow-sm">
                 {prettyKey(current.key)}
               </div>
@@ -147,7 +152,7 @@ export function ShortcutTrainingStep({ onNext }: ShortcutTrainingStepProps) {
             <kbd className="px-1.5 py-0.5 bg-muted border border-border rounded text-xs font-mono min-w-[2rem] text-center">
               {prettyKey(shortcut.key)}
             </kbd>
-            <span className={completed[i] ? 'text-muted-foreground' : ''}>{shortcut.description}</span>
+            <span className={completed[i] ? 'text-muted-foreground' : ''}>{descriptionOf(shortcut)}</span>
           </div>
         ))}
       </div>

@@ -6,11 +6,12 @@
  * Local-only, like AI-category tags — no IMAP keyword sync.
  */
 
-import { errorDiagnostic, failureCause, labelLogLabel, createLogger, type LabelInput } from '@sarvinbox/core';
+import { errorDiagnostic, failureCause, labelLogLabel, labelPath, createLogger, type Label, type LabelInput } from '@sarvinbox/core';
 import { ipcMain } from 'electron';
 
 import { resolveNamedOrActiveAccountTarget } from '../services/account-target';
-import { setEmailLabel } from '../services/email-labels';
+import { FILED_LABEL_MESSAGE, setEmailLabel } from '../services/email-labels';
+import { hasNoMailbox } from '../services/no-mailbox';
 import { requireStorage } from '../shared';
 import { ipcFailure } from '../utils/ipc-failure';
 
@@ -27,6 +28,19 @@ export const DUPLICATE_LABEL_MESSAGE = 'A label with this name already exists.';
 const labelSaveFallback = (error: unknown, fallback: string): string =>
   errorDiagnostic(error).code === 'SQLITE_CONSTRAINT_UNIQUE' ? DUPLICATE_LABEL_MESSAGE : fallback;
 
+/**
+ * What the user is told when a renamed label was made on the mail server too:
+ * the folder there is left alone, and from now on it is in the list of folders.
+ */
+export function keptFolderNotice(before: Label[], after: Label[]): string | undefined {
+  const now = new Map(after.map((label) => [label.id, label]));
+  const kept = before.filter((label) => label.syncedToServer && now.get(label.id)?.syncedToServer === false);
+  if (kept.length === 0) return undefined;
+  return kept.length === 1
+    ? `The label has its new name in this app. The folder on the mail server is still called "${kept[0].name}" and is listed with your folders.`
+    : 'The labels have their new names in this app. The folders on the mail server keep their old names and are listed with your folders.';
+}
+
 // Labels live in each account's own DB. Resolve the target account's storage
 // (and engine, to mirror an opt-in label to the server) so the unified "All
 // Inboxes" view can list/create labels for the account a message actually
@@ -38,6 +52,7 @@ const labelSaveFallback = (error: unknown, fallback: string): string =>
 export function registerLabelHandlers(): void {
   ipcMain.handle('labels:list', async (_event, accountId?: string) => {
     try {
+      if (!accountId && hasNoMailbox()) return { success: true, data: [] };
       const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       return { success: true, data: await storage.getLabels() };
     } catch (error) {
@@ -50,8 +65,11 @@ export function registerLabelHandlers(): void {
       // The engine belongs to the same account; it may not be connected —
       // handled below.
       const { storage, syncEngine: engine } = await resolveNamedOrActiveAccountTarget(accountId);
-      const name = (input?.name || '').trim();
+      const name = labelPath(input?.name || '');
       if (!name) return { success: false, error: 'Label name is required' };
+      // Before anything is made on the server: a name it cannot have.
+      const problem = await storage.labelNameProblem(name);
+      if (problem) return { success: false, error: problem };
       // Opt-in: also CREATE the label as a folder on the mail server so it shows
       // in the provider's webmail. Best-effort — if the account isn't connected
       // or the server rejects it, the label is still created locally.
@@ -77,9 +95,19 @@ export function registerLabelHandlers(): void {
   ipcMain.handle('labels:update', async (_event, id: string, updates: Partial<LabelInput>) => {
     try {
       const storage = requireStorage();
-      const label = await storage.updateLabel(id, updates);
+      const before = await storage.getLabels();
+      const current = before.find((label) => label.id === id);
+      if (!current) return { success: false, error: 'Label not found' };
+      const wanted: Partial<LabelInput> = { color: updates?.color };
+      // The settings page sends the name with a new colour, too.
+      if (updates?.name !== undefined && updates.name.trim() !== current.name) {
+        wanted.name = labelPath(updates.name);
+        if (!wanted.name) return { success: false, error: 'Label name is required' };
+      }
+      const label = await storage.updateLabel(id, wanted);
       if (!label) return { success: false, error: 'Label not found' };
-      return { success: true, data: label };
+      const notice = wanted.name ? keptFolderNotice(before, await storage.getLabels()) : undefined;
+      return { success: true, data: label, ...(notice ? { notice } : {}) };
     } catch (error) {
       return ipcFailure('labels:update', error, labelSaveFallback(error, 'Could not save the label.'));
     }
@@ -105,7 +133,9 @@ export function registerLabelHandlers(): void {
       // only there: an unavailable named account is an error, not the active DB.
       const { storage } = await resolveNamedOrActiveAccountTarget(accountId);
       if (!(label || '').trim()) return { success: false, error: 'Label is required' };
-      if (await setEmailLabel(storage, emailId, label, on) === 'missing') return { success: false, error: 'Email not found' };
+      const outcome = await setEmailLabel(storage, emailId, label, on);
+      if (outcome === 'missing') return { success: false, error: 'Email not found' };
+      if (outcome === 'filed') return { success: false, error: FILED_LABEL_MESSAGE };
       return { success: true };
     } catch (error) {
       return ipcFailure('emails:setLabel', error, 'Could not change the label on this email.');

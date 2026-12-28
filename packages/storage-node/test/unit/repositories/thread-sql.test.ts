@@ -2,8 +2,10 @@ import {
   CONVERSATION_EXCLUDED_FOLDERS,
   SENT_FOLDER_TAGS,
   STANDARD_DRAFT_FOLDERS,
+  conversationFoldersOf,
   conversationMembers,
   isDraftRow,
+  listingExcludedPaths,
   type ConversationFolders,
 } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
@@ -56,7 +58,8 @@ function newDb(): Database.Database {
       tags TEXT NOT NULL DEFAULT '||',
       from_name TEXT,
       from_address TEXT,
-      date INTEGER NOT NULL
+      date INTEGER NOT NULL,
+      snooze_until INTEGER, snooze_original_tags TEXT
     );
   `);
   return db;
@@ -535,10 +538,15 @@ describe('unreadByTagSql — the SAME rule, every folder in one query', () => {
     expect(counts.get('INBOX')).toBe(2);
   });
 
-  it('binds the folder paths, then the not-unread tags, then the excluded folders', () => {
-    expect(unreadByTagParams(['A', 'B'])).toEqual(['A', 'B', ...NOT_UNREAD_TAGS, ...LISTING_EXCLUDED_FOLDERS]);
-    expect(unreadByTagSql(2).match(/\?/g))
-      .toHaveLength(2 + NOT_UNREAD_TAGS.length + LISTING_EXCLUDED_FOLDERS.length);
+  it('binds as many values as the query has places for, with the account\'s own folders as well', () => {
+    const own = conversationFoldersOf([{ path: 'Papierkorb', specialUse: '\\Trash' }, { path: 'Werbung', specialUse: '\\Junk' }]);
+    for (const folders of [undefined, own]) {
+      const params = unreadByTagParams(['A', 'B'], folders);
+      expect(params.slice(0, 2 + NOT_UNREAD_TAGS.length)).toEqual(['A', 'B', ...NOT_UNREAD_TAGS]);
+      expect(params).toEqual(expect.arrayContaining([...listingExcludedPaths(folders)]));
+      expect(unreadByTagSql(2, folders).match(/\?/g)).toHaveLength(params.length);
+    }
+    expect(unreadByTagParams(['A'], own)).toEqual(expect.arrayContaining(['Papierkorb', 'Werbung']));
   });
 
   // Regression: read/\\Deleted are tested against `email_tags`, NOT against

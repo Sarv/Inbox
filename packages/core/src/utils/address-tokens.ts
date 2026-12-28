@@ -76,3 +76,43 @@ export function angleBracketed(text: string): string | null {
     from = close + 1;
   }
 }
+
+/**
+ * The names of a message's people as one column keeps them, beside their
+ * addresses in another: joined by commas. A name with a comma of its own ("Singh,
+ * Neha") stands in quotes. Without them it read as two names, and every name of
+ * the list was dropped, or stood beside somebody else's address.
+ */
+export const joinNames = (names: readonly string[]): string =>
+  names.map((name) => (name.includes(',') || name.startsWith('"') ? `"${name.replace(/"/g, "'")}"` : name)).join(', ');
+
+/**
+ * The parts of a stored list of people or of names, cut at its commas, except at those
+ * in a part that begins with a quote: a message the user sent has the names in the list
+ * of addresses itself (`"Singh, Neha" <neha@x.com>, bob@x.com` is two people).
+ */
+export function quotedListParts(list: string): string[] {
+  const parts: string[] = [];
+  let from = 0;
+  for (;;) {
+    while (list[from] === ' ') from++;
+    const closing = list[from] === '"' ? list.indexOf('"', from + 1) : -1;
+    const comma = list.indexOf(',', closing === -1 ? from : closing + 1);
+    parts.push(list.slice(from, comma === -1 ? undefined : comma).trim());
+    if (comma === -1) return parts;
+    from = comma + 1;
+  }
+}
+
+/**
+ * The stored names ({@link joinNames}) of `count` people, in the order of their
+ * addresses. Null when there are none, or when they do not fit: a list stored
+ * before names were quoted can hold more parts than people, and nobody may be
+ * given somebody else's name. One person's list is one name, whatever is in it.
+ */
+export function namesBeside(count: number, stored: string | null | undefined): string[] | null {
+  const list = stored?.trim();
+  if (!list) return null;
+  const names = count === 1 ? [list] : quotedListParts(list);
+  return names.length === count ? names.map((name) => name.replace(/^["']|["']$/g, '').trim()) : null;
+}

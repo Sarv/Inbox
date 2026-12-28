@@ -63,6 +63,12 @@ describe('filterDraftFromSender', () => {
     });
   });
 
+  // Breaks: made from mail of another account in All Inboxes, the filter is saved
+  // in the active one, where that mail never comes.
+  it('belongs to the account the mail is in', () => {
+    expect(filterDraftFromSender('a@x.test', 'acct-2')).toMatchObject({ accountId: 'acct-2' });
+  });
+
   // Breaks: an email with no sender opens a filter that matches every email
   // (an empty "contains" condition), or the menu item throws.
   it.each([[''], ['   '], [null], [undefined], [42]])('gives no draft for %p', (value) => {

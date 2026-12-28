@@ -1,12 +1,12 @@
-import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { errorDiagnostic, failureCause } from '@sarvinbox/core/error-diagnostic';
 import { escapeHtml } from '@sarvinbox/core/html-escape';
 import { hostForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
+import { AccountsToAddBanner } from './components/AccountsToAddBanner';
 import { AIStatusBanner } from './components/AIStatusBanner';
-import { AntivirusSetupModal } from './components/antivirus/AntivirusSetupModal';
 import { UnscannedAttachmentWarning } from './components/antivirus/UnscannedAttachmentWarning';
 import { AppSidebar, AppSection } from './components/AppSidebar';
 import { AssistantSourcePane } from './components/assistant/AssistantSourcePane';
@@ -20,11 +20,12 @@ import { ComposeEmail } from './components/ComposeEmail';
 import { ConnectionDialog } from './components/ConnectionDialog';
 import { ConnectionSecurityBanner } from './components/ConnectionSecurityBanner';
 import { Contacts } from './components/Contacts';
+import { CornerNotices } from './components/CornerNotices';
 import { CrashReportConsentDialog } from './components/CrashReportConsentDialog';
 import { DefaultAppsStartupPrompt } from './components/DefaultAppsStartupPrompt';
+import { DiskFullBanner } from './components/DiskFullBanner';
 import { EmailList } from './components/email-list';
 import { ExtensionManager } from './components/ExtensionManager';
-import { ExtensionNotification } from './components/ExtensionNotification';
 import { MailDetailWithPanels } from './components/extensions/MailDetailWithPanels';
 import { useExtensionOpenMessage } from './components/extensions/useExtensionOpenMessage';
 import { ExternalOpenIntents, type ExternalComposeSeed } from './components/ExternalOpenIntents';
@@ -44,38 +45,49 @@ import { OutboxTab } from './components/settings/OutboxTab';
 import { ShortcutsHelpModal } from './components/ShortcutsHelpModal';
 import { Sidebar } from './components/Sidebar';
 import { SmtpSetup } from './components/SmtpSetup';
+import { SplitView } from './components/SplitView';
 import { SyncTroubleBanner } from './components/SyncTroubleBanner';
-import { UndoDeleteToast } from './components/UndoDeleteToast';
-import { UndoSendToast } from './components/UndoSendToast';
+import { UnsentDraftRestore } from './components/UnsentDraftRestore';
 import { UpdateDialog } from './components/UpdateDialog';
 import { UpdateReadyBanner } from './components/UpdateReadyBanner';
 import { useActiveSection } from './hooks/useActiveSection';
 import { useAppVersion } from './hooks/useAppVersion';
 import { useAssistantShortcutGate } from './hooks/useAssistantShortcutGate';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { useMenuCommands } from './hooks/useMenuCommands';
 import { useNotificationBridge } from './hooks/useNotificationBridge';
-import { AI_ASSIST_CHANGED_EVENT, loadAgentSettings, pushAgentSettingsToBackend, pushCategoryLabelSetting } from './services/agent-settings';
+import { confirmDiscardText, holdsUnsavedText } from './hooks/useUnsavedText';
+import { AI_ASSIST_CHANGED_EVENT, loadAgentSettings, pushAgentSettingsNotReady, pushAgentSettingsToBackend, pushCategoryLabelSetting } from './services/agent-settings';
 import { makeAICompletion, hydrateAiSecrets, syncAIProviderToMain, pruneOrphanedOAuthProvidersAtStartup } from './services/ai-service';
+import { syncAIStateToMain } from './services/ai-state-sync';
+import { createConnectionCheck } from './services/connection-check';
 import { installEnrichmentBatchListener } from './services/contact-enrichment-service';
 import { removeFirstSplitJob, startFirstSplitJob } from './services/first-split/job';
 import { suspendOnboardingAI } from './services/onboarding-ai-choice';
 import { isOnboardingPending } from './services/onboarding-progress';
-import { ensureSarvAiProvider } from './services/sarv-ai-auto-register';
-import { requestConfirm } from './store/confirm-service';
 import { useEmailStore } from './store/email-store';
 import { migrateCredentialsToVault, canonicalizeAccountIds, isSignInRefused } from './store/helpers';
+import { settingsOnScreen } from './store/settings-on-screen';
 import { refreshVisibleViewForFolder } from './store/slices/sync-slice';
 import type { InboxAssistantSource } from './types/inbox-assistant';
 import type { LocalCalendarOpenEvent } from './types/local-calendar';
+import { labelsChangedIn } from './utils/account-labels';
+import { activeAccountEmail } from './utils/active-account-email';
 import { shouldShowOnboarding, shouldShowNoAccountEmptyState } from './utils/app-gates';
 import { openInboxAssistantDraft } from './utils/inbox-assistant-draft';
+import { openInboxCategory } from './utils/open-inbox-category';
+import { OPEN_MAIL_EVENT } from './utils/open-mail-screen';
+import { openStoredEmail } from './utils/open-stored-email';
 import { setImageTrustAccount } from './utils/remote-images';
+import { openConversationOf } from './utils/restored-conversation';
 
 // The extension AI bridge: prompts an extension built from mail go to the
 // provider here, and a provider's error can carry its response body, which can
 // quote that mail. Lines name the request and the failure's class, never text.
 const aiBridgeLog = createLogger('AIBridge');
 const connectionLog = createLogger('Connection');
+/** "Still connected?", asked of the account's own server after a wake, a network change, a focus and regularly. */
+const connectionCheck = createConnectionCheck({ store: useEmailStore, api: () => window.electronAPI });
 
 function App() {
   const attachmentActions = useAttachmentActions();
@@ -84,7 +96,7 @@ function App() {
 
   // Shallow slice-select so App only re-renders when one of these fields
   // changes, not on every unrelated store mutation.
-  const { connected, imapConfig, hasAccounts, needsReauth, smtpConfigured, activeAccountId, connect, loadFolders, loadLabels, checkConnection, checkingConnection, compose, closeCompose, handleDisconnection, viewMode, selectedEmailId, selectedVirtualFolder, restoreDraft, clearRestoreDraft } = useEmailStore(
+  const { connected, imapConfig, hasAccounts, accountKey, needsReauth, smtpConfigured, activeAccountId, connect, loadFolders, loadLabels, checkConnection, checkingConnection, compose, closeCompose, viewMode, selectedEmailId, selectedVirtualFolder, restoreDraft, clearRestoreDraft } = useEmailStore(
     useShallow((s) => ({
       connected: s.connected,
       imapConfig: s.imapConfig,
@@ -96,6 +108,7 @@ function App() {
       // connected" for the ~2s between hydrate and the auto-connect landing.
       // The registry length is the truth for whether the user has an account.
       hasAccounts: s.accounts.length > 0,
+      accountKey: s.accounts.map((account) => account.id).join(' '),
       needsReauth: s.needsReauth,
       smtpConfigured: s.smtpConfigured,
       activeAccountId: s.activeAccountId,
@@ -106,7 +119,6 @@ function App() {
       checkingConnection: s.checkingConnection,
       compose: s.compose,
       closeCompose: s.closeCompose,
-      handleDisconnection: s.handleDisconnection,
       viewMode: s.viewMode,
       selectedEmailId: s.selectedEmailId,
       selectedVirtualFolder: s.selectedVirtualFolder,
@@ -133,6 +145,9 @@ function App() {
   // no-account empty state deep-links to "accounts"). Cleared on any manual
   // section switch so the gear normally opens General.
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [settingsNavigationId, setSettingsNavigationId] = useState(0);
+  // One-shot: Settings → General links to the calendar's own preferences.
+  const [openCalendarPreferences, setOpenCalendarPreferences] = useState(false);
   // On-demand re-auth dialog, opened from the (non-blocking) ReauthBanner. An
   // auth rejection no longer takes over the whole app — the cached mailbox and
   // other accounts stay usable; this only opens when the user clicks Reconnect.
@@ -141,6 +156,9 @@ function App() {
   // the AI-inactive banner opens Providers, where the provider is configured).
   const [aiSettingsInitialTab, setAiSettingsInitialTab] = useState<string | undefined>(undefined);
   const [aiSettingsNavigationId, setAiSettingsNavigationId] = useState(0);
+  // Deep-link Security to a tab: "Set up antivirus" anywhere opens Security → Antivirus.
+  const [securityInitialTab, setSecurityInitialTab] = useState<string | undefined>(undefined);
+  const [securityNavigationId, setSecurityNavigationId] = useState(0);
   const [assistantAttachment, setAssistantAttachment] = useState<{ accountId: string; emailId: string; filename: string } | null>(null);
   const [assistantSource, setAssistantSource] = useState<InboxAssistantSource | null>(null);
   const [assistantReplyRequestId, setAssistantReplyRequestId] = useState<number | undefined>();
@@ -158,12 +176,11 @@ function App() {
   // shared add-account flow so every entry point (sidebar switcher, mailbox
   // empty state, in-tab button) lands on Settings → Accounts with the wizard open.
   const [openAddAccountOnMount, setOpenAddAccountOnMount] = useState(false);
-  // Debounces transient IMAP connection blips so the sidebar/status doesn't
-  // flicker connected↔reconnecting: a "down" state is applied only if it
-  // OUTLASTS this window; a reconnect within it cancels the pending flip and
-  // the UI stays "Connected". Especially important with multiple accounts,
-  // where a background account's brief drop shouldn't paint the whole UI red.
-  const connectionBlipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The account the wizard is for, when it is one the app lost (store/accounts-to-add.ts).
+  const [addAgainId, setAddAgainId] = useState<string | undefined>(undefined);
+  // The page that flow was started on: when its form closes, that page comes
+  // back. Any other way to a page forgets it.
+  const addAccountFromRef = useRef<AppSection | null>(null);
   // Focusable app root. When the window regains OS focus (fullscreen / external
   // monitor / a macOS hot-corner or Mission Control blur), Chromium doesn't
   // deliver keydown to the document until something in the page is focused — so
@@ -207,34 +224,39 @@ function App() {
     (document.querySelector('input[placeholder="Search emails..."]') as HTMLInputElement)?.focus();
   }, []);
 
-  // Unsaved-changes guard for the Settings / AI screens (which have an
-  // explicit "Save Changes" button). The screens report their dirty state here;
-  // a user-initiated section switch (sidebar, keyboard) while dirty prompts to
-  // discard before leaving, so edits aren't silently lost.
+  // Unsaved-changes guard. The Settings / AI screens (text typed there waits for
+  // "Save Changes") report their dirty state here; every form with text of its
+  // own, in whatever section, does it in hooks/useUnsavedText.ts. Every way
+  // out (sidebar, keyboard, a notification, a banner's button) goes through
+  // requestSection, which asks before leaving, so edits aren't silently lost.
   const settingsDirtyRef = useRef(false);
+  // Closing the window takes the text away as leaving Settings does: main asks the same question.
+  useEffect(() => {
+    window.electronAPI?.composeJournal?.onAskUnsavedText?.(() => settingsDirtyRef.current || holdsUnsavedText());
+  }, []);
 
   // Perform the actual section switch, clearing any deep-link tab hints.
   const doNavigate = useCallback((next: AppSection) => {
     setSettingsInitialTab(undefined);
     setAiSettingsInitialTab(undefined);
+    setSecurityInitialTab(undefined);
+    setOpenCalendarPreferences(false);
+    addAccountFromRef.current = null;
+    if (next === 'settings') setSettingsNavigationId((id) => id + 1);
+    if (next === 'security') setSecurityNavigationId((id) => id + 1);
     if (next === 'ai-settings') setAiSettingsNavigationId((id) => id + 1);
     setActiveSection(next);
   }, []);
 
-  // Guarded navigation: confirm discard when leaving a dirty settings screen.
+  // Guarded navigation: confirm discard when leaving a section with unsaved text.
   const requestSection = useCallback((next: AppSection, onNavigate?: () => void) => {
     const navigate = () => {
       doNavigate(next);
       onNavigate?.();
     };
     const leavingSettings = activeSection === 'settings' || activeSection === 'ai-settings';
-    if (leavingSettings && next !== activeSection && settingsDirtyRef.current) {
-      void requestConfirm({
-        title: 'Discard changes?',
-        message: 'Your changes have not been saved. Discard changes?',
-        confirmLabel: 'Discard',
-        cancelLabel: 'Cancel',
-      }).then((ok) => {
+    if (next !== activeSection && ((leavingSettings && settingsDirtyRef.current) || holdsUnsavedText())) {
+      void confirmDiscardText().then((ok) => {
         if (ok) {
           settingsDirtyRef.current = false;
           navigate();
@@ -258,39 +280,62 @@ function App() {
     return () => { unsubscribe?.(); window.removeEventListener('sarvinbox:calendar-open', onCalendarToast); };
   }, [requestSection]);
 
+  // A link to one Settings tab, from anywhere. Works while Settings is open too
+  // (settingsNavigationId), and asks first when the AI screen has unsaved text.
+  const openSettingsTab = useCallback((tab: string, onNavigate?: () => void) => {
+    requestSection('settings', () => { setSettingsInitialTab(tab); onNavigate?.(); });
+  }, [requestSection]);
+  const openAccountSettings = useCallback(() => openSettingsTab('accounts'), [openSettingsTab]);
+
   // Single entry to the add-account flow: go to Settings → Accounts and open the
   // wizard there, so every "Add account" affordance behaves identically.
-  const openAddAccountFlow = useCallback(() => {
-    setSettingsInitialTab('accounts');
-    setOpenAddAccountOnMount(true);
-    setActiveSection('settings');
-  }, []);
+  const openAddAccountFlow = useCallback((accountId?: string) => {
+    openSettingsTab('accounts', () => {
+      addAccountFromRef.current = activeSection === 'settings' ? null : activeSection;
+      setAddAgainId(accountId);
+      setOpenAddAccountOnMount(true);
+    });
+  }, [openSettingsTab, activeSection]);
+  const returnAfterAdd = useCallback(() => {
+    const from = addAccountFromRef.current;
+    if (from) requestSection(from);
+  }, [requestSection]);
 
   // The sidebar account switcher (rendered deep in the tree) triggers the flow
   // via this event since it has no direct access to app navigation.
   useEffect(() => {
-    const handler = () => openAddAccountFlow();
+    const handler = (e: Event) => openAddAccountFlow((e as CustomEvent<{ accountId?: string } | null>).detail?.accountId);
     document.addEventListener('sarvinbox:add-account', handler);
     return () => document.removeEventListener('sarvinbox:add-account', handler);
   }, [openAddAccountFlow]);
 
   // "Manage Inbox settings" from a section's 3-dot menu → Settings → Inbox tab.
   useEffect(() => {
-    const handler = (e: Event) => {
-      setSettingsInitialTab((e as CustomEvent).detail?.tab || 'inbox');
-      setActiveSection('settings');
-    };
+    const handler = (e: Event) => openSettingsTab((e as CustomEvent).detail?.tab || 'inbox');
     document.addEventListener('sarvinbox:open-settings', handler);
     return () => document.removeEventListener('sarvinbox:open-settings', handler);
-  }, []);
+  }, [openSettingsTab]);
+
+  // "Set up antivirus" (the unscanned-attachment warning, the scanner's own
+  // panel) → Security → Antivirus, the one place scanning is set up.
+  useEffect(() => window.electronAPI?.antivirus?.onOpenSetup?.(() => {
+    requestSection('security', () => setSecurityInitialTab('antivirus'));
+  }), [requestSection]);
 
   // Clicking a new-mail notification (from any section) → switch to the Mail
-  // view so the email the bridge just selected is actually shown.
+  // view, and only then open the email (utils/open-mail-screen.ts): unsaved text
+  // in Settings is asked about first, and "Cancel" opens nothing.
   useEffect(() => {
-    const handler = () => setActiveSection('mail');
-    document.addEventListener('sarvinbox:open-mail', handler);
-    return () => document.removeEventListener('sarvinbox:open-mail', handler);
-  }, []);
+    const handler = (e: Event) => {
+      e.preventDefault(); // what comes next is run from here
+      requestSection('mail', (e as CustomEvent).detail?.then);
+    };
+    document.addEventListener(OPEN_MAIL_EVENT, handler);
+    return () => document.removeEventListener(OPEN_MAIL_EVENT, handler);
+  }, [requestSection]);
+
+  // After the listener above, and after the reader's own effects: what it took is not here any more.
+  useEffect(() => openConversationOf(restoreDraft), [restoreDraft]);
 
   // The user CLICKED the "Sign in again" OS notification — an explicit request
   // to be taken to Settings → Accounts. Deliberately NOT wired to the failure
@@ -299,21 +344,23 @@ function App() {
   useEffect(() => {
     const api = window.electronAPI?.notifications;
     if (!api?.onReauthOpenSettings) return;
-    const off = api.onReauthOpenSettings(() => {
-      setSettingsInitialTab('accounts');
-      setActiveSection('settings');
-    });
+    const off = api.onReauthOpenSettings(openAccountSettings);
     return () => { try { off?.(); } catch { /* ignore */ } };
-  }, []);
+  }, [openAccountSettings]);
 
   const { setAssistantFocused, ...mailShortcuts } = useAssistantShortcutGate({ onboarding: showOnboarding, section: activeSection, source: assistantSource });
   useKeyboardShortcuts({ setActiveSection: requestSection, focusSearch, ...mailShortcuts });
+  useMenuCommands({
+    ready: !checkingConnection, blocked: showOnboarding,
+    openSettings: () => { if (activeSection !== 'settings') requestSection('settings'); },
+  });
   useNotificationBridge();
 
-  // Load user-defined labels once on mount (local DB — no connection needed).
+  // Load user-defined labels once there is an account (local DB — no connection
+  // needed): before the first one, main has no mailbox to read them from.
   useEffect(() => {
-    void loadLabels();
-  }, [loadLabels]);
+    if (hasAccounts) void loadLabels();
+  }, [loadLabels, hasAccounts]);
 
   useEffect(() => {
     const update = () => setAiAssistEnabled(loadAgentSettings().enabled);
@@ -333,15 +380,10 @@ function App() {
 
   useEffect(() => {
     if (!aiSecretsReady || checkingConnection || showOnboarding || onboardingPending) return;
-    if (!aiAssistEnabled) {
-      void window.electronAPI?.ai?.setProviderConfigured?.(false).catch(() => {});
-      return;
-    }
+    // AI Assist off keeps the provider (ai-state-sync.ts): what the user starts
+    // themselves, the Inbox Agent first of all, still needs it.
     let current = true;
-    void syncAIProviderToMain().then(() => {
-      if (current && !isOnboardingPending()) return ensureSarvAiProvider();
-      return undefined;
-    }).catch(() => {});
+    void syncAIStateToMain(aiAssistEnabled, () => current).catch(() => {});
     return () => { current = false; };
   }, [aiSecretsReady, checkingConnection, showOnboarding, onboardingPending, aiAssistEnabled]);
 
@@ -382,7 +424,9 @@ function App() {
   // what it receives to agent-config.json so it survives subsequent restarts.
   useEffect(() => {
     if (onboardingPending || showOnboarding) suspendOnboardingAI();
-    else pushAgentSettingsToBackend(checkingConnection ? { ...loadAgentSettings(), enabled: false } : loadAgentSettings());
+    // "Wait", never "off": main closes mail that arrives while AI Assist is off.
+    else if (checkingConnection) pushAgentSettingsNotReady();
+    else pushAgentSettingsToBackend(loadAgentSettings());
     pushCategoryLabelSetting();
   }, [checkingConnection, showOnboarding, onboardingPending]);
 
@@ -455,7 +499,8 @@ function App() {
       // A provider whose sign-in main still holds is kept: a Sarv sign-in made
       // only for AI has no mailbox.
       try {
-        const pruned = await pruneOrphanedOAuthProvidersAtStartup(useEmailStore.getState().accounts);
+        const { accounts, accountsToAdd } = useEmailStore.getState();
+        const pruned = await pruneOrphanedOAuthProvidersAtStartup([...accounts, ...(accountsToAdd ?? [])]);
         if (pruned > 0) void syncAIProviderToMain();
       } catch (e) {
         console.warn('[App] orphaned AI provider prune failed (continuing):', (e as Error)?.message ?? e);
@@ -468,17 +513,24 @@ function App() {
       if (isConnected) {
         console.log('[App] Main process is already connected, loading folders...');
         await loadFolders();
-      } else if (imapConfig) {
+        return;
+      }
+      // The account on screen, with its own settings. Read now, not as they were
+      // when the window opened: a window that lost its saved data has only just
+      // got its accounts back from main.
+      const startedFor = useEmailStore.getState().activeAccountId;
+      const ownSettings = settingsOnScreen(useEmailStore.getState());
+      if (ownSettings) {
         // No active connection, but we have saved credentials - try to connect
         try {
           console.log('[App] Auto-connecting with saved credentials...');
-          await connect(imapConfig);
+          await connect(ownSettings, { ...(startedFor ? { accountId: startedFor } : {}), automatic: true });
           console.log('[App] Auto-connect successful!');
         } catch (error) {
           // Downgraded from console.error: a failed initial auto-connect is
           // expected on flaky startup and self-heals via the reconnect ladder.
           // Keep it concise; genuine auth rejections are flagged below.
-          console.warn('[App] Auto-connect failed (reconnect will retry):', (error as Error)?.message ?? error);
+          connectionLog.warn(`auto-connect failed (will retry): ${failureCause(error)}`);
           // Only FORGET the saved login on a DEFINITIVE auth rejection
           // (wrong password / revoked or expired token). A transient
           // startup failure — network not ready, slow/zombie server, an
@@ -489,15 +541,12 @@ function App() {
           // Told by main's code (AUTH_REFUSED), never the error's words.
           const authRejected = isSignInRefused(error);
           // NEVER delete the saved credentials. On a genuine auth rejection
-          // flag for re-auth (shows the dialog, pre-fillable); on a transient
-          // failure just keep them and let the reconnect paths retry — the
-          // cached inbox stays visible, no blocking dialog.
-          if (authRejected) {
-            console.warn('[App] Server rejected credentials — flagging for re-authentication');
-            useEmailStore.setState({ needsReauth: true });
-          } else {
-            console.log('[App] Transient auto-connect failure — keeping credentials for retry');
-          }
+          // connect() has flagged the account for re-auth, if it is still the
+          // one on screen (the ReauthBanner asks); on a transient failure just
+          // keep them and let the connection check retry — the cached inbox
+          // stays visible, no blocking dialog.
+          connectionLog.info(authRejected ? 'the server refused the saved sign-in' : 'keeping the saved sign-in for the next try');
+          connectionCheck.startFailed(error, startedFor);
           // Connect failed, but the account's mail is already in the local DB —
           // load it so the cached mailbox renders behind the (non-blocking)
           // ReauthBanner. Without this an auth rejection left the list empty.
@@ -530,84 +579,56 @@ function App() {
 
     autoConnect();
 
-    // Debounce transient "down" transitions: hold the flip for a short window;
-    // if a reconnect lands first, cancel it so the UI never flickers. Sized to
-    // outlast a self-healing reconnect on a FLAPPING server (observed recoveries
-    // of a few seconds up to ~8s) — a genuine outage still surfaces once the
-    // window elapses, but the common "drop → reconnect a few seconds later" churn
-    // no longer strobes the sidebar between "Reconnecting…" and "Live".
-    const CONNECTION_BLIP_MS = 8000;
-    const clearPendingDown = () => {
-      if (connectionBlipTimerRef.current) {
-        clearTimeout(connectionBlipTimerRef.current);
-        connectionBlipTimerRef.current = null;
-      }
-    };
-    const scheduleDown = (apply: () => void) => {
-      clearPendingDown();
-      connectionBlipTimerRef.current = setTimeout(() => {
-        connectionBlipTimerRef.current = null;
-        apply();
-      }, CONNECTION_BLIP_MS);
-    };
-
-    // Listen for disconnection events from main process
-    const handleDisconnect = () => {
-      console.log('[App] Received disconnection event from main process');
-      scheduleDown(() => handleDisconnection());
-    };
-
-    // Set up disconnection listener if available
-    if (window.electronAPI?.imap?.onDisconnected) {
-      window.electronAPI.imap.onDisconnected(handleDisconnect);
-    }
-
-    // Positive recovery signal: main's reconnect ladder self-heals
-    // without renderer involvement — flip the sidebar back to connected.
-    // Cancels any pending "down" flip so a quick blip never surfaces.
-    if (window.electronAPI?.imap?.onReconnected) {
-      window.electronAPI.imap.onReconnected(() => {
-        console.log('[App] Received reconnection event from main process');
-        clearPendingDown();
-        useEmailStore.getState().handleReconnection?.();
-      });
-    }
-
-    // In-progress retry signal: the ladder is between attempts. Only surface a
-    // distinct "reconnecting" state if the retry OUTLASTS the blip window —
-    // fast self-heals stay silent (no flicker).
-    if (window.electronAPI?.imap?.onReconnecting) {
-      window.electronAPI.imap.onReconnecting(() => {
-        console.log('[App] Received reconnecting event from main process');
-        scheduleDown(() => useEmailStore.getState().setConnectionStatus?.('reconnecting'));
-      });
-    }
-
+    // What main says about the connection of the account on screen. When and how
+    // a drop is shown is decided there (services/connection-check): a blip is
+    // not, and a refusal is said at once.
+    window.electronAPI?.imap?.onDisconnected?.(() => {
+      connectionLog.info('main reported a dropped connection');
+      connectionCheck.dropped(false);
+    });
+    window.electronAPI?.imap?.onReconnecting?.(() => {
+      connectionLog.info('main is reconnecting');
+      connectionCheck.dropped(true);
+    });
+    window.electronAPI?.imap?.onReconnected?.(() => {
+      connectionLog.info('main reconnected');
+      connectionCheck.recovered();
+    });
     // Terminal auth failure: the server rejected the password/token. Flag
     // for re-auth (which surfaces the sign-in dialog) but DO NOT delete the
     // saved credentials — keeping them means a transient blip mis-tagged as
     // auth can't wipe the account, and the dialog can pre-fill. The user
     // overwrites them by submitting a new password.
-    if (window.electronAPI?.imap?.onAuthError) {
-      window.electronAPI.imap.onAuthError(() => {
-        console.warn('[App] IMAP auth failed — flagging for re-authentication');
-        useEmailStore.getState().handleDisconnection?.();
-        useEmailStore.setState({ needsReauth: true });
-      });
-    }
+    window.electronAPI?.imap?.onAuthError?.(() => {
+      connectionLog.warn('IMAP sign-in refused — flagging for re-authentication');
+      connectionCheck.refused({ needsReauth: true });
+    });
     // The server stopped encrypting a STARTTLS account mid-session (CASA M-5),
     // or now presents a certificate the account does not trust (CASA 4.1.2):
     // reconnects stopped. Show what to change — NOT the re-auth prompt, the
     // password was never sent or rejected.
-    if (window.electronAPI?.imap?.onSecurityError) {
-      window.electronAPI.imap.onSecurityError((message, code) => {
-        connectionLog.warn(code === 'CERTIFICATE_UNTRUSTED'
-          ? 'IMAP server presented a certificate the account does not trust'
-          : 'IMAP server would not encrypt a STARTTLS account');
-        useEmailStore.getState().handleDisconnection?.();
-        useEmailStore.setState({ connectionSecurityIssue: message, connectionSecurityCode: code ?? 'STARTTLS_UNAVAILABLE' });
-      });
-    }
+    window.electronAPI?.imap?.onSecurityError?.((message, code) => {
+      connectionLog.warn(code === 'CERTIFICATE_UNTRUSTED'
+        ? 'IMAP server presented a certificate the account does not trust'
+        : 'IMAP server would not encrypt a STARTTLS account');
+      connectionCheck.refused({ connectionSecurityIssue: message, connectionSecurityCode: code ?? 'STARTTLS_UNAVAILABLE' });
+    });
+
+    // An account NOT on screen was refused by its server, or is back: mark or
+    // unmark it (switcher, Settings → Accounts, BackgroundSecurityBanner).
+    const stopHearingRefusals = window.electronAPI?.accounts?.onConnectionRefused?.(({ accountId, code }) => {
+      useEmailStore.getState().noteBackgroundRefusal(accountId, code);
+    });
+    // Main got through to an account's outgoing server by itself, for mail that waited there.
+    const stopHearingSending = window.electronAPI?.smtp?.onConnected?.(({ accountId }) => {
+      useEmailStore.getState().noteSendingConnected(accountId);
+    });
+    const stopHearingLabels = window.electronAPI?.labels?.onChanged?.(({ accountId }) => labelsChangedIn(accountId));
+    // A text stored by any download, for the rows that show its message.
+    const stopHearingBodies = window.electronAPI?.emails?.onBodyFetched?.((email) => {
+      useEmailStore.getState().noteStoredBody(email);
+    });
+    const stopHearingSignIns = window.electronAPI?.notifications?.onReauthResolved?.((session) => connectionCheck.signedInAgain(session));
 
     // The background first-email split: main's scheduler nominates threads
     // (per account); the job re-checks and splits the ones that qualify.
@@ -616,12 +637,10 @@ function App() {
     // scheduler — runs LLM calls serially in the renderer.
     installEnrichmentBatchListener();
     // Provider restore is handled by the hydrated, onboarding-aware effect
-    // above. The user's profile can be pushed independently of AI activation.
-    try {
-      const raw = localStorage.getItem('sarvinbox-settings');
-      const userEmail = raw ? JSON.parse(raw).profileEmail : '';
-      if (userEmail) void window.electronAPI?.agent?.setConfig({ userEmail } as any).catch(() => {});
-    } catch { /* unreadable profile does not interrupt setup */ }
+    // above. The address of the account on screen can be pushed independently of AI
+    // activation.
+    const userEmail = activeAccountEmail(useEmailStore.getState());
+    if (userEmail) void window.electronAPI?.agent?.setConfig({ userEmail } as any).catch(() => {});
 
     // Set up AI bridge listener for extension backend
     // When extensions in main process need AI, they send requests here
@@ -662,6 +681,11 @@ function App() {
         window.electronAPI.imap.removeReconnectingListener();
       }
       window.electronAPI?.imap?.removeSecurityErrorListener?.();
+      stopHearingRefusals?.();
+      stopHearingSending?.();
+      stopHearingLabels?.();
+      stopHearingBodies?.();
+      stopHearingSignIns?.();
       if (window.electronAPI?.imap?.removeAuthErrorListener) {
         window.electronAPI.imap.removeAuthErrorListener();
       }
@@ -672,192 +696,9 @@ function App() {
     };
   }, []); // Run only once on mount
 
-  // Check connection and sync on window focus / visibility change / Cmd+R.
-  //
-  // Reconnect-attempt gating policy:
-  //   1. navigator.onLine === false           → skip + queue a pending
-  //      check that fires when the OS sends an "online" event.
-  //   2. Online but just transitioned (focus / visibility / online)
-  //      → wait NETWORK_SETTLE_MS so DNS has time to come up. We've
-  //      seen ENOTFOUND on oauth2.googleapis.com when reconnects
-  //      fire immediately after a Wi-Fi reattach or wake-from-sleep
-  //      — the OS reports onLine=true before resolver is ready, and
-  //      the backend then burns through its 5-attempt reconnect cap.
-  //   3. After settle, do a lightweight reachability probe before
-  //      poking the backend. If the probe fails we re-queue and try
-  //      again on the next online/focus event.
-  useEffect(() => {
-    let lastCheckTime = 0;
-    let pendingCheck: ReturnType<typeof setTimeout> | null = null;
-    let pendingWhenOnline = false;
-    const MIN_CHECK_INTERVAL = 30_000; // Debounce: at most once per 30s
-    const NETWORK_SETTLE_MS = 2000;    // Let DNS / route table settle
-
-    const probeNetwork = async (): Promise<boolean> => {
-      // Cheap reachability probe — no-cors HEAD against a 204 endpoint.
-      // Aborts at 3s. Used to verify DNS+route actually works before
-      // we ask the backend to reconnect.
-      try {
-        const ctrl = new AbortController();
-        const tmo = setTimeout(() => ctrl.abort(), 3000);
-        await fetch('https://www.google.com/generate_204', {
-          method: 'HEAD',
-          mode: 'no-cors',
-          cache: 'no-store',
-          signal: ctrl.signal,
-        });
-        clearTimeout(tmo);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
-    const runCheck = async (reason: string) => {
-      const state = useEmailStore.getState();
-      if (!state.imapConfig) return;
-
-      // WEAK triggers (alt-tab / tab-visible): if the connection is already live
-      // — connected AND IDLE running — it is proven alive, so don't fire a NOOP
-      // liveness probe + sync on every focus. The probe shares (and briefly
-      // breaks) the IDLE socket, and a busy-socket false-positive forces a
-      // needless reconnect — a real driver of reconnect flapping. STRONG triggers
-      // (network online / OS resume / screen unlock) can invalidate a socket that
-      // still "looks" live, so they always run the check.
-      const isWeakTrigger = reason === 'focus' || reason === 'visibility';
-      if (isWeakTrigger && state.connected && state.idleActive) {
-        return;
-      }
-
-      // Hard gate: OS says we're offline. Mark pending; the 'online'
-      // listener fires this check when network comes back.
-      if (!navigator.onLine) {
-        console.log(`[App] ${reason} — but navigator.onLine=false, deferring until network returns`);
-        pendingWhenOnline = true;
-        state.handleDisconnection?.();
-        return;
-      }
-
-      // Soft gate: probe before pulling the trigger. Catches the
-      // "onLine flipped to true but DNS still cold" window.
-      const reachable = await probeNetwork();
-      if (!reachable) {
-        console.log(`[App] ${reason} — reachability probe failed, deferring`);
-        pendingWhenOnline = true;
-        return;
-      }
-
-      lastCheckTime = Date.now();
-      pendingWhenOnline = false;
-      // Reset backend reconnect counter so we don't immediately hit
-      // "Max reconnect attempts reached" from earlier failed attempts
-      // that piled up while the network was down.
-      try {
-        await window.electronAPI?.imap?.resetAndReconnect?.();
-      } catch {
-        // resetAndReconnect itself does a sync — if it fails, fall
-        // through to ensureConnectionAndSync which has its own retry
-        // path. Either way we tried.
-      }
-      state.ensureConnectionAndSync();
-    };
-
-    const scheduleCheck = (reason: string) => {
-      const now = Date.now();
-      if (now - lastCheckTime < MIN_CHECK_INTERVAL && !pendingWhenOnline) {
-        return; // debounced
-      }
-      if (pendingCheck) clearTimeout(pendingCheck);
-      pendingCheck = setTimeout(() => {
-        pendingCheck = null;
-        void runCheck(reason);
-      }, NETWORK_SETTLE_MS);
-    };
-
-    const handleFocus = () => {
-      console.log('[App] Window focused — checking connection');
-      scheduleCheck('focus');
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        console.log('[App] Tab became visible — checking connection');
-        scheduleCheck('visibility');
-      }
-    };
-
-    const handleOnline = () => {
-      console.log('[App] Network online — re-running connection check');
-      // Force the next runCheck through regardless of debounce —
-      // a network transition is exactly what we've been waiting for.
-      lastCheckTime = 0;
-      scheduleCheck('online');
-    };
-
-    const handleOffline = () => {
-      console.log('[App] Network offline — marking disconnected, pausing checks');
-      pendingWhenOnline = true;
-      if (pendingCheck) {
-        clearTimeout(pendingCheck);
-        pendingCheck = null;
-      }
-      useEmailStore.getState().handleDisconnection?.();
-    };
-
-    // Cmd/Ctrl+R to refresh (check connection + sync)
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'r') {
-        e.preventDefault();
-        console.log('[App] Manual refresh (Cmd+R) — checking connection');
-        lastCheckTime = 0; // bypass debounce for manual refresh
-        scheduleCheck('manual-refresh');
-      }
-    };
-
-    // Electron powerMonitor → system events from the main process.
-    // Catches laptop sleep/wake before any window/focus event fires.
-    const handleSuspend = () => {
-      console.log('[App] System suspending — pausing reconnect attempts');
-      pendingWhenOnline = true;
-      if (pendingCheck) {
-        clearTimeout(pendingCheck);
-        pendingCheck = null;
-      }
-      useEmailStore.getState().handleDisconnection?.();
-    };
-
-    const handleResume = () => {
-      console.log('[App] System resumed — scheduling network-gated reconnect');
-      // Force through debounce; network just came back.
-      lastCheckTime = 0;
-      scheduleCheck('resume');
-    };
-
-    const handleUnlock = () => {
-      console.log('[App] Screen unlocked — scheduling network-gated reconnect');
-      lastCheckTime = 0;
-      scheduleCheck('unlock');
-    };
-
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleVisibility);
-    document.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    window.electronAPI?.system?.onSuspend?.(handleSuspend);
-    window.electronAPI?.system?.onResume?.(handleResume);
-    window.electronAPI?.system?.onUnlock?.(handleUnlock);
-
-    return () => {
-      if (pendingCheck) clearTimeout(pendingCheck);
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      document.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-      window.electronAPI?.system?.removeAllListeners?.();
-    };
-  }, []);
+  // Is the account on screen still connected? Asked after a wake, a network
+  // change, a focus, on Cmd/Ctrl+R and regularly (services/connection-check).
+  useEffect(() => connectionCheck.start(), []);
 
   // Render content based on active section
   const renderContent = () => {
@@ -910,38 +751,45 @@ function App() {
           return (
             <>
               <Sidebar />
-              <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-                <div className="flex flex-1 min-w-0 overflow-hidden">
-                  {listPane}
-                  <MailDetailWithPanels />
-                </div>
-              </div>
+              <SplitView list={listPane} reader={<MailDetailWithPanels />} />
             </>
           );
         }
       case 'contacts':
+        // Without an account there is no address book to read, and that is no failure.
+        if (!hasAccounts) return checkingConnection ? null : <NoAccountEmptyState purpose="Contacts come from your mail. Add a mailbox to see them." />;
         return <Contacts
           onSearchMail={(query: string) => {
-            useEmailStore.getState().search(query);
+            // An open mail would cover the results (no split view).
+            useEmailStore.setState({ selectedEmailId: null, highlightedEmailId: null });
+            void useEmailStore.getState().search(query);
             setActiveSection('mail');
           }}
         />;
       case 'settings':
-        return <Settings initialTab={settingsInitialTab as any} openAddAccount={openAddAccountOnMount} onAddAccountConsumed={() => setOpenAddAccountOnMount(false)} onDirtyChange={(d) => { settingsDirtyRef.current = d; }} />;
+        return <Settings
+          initialTab={settingsInitialTab as any}
+          tabRequestId={settingsNavigationId}
+          openAddAccount={openAddAccountOnMount}
+          addAgainId={addAgainId}
+          onAddAccountConsumed={() => setOpenAddAccountOnMount(false)}
+          onAccountAdded={returnAfterAdd}
+          onAddAccountCancelled={returnAfterAdd}
+          onDirtyChange={(d) => { settingsDirtyRef.current = d; }}
+          onOpenCalendarPreferences={() => requestSection('calendar', () => setOpenCalendarPreferences(true))}
+        />;
       case 'security':
-        return <Security />;
+        return <Security initialTab={securityInitialTab as any} tabRequestId={securityNavigationId} />;
       case 'ai-settings':
         return <AISettings
           initialTab={aiSettingsInitialTab as any}
           tabRequestId={aiSettingsNavigationId}
           onDirtyChange={(d) => { settingsDirtyRef.current = d; }}
-          onNavigateToEmail={(emailId: string) => {
-            requestSection('mail', () => { void useEmailStore.getState().selectEmail(emailId); });
-          }}
+          onNavigateToEmail={(emailId: string) => { void openStoredEmail(emailId, (open) => requestSection('mail', open)); }}
           onNavigateToContacts={() => requestSection('contacts')}
           onNavigateToCategory={(category) => requestSection('mail', () => {
             useEmailStore.setState({ selectedEmailId: null, highlightedEmailId: null });
-            void useEmailStore.getState().loadAICategoryEmails(category);
+            void openInboxCategory(category);
           })}
         />;
       case 'assistant':
@@ -949,7 +797,8 @@ function App() {
       case 'extensions':
         return <ExtensionManager />;
       case 'calendar':
-        return <Calendar initialEvent={calendarEvent} onEventOpened={event => setCalendarEvent(current => current === event ? null : current)} />;
+        return <Calendar initialEvent={calendarEvent} onEventOpened={event => setCalendarEvent(current => current === event ? null : current)}
+          openPreferences={openCalendarPreferences} onPreferencesOpened={() => setOpenCalendarPreferences(false)} />;
       case 'teams':
       case 'chat':
       case 'meet':
@@ -1013,35 +862,38 @@ function App() {
         {/* A password typed this session that the vault refused to save: it
             works until the app quits, then is asked for again. */}
         <PasswordNotSavedBanner />
+        {/* Accounts the app lost with its saved data: they can be added again. */}
+        <AccountsToAddBanner />
         {/* AI inactive banner — "Fix" jumps to AI provider settings, where a
             passing Test reactivates AI. */}
         <AIStatusBanner onFix={() => requestSection('ai-settings', () => setAiSettingsInitialTab('providers'))} />
         {/* Non-blocking account re-auth prompt (replaces the old full-screen gate). */}
         <ReauthBanner
           onReconnect={() => setShowReauth(true)}
-          onFix={() => { setSettingsInitialTab('accounts'); setActiveSection('settings'); }}
+          onFix={openAccountSettings}
         />
         {/* The server would not encrypt a STARTTLS account (CASA M-5): the
             remedy is the account's connection security, not a password. */}
         <ConnectionSecurityBanner
-          onFix={() => { setSettingsInitialTab('accounts'); setActiveSection('settings'); }}
+          onFix={openAccountSettings}
         />
         {/* The same for an account NOT on screen, from its background sync:
             otherwise it just stops receiving mail with nothing saying why. */}
         <BackgroundSecurityBanner
-          onFix={() => { setSettingsInitialTab('accounts'); setActiveSection('settings'); }}
+          onFix={openAccountSettings}
         />
         {/* An OAuth session that could not be refreshed. Separate from the
             password banner above: the remedy is the provider's sign-in, not a
             password prompt. Shown regardless of whether the OS notification
             was ever seen. */}
         <OAuthSessionBanner
-          onFix={() => { setSettingsInitialTab('accounts'); setActiveSection('settings'); }}
+          onFix={openAccountSettings}
         />
         {/* Socket up but mail sync failing — tells the user instead of showing a
             reassuring green "Live" while nothing arrives. Hidden when re-auth is
             needed (that banner takes over). */}
         <SyncTroubleBanner />
+        <DiskFullBanner />
         {/* A downloaded update waiting for the next quit — restart now or be
             reminded later. Hidden while the update dialog is asking the same. */}
         <UpdateReadyBanner />
@@ -1050,9 +902,11 @@ function App() {
           onOpenInbox={() => requestSection('mail')}
           onOpenAssistant={() => requestSection('assistant')}
           onFocusChange={setAssistantFocused}
-          renderAssistant={({ compact, visible, onStateChange }) => <InboxAssistant
+          renderAssistant={({ compact, visible, reveal, onStateChange }) => <InboxAssistant
             compact={compact}
             visible={visible}
+            reveal={reveal}
+            accountKey={accountKey}
             onStateChange={onStateChange}
             defaultDraftAccountId={activeAccountId ?? undefined}
             onMailChanged={() => {
@@ -1080,7 +934,7 @@ function App() {
               the user can add/configure there. "Add account" deep-links to
               Settings → Accounts rather than opening a popup. */}
           {shouldShowNoAccountEmptyState({ checkingConnection, onboardingComplete, hasAccounts, needsReauth, activeSection, onboardingInProgress })
-            ? <NoAccountEmptyState onAddAccount={openAddAccountFlow} />
+            ? <NoAccountEmptyState />
             : renderContent()}
         </AssistantWorkspace>
       </div>
@@ -1091,6 +945,7 @@ function App() {
           mode={compose.mode}
           replyToEmail={compose.replyToEmail}
           draftBody={compose.draftBody}
+          openedItself={compose.openedItself}
           draft={compose.draft ?? (restoreDraft?.isInline === false ? restoreDraft : undefined)}
           onClose={() => { clearRestoreDraft(); closeCompose(); }}
         />
@@ -1111,7 +966,6 @@ function App() {
           onClose={() => setAssistantAttachment(null)}
         />
       )}
-      <AntivirusSetupModal />
       <UnscannedAttachmentWarning />
       {/* Auto-update prompt. Self-hiding: renders nothing unless the main
           process says there is something to show. */}
@@ -1128,19 +982,15 @@ function App() {
 
 
 
-      {/* Undo Delete Toast — top-level so it's visible in all views */}
-      <UndoDeleteToast />
-
-      {/* Undo Send Toast — 5-second delay before actually sending */}
-      <UndoSendToast />
+      {/* The lower corners, in every view: Undo of a send and of a delete, what became
+          of a message, and cards extensions asked to show (`ui:notify`). */}
+      <CornerNotices />
 
       {/* In-app notification toasts — fallback when native OS toasts can't show
           (dev build / no notification daemon). */}
       <InAppNotification />
 
-      {/* Cards extensions asked to show (the `ui:notify` permission) — bottom
-          right, so they never collide with the mail toasts above. */}
-      <ExtensionNotification />
+      <UnsentDraftRestore />
     </div>
   );
 }

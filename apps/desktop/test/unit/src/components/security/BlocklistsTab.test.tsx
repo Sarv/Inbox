@@ -59,6 +59,7 @@ const LOCAL = "Ask the lists through this computer's DNS";
 const SARV = 'Ask the Sarv reputation service';
 const ADDRESS = 'Sarv reputation service address';
 const REPORTS = 'Share my Report spam and Not spam verdicts';
+const RESOLVERS = 'Resolver addresses for blocklist queries';
 const AGE = 'Check how recently sender and link domains were registered';
 
 beforeEach(() => {
@@ -100,6 +101,34 @@ describe('what the tab shows', () => {
     await open();
     expect(control(MASTER).checked).toBe(false);
     expect(control(AGE).checked).toBe(false);
+  });
+
+  // Regression: with the switch off the lists stayed ticked and live, as if they were asked.
+  // The ticks are kept: they are the user's choice for when it is on again.
+  it('dims what the switch governs while it is off, and keeps the ticks', async () => {
+    localStorage.setItem(KEY, JSON.stringify({ reputation: { enabled: false, zones: CATALOGUE, chosen: true } }));
+    await open();
+    const zone = control(`Query ${BLOCKLISTS[0]!.zone}`);
+    for (const governed of [zone, control(LOCAL), control(LINKS), control(RESOLVERS)]) {
+      expect(governed.disabled).toBe(true);
+      expect(governed.closest('.opacity-50')).not.toBeNull();
+    }
+    expect(zone.checked).toBe(true);
+    // Not a blocklist: the switch says nothing about it.
+    expect(control(AGE).disabled).toBe(false);
+    expect(mounted!.container.textContent).toContain('What you ticked is kept.');
+
+    fire(control(MASTER), 'click');
+    expect(zone.disabled).toBe(false);
+    expect(zone.closest('.opacity-50')).toBeNull();
+    expect(mounted!.container.textContent).not.toContain('What you ticked is kept.');
+  });
+
+  // Regression: "Leave empty to use this…": the field was as narrow as its own content,
+  // because the tooltip around it is an inline box.
+  it('gives the resolver field the width of its card', async () => {
+    await open();
+    expect(control(RESOLVERS).parentElement!.className).toBe('block');
   });
 
   it('shows a configured Sarv service as the provider, with its address and report opt-in, and no DNS lists', async () => {

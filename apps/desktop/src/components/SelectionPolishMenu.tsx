@@ -1,10 +1,10 @@
 import { Sparkles } from 'lucide-react';
 import type { RefObject } from 'react';
 
-import { MENU_WIDTH, type MenuPlacement } from '../utils/menu-placement';
+import type { MenuPlacement } from '../utils/menu-placement';
 
 /** The menu's width, matching its `w-56` — what placement keeps on-screen. */
-export const SELECTION_MENU_WIDTH = MENU_WIDTH;
+export const SELECTION_MENU_WIDTH = 224;
 
 interface SelectionPolishMenuProps {
   menuRef: RefObject<HTMLDivElement | null>;

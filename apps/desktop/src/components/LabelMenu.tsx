@@ -1,16 +1,17 @@
-import type { Label } from '@sarvinbox/core';
+import { tagsOfLabel } from '@sarvinbox/core/label-folders';
 import { Tag as TagIcon, Check, Plus, Search } from 'lucide-react';
-import { useState, useRef, useEffect, useLayoutEffect } from 'react';
-import { createPortal } from 'react-dom';
+import { useState, useEffect } from 'react';
 
 import { useEmailStore } from '../store/email-store';
+import { accountLabels, useLabelsOf } from '../utils/account-labels';
 import { buildLabelTree, flattenLabelTree } from '../utils/label-tree';
 
+import { AnchoredMenu } from './AnchoredMenu';
 import { NewLabelDialog } from './NewLabelDialog';
 import { Tooltip } from './Tooltip';
 
 interface LabelMenuProps {
-  /** Label names currently applied (checked). */
+  /** What the mail is tagged with, labels among it: those are checked. */
   applied: Set<string>;
   onToggle: (name: string, on: boolean) => void;
   buttonClassName?: string;
@@ -25,42 +26,41 @@ interface LabelMenuProps {
   accountId?: string;
 }
 
-const MENU_WIDTH = 264;
-
 /**
  * Icon button + popover checklist of the user's labels. Reused by the email
  * detail toolbar and the bulk-action bar. Multi-select: clicking a row toggles
  * that label and leaves the popover open so several can be applied in one go.
- * The popover renders in a portal with viewport-clamped fixed positioning so it
- * never opens off-screen when the trigger sits near an edge.
  */
 export function LabelMenu({ applied, onToggle, buttonClassName, accountId, label, showIcon = true }: LabelMenuProps) {
-  const storeLabels = useEmailStore((s) => s.labels);
   const activeAccountId = useEmailStore((s) => s.activeAccountId);
   // When the target message belongs to a non-active account (unified view), show
-  // THAT account's labels — loaded on demand — instead of the active account's.
+  // THAT account's labels, read again when the menu opens, instead of the active account's.
   const isForeign = !!accountId && accountId !== activeAccountId;
-  const [foreignLabels, setForeignLabels] = useState<Label[]>([]);
-  const labels = isForeign ? foreignLabels : storeLabels;
+  const labels = useLabelsOf(accountId);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [showCreate, setShowCreate] = useState(false);
-  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
   // Staged selection: checkboxes edit `pending`, and Apply commits the diff
   // against `applied` in one go — so several labels can be (un)checked first.
   const [pending, setPending] = useState<Set<string>>(new Set());
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
 
-  const openMenu = () => { setPending(new Set(applied)); setOpen(true); };
+  // The mail's tags when the menu opened: what differs from them on Apply was
+  // clicked here. `applied` moves on meanwhile (the mail is read on the phone, AI
+  // sorts it, it is archived elsewhere), and such a change is not the user's to undo.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const openMenu = () => {
+    // Mail in a label's folder on the server has the folder's path, not always the label's name.
+    const names = labels.filter((item) => tagsOfLabel(item).some((tag) => applied.has(tag))).map((item) => item.name);
+    const now = new Set([...applied, ...names]);
+    setOpened(now);
+    setPending(now);
+    setOpen(true);
+  };
 
   const applyChanges = () => {
-    const names = new Set<string>([...labels.map((l) => l.name), ...applied, ...pending]);
-    names.forEach((name) => {
-      const was = applied.has(name);
-      const now = pending.has(name);
-      if (was !== now) onToggle(name, now);
-    });
+    for (const name of new Set([...opened, ...pending])) {
+      if (pending.has(name) !== opened.has(name)) onToggle(name, pending.has(name));
+    }
     setOpen(false);
   };
 
@@ -71,32 +71,11 @@ export function LabelMenu({ applied, onToggle, buttonClassName, accountId, label
       return next;
     });
 
-  // Close on outside click — the button and the portal menu both count as inside.
-  useEffect(() => {
-    if (!open) return;
-    const onDoc = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (btnRef.current?.contains(t) || menuRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [open]);
-
   // Clear the filter whenever the menu closes.
   useEffect(() => { if (!open) setQuery(''); }, [open]);
 
-  // Load the foreign account's labels on demand when the picker opens for a
-  // message from a non-active account (unified view).
-  const loadForeignLabels = () => {
-    if (!isForeign || !accountId) return;
-    window.electronAPI.labels.list(accountId).then((res) => {
-      if (res?.success && res.data) setForeignLabels(res.data as Label[]);
-    }).catch(() => { /* best effort */ });
-  };
   useEffect(() => {
-    if (open && isForeign) loadForeignLabels();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (open && isForeign) void accountLabels.reload(accountId);
   }, [open, isForeign, accountId]);
 
   // Indented rows (parents before children) so nested labels read as a tree.
@@ -104,44 +83,25 @@ export function LabelMenu({ applied, onToggle, buttonClassName, accountId, label
   const q = query.trim().toLowerCase();
   const filtered = q ? rows.filter(({ node }) => node.path.toLowerCase().includes(q)) : rows;
 
-  // Position the portal menu below the trigger, clamped/flipped to the viewport
-  // — fixes the menu opening off-screen when the trigger sits near an edge.
-  useLayoutEffect(() => {
-    if (!open || !btnRef.current || !menuRef.current) return;
-    const b = btnRef.current.getBoundingClientRect();
-    const m = menuRef.current.getBoundingClientRect();
-    const pad = 8;
-    let left = Math.min(b.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - pad);
-    left = Math.max(pad, left);
-    let top = b.bottom + 4;
-    if (top + m.height > window.innerHeight - pad) {
-      top = Math.max(pad, b.top - m.height - 4);
-    }
-    setCoords({ top, left });
-  }, [open, filtered.length, query]);
-
   return (
     // inline-flex (not a plain block div) so the icon lines up with the other
     // Tooltip-wrapped toolbar buttons.
     <div className="inline-flex items-center">
-      <Tooltip content="Label" delayMs={40}>
+      <Tooltip content="Label" delayMs={40} hidden={open}>
         <button
-          ref={btnRef}
           onClick={() => (open ? setOpen(false) : openMenu())}
           className={buttonClassName ?? 'p-2 rounded-md hover:bg-muted/50 text-muted-foreground hover:text-foreground transition-colors'}
           aria-label="Label"
+          aria-expanded={open}
         >
           {showIcon && <TagIcon className="h-4 w-4" />}
           {label && <span>{label}</span>}
         </button>
       </Tooltip>
 
-      {open && createPortal(
-        <div
-          ref={menuRef}
-          className="fixed z-[100] rounded-md border border-border bg-background shadow-lg overflow-hidden"
-          style={{ top: coords?.top ?? -9999, left: coords?.left ?? -9999, width: MENU_WIDTH }}
-        >
+      {open && (
+        // The "new label" dialog over it is not a click elsewhere: the label made there is ticked here.
+        <AnchoredMenu label="Label" onClose={() => setOpen(false)} width={264} height={430} held={showCreate} className="flex flex-col rounded-md bg-background">
           {/* Filter */}
           <div className="p-2 border-b border-border">
             <div className="flex items-center gap-2 px-2 py-1.5 rounded bg-muted/50">
@@ -150,7 +110,6 @@ export function LabelMenu({ applied, onToggle, buttonClassName, accountId, label
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); }}
                 placeholder="Filter labels"
                 className="flex-1 min-w-0 bg-transparent text-sm focus:outline-none"
               />
@@ -158,7 +117,7 @@ export function LabelMenu({ applied, onToggle, buttonClassName, accountId, label
           </div>
 
           {/* Checklist */}
-          <div className="max-h-64 overflow-y-auto p-1">
+          <div className="min-h-0 max-h-64 overflow-y-auto p-1">
             {filtered.length === 0 ? (
               <div className="px-3 py-2 text-xs text-muted-foreground">
                 {labels.length === 0 ? 'No labels yet.' : 'No matching labels.'}
@@ -221,8 +180,7 @@ export function LabelMenu({ applied, onToggle, buttonClassName, accountId, label
               Apply
             </button>
           </div>
-        </div>,
-        document.body
+        </AnchoredMenu>
       )}
 
       {showCreate && (
@@ -230,7 +188,7 @@ export function LabelMenu({ applied, onToggle, buttonClassName, accountId, label
           labels={labels}
           accountId={isForeign ? accountId : undefined}
           onClose={() => setShowCreate(false)}
-          onCreated={(name) => { setPending((prev) => new Set(prev).add(name)); if (isForeign) loadForeignLabels(); }}
+          onCreated={(name) => { setPending((prev) => new Set(prev).add(name)); if (isForeign) void accountLabels.reload(accountId); }}
         />
       )}
     </div>

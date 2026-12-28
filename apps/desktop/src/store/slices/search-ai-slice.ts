@@ -1,27 +1,37 @@
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
+import { findInboxFolder } from '@sarvinbox/core/folder-mapping';
 import { setFieldNamesForLog } from '@sarvinbox/core/log-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { FAILURE_CODES } from '@sarvinbox/core/user-facing-error';
 
-import { shouldAutoEscalateToServer, describeServerSearchResult, hasServerSearchableParsedQuery, needsFullQuerySearch } from '../../components/server-search';
-import { INBOX_QUICK_FILTERS } from '../../config/search-suggestions';
+import { SERVER_SEARCH_FAILED, SERVER_SEARCH_STEP, serverSearchQuery, shouldAutoEscalateToServer, describeServerFolders, nextServerFolders, hasServerSearchableParsedQuery, type AskedFolder } from '../../components/server-search';
 import { isAIAssistEnabled } from '../../services/agent-settings';
-import { isSignatureDetectionEnabled, detectSignature, getDefaultProvider, getAIHealth, parseSearchQuery, isAISearchEnabled } from '../../services/ai-service';
+import { getDefaultProvider, getAIHealth } from '../../services/ai-service';
+import { activeAccountEmail } from '../../utils/active-account-email';
+import { parseSearchText, type SearchQuery } from '../../utils/search-query';
 import { threadRowCount } from '../../utils/thread-utils';
-import { categoryViewQuery, countCategoryView, pageCategoryView } from '../category-view-query';
-import { getMaxAIProcessingEmails, getEmailsPerPage, getPageSizeForView, SECTION_FULL_PAGE_SIZE, fetchAICategoryTotal } from '../helpers';
+import { readCategoryPage } from '../category-view-query';
+import { getMaxAIProcessingEmails, getEmailsPerPage, getPageSizeForView, SECTION_FULL_PAGE_SIZE } from '../helpers';
+import { openListView } from '../inbox-loader';
+import { inboxQuickFilter } from '../inbox-quick-filter';
+import { allInboxesAccountIds, emailListViewKey, inboxProblemPatch, missingAccountsNote } from '../inbox-scope';
+import { chosenSearchRange, searchRangeView, serverFolderName, serverSearchPlace } from '../search-range';
 import type { EmailStore, SearchAISlice, SliceCreator } from '../types';
 
-// What the user searches for and what the AI made of it are their own words:
-// these lines say which fields a search used and whether one is on, never the
-// text (the renderer forwards info/warn/error to app.log, release included).
+// What the user searches for is their own words: these lines say which fields a
+// search used and whether one is on, never the text (the renderer forwards
+// info/warn/error to app.log, release included).
 const log = createLogger('SearchStore');
 
 // The parsed query + context of the ACTIVE search, kept so goToSearchPage can
 // re-fetch any page without re-parsing (and without threading them through the
 // UI). Module-scoped — there is a single store instance.
-let activeSearchParsed: any = null;
+let activeSearchParsed: SearchQuery | null = null;
 let activeSearchContext: { folderId?: string; aiCategory?: string } | null = null;
+// What the mail server found for the active search: how often it was searched, and
+// the emails to list on its word (their text is not on this computer).
+const NO_SERVER_ANSWER: { asked: ReadonlyMap<string | undefined, AskedFolder>; emailIds: readonly string[] } = { asked: new Map(), emailIds: [] };
+let activeServerAnswer = NO_SERVER_ANSWER;
 let searchRequestSeq = 0;
 
 function searchViewKey(state: EmailStore): string {
@@ -40,6 +50,27 @@ function searchStaleCheck(get: () => EmailStore): () => boolean {
     || activeSearchParsed !== parsed || activeSearchContext !== context;
 }
 
+/** Shown when the local search itself failed; "no results" would say the mail is not there. */
+const SEARCH_FAILED = 'Could not search your mail. Try again.';
+
+/** The state of the active search that every new search, and none at all, starts from. */
+const FRESH_SEARCH = {
+  searchInterpretation: null, searchRange: null, searchError: null, searchPage: 0,
+  searchingServer: false, serverSearchStep: null, serverSearchRan: false, serverSearchStatus: null,
+} as const;
+const NO_SEARCH = {
+  ...FRESH_SEARCH, searchQuery: '', searchResults: [], searching: false, searchFilter: null, searchHasMore: false, searchTotal: 0,
+};
+
+/** The active search as main takes it, for a page and for its total: both must ask the same. */
+function activeSearchQuery(): SearchQuery & { serverMatchIds?: string[] } {
+  const { emailIds } = activeServerAnswer;
+  return {
+    ...activeSearchParsed, folderId: activeSearchContext?.folderId, aiCategory: activeSearchContext?.aiCategory,
+    ...(emailIds.length > 0 ? { serverMatchIds: [...emailIds] } : {}),
+  };
+}
+
 function searchTotalPatch(state: EmailStore, total: number) {
   return {
     searchTotal: total,
@@ -49,11 +80,15 @@ function searchTotalPatch(state: EmailStore, total: number) {
 
 export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
   searchQuery: '',
+  searchFolderId: null,
   searchResults: [],
   searching: false,
   searchInterpretation: null,
   searchSuggestions: [],
   searchFilter: null,
+  searchRange: null,
+  searchRangeChoice: null,
+  searchError: null,
   // Discrete pagination for search results (same pattern as the folder list):
   // one page of getEmailsPerPage() matching conversations at a time, retaining
   // every matching message of those conversations.
@@ -64,6 +99,7 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
   // prev/next falls back to searchHasMore.
   searchTotal: 0,
   searchingServer: false,
+  serverSearchStep: null,
   serverSearchRan: false,
   serverSearchStatus: null,
 
@@ -90,60 +126,55 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
 
   search: async (query, context) => {
     const sequence = ++searchRequestSeq;
+    activeServerAnswer = NO_SERVER_ANSWER;
     if (!query.trim()) {
       activeSearchParsed = null;
       activeSearchContext = null;
-      set({ searchQuery: '', searchResults: [], searching: false, searchInterpretation: null, searchFilter: null, searchPage: 0, searchHasMore: false, searchTotal: 0, searchingServer: false, serverSearchRan: false, serverSearchStatus: null });
+      set(NO_SEARCH);
       return;
+    }
+
+    // The Outbox and the Follow-ups list no mail: the results would be behind
+    // them. The Inbox is opened, and is there again when the search is cleared.
+    if (['virtual-outbox', 'virtual-follow-ups'].includes(get().selectedVirtualFolder ?? '')) {
+      const inbox = findInboxFolder(get().folders);
+      if (inbox) get().selectFolder(inbox.id);
+      else set({ selectedVirtualFolder: null });
     }
 
     // A bare quick-filter (is:unread / is:read / is:starred / has:attachment /
     // is:unlabelled) doesn't run a flat search — it just narrows the EXISTING
-    // sectioned inbox and paginates within it. Only route here when the current
-    // view actually renders DB sections; otherwise fall through to a text search.
-    const quickFilter = INBOX_QUICK_FILTERS[query.trim()];
+    // sectioned inbox and paginates within it.
+    const range = chosenSearchRange(get());
+    const quickFilter = inboxQuickFilter(get(), query);
     if (quickFilter) {
-      const s = get();
-      const isInbox = s.folders.find((f) => f.id === s.selectedFolderId)?.path === 'INBOX';
-      const sectioned = s.inboxType !== 'default' && s.inboxSections.length > 0;
-      const eligible = sectioned && s.selectedVirtualFolder !== 'virtual-unified'
-        && !s.viewingAICategory && (isInbox || s.selectedVirtualFolder === 'virtual-all');
-      if (eligible) {
-        await get().setInboxFilter(quickFilter.filter, quickFilter.label);
-        return;
-      }
+      await get().setInboxFilter(quickFilter.filter, quickFilter.label);
+      return;
     }
 
     // A new query starts fresh: clear any prior server-search status so the chip
     // and the auto-escalation gate don't carry over from the last search.
-    set({ searching: true, searchQuery: query, searchInterpretation: null, searchPage: 0, searchingServer: false, serverSearchRan: false, serverSearchStatus: null });
+    set({ ...FRESH_SEARCH, searching: true, searchQuery: query, searchFolderId: context?.folderId ?? null });
 
     // The same text in another category/account is a different search.
     const viewKey = searchViewKey(get());
     const isStale = () => sequence !== searchRequestSeq || searchViewKey(get()) !== viewKey;
 
     try {
-      const useAISearch = !context?.skipAI && isAISearchEnabled() && getDefaultProvider();
+      // Read on this computer: what is typed here is never sent to an AI.
+      const parsed: SearchQuery = { ...parseSearchText(query), ...(range ? { range } : {}) };
       // Whether a folder and a category narrow it, never which: a custom
       // category's slug is made from the name the user gave it.
       log.info(
-        `${useAISearch ? 'AI-powered' : 'fast'} search folder=${context?.folderId ? 'set' : 'all'}`
-        + ` aiCategory=${context?.aiCategory ? 'set' : 'none'} skipAI=${!!context?.skipAI}`,
+        `search folder=${context?.folderId ? 'set' : 'all'} aiCategory=${context?.aiCategory ? 'set' : 'none'}`
+        + ` fields=${setFieldNamesForLog(parsed)}`,
       );
-
-      const aiResult = await parseSearchQuery(query);
-      // Field NAMES and the confidence only: the values (and the interpretation
-      // sentence) restate what the user typed, and a model may put text where
-      // the confidence number belongs.
-      const confidence = typeof aiResult.confidence === 'number' ? aiResult.confidence : 'other';
-      log.info(`parsed query fields=${setFieldNamesForLog(aiResult.query)} confidence=${confidence}`);
-      if (isStale()) return;
 
       // Stash the parsed query + context so goToSearchPage can re-fetch any page
       // without re-parsing. Persist the predicate for the live state-token recheck.
-      activeSearchParsed = aiResult.query;
+      activeSearchParsed = parsed;
       activeSearchContext = context ?? null;
-      set({ searchInterpretation: aiResult.interpretation, searchFilter: aiResult.query, searchTotal: 0 });
+      set({ searchFilter: parsed, searchTotal: 0 });
 
       await get()._loadSearchPage(0, query);
 
@@ -152,7 +183,7 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
       // per new search, reused across pages.
       if (get().selectedVirtualFolder !== 'virtual-unified' && !isStale()) {
         try {
-          const c = await window.electronAPI.ai.searchCount({ ...aiResult.query, folderId: context?.folderId, aiCategory: context?.aiCategory } as any);
+          const c = await window.electronAPI.ai.searchCount(activeSearchQuery());
           if (c?.success && typeof c.data === 'number' && !isStale()) set(searchTotalPatch(get(), c.data));
         } catch { /* leave total unknown → hasMore-gated */ }
       }
@@ -161,27 +192,21 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
       // the server can actually search (text/header/date), quietly run a server
       // search so mail that isn't downloaded yet still surfaces. Conservative —
       // first page only, once per query; the explicit button forces it anytime.
-      if (!isStale() && shouldAutoEscalateToServer({
-        hasServerSearchableTerms: hasServerSearchableParsedQuery(aiResult.query),
+      if (!isStale() && !get().searchRange?.unknown && shouldAutoEscalateToServer({
+        hasServerSearchableTerms: hasServerSearchableParsedQuery(parsed),
         localResultCount: threadRowCount(get().searchResults),
         pageSize: getEmailsPerPage(),
         page: 0,
         alreadyRanServer: get().serverSearchRan,
         isUnifiedView: get().selectedVirtualFolder === 'virtual-unified',
       })) {
-        await get()._runServerSearch(query, false);
+        await get()._runServerSearch(query);
       }
     } catch (error) {
       // A search failure can quote the query (an FTS syntax error names its terms).
-      log.error('search failed, falling back to a plain text search', errorDiagnostic(error));
-      try {
-        const result = await window.electronAPI.emails.search(query);
-        if (result.success && result.data && !isStale()) {
-          set({ searchResults: result.data, searchPage: 0, searchHasMore: false });
-        }
-      } catch {
-        // Ignore fallback error
-      }
+      log.error('search failed', errorDiagnostic(error));
+      // The rows on screen answer the search before this one.
+      if (!isStale()) set({ searchError: SEARCH_FAILED, searchResults: [], searchHasMore: false, searchTotal: 0 });
     } finally {
       // Folder navigation can also clear the query without starting a search.
       if (!isStale() || !get().searchQuery) set({ searching: false });
@@ -196,8 +221,8 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
     if (!query || !activeSearchParsed) return;
     const isStale = searchStaleCheck(get);
     const needCount = get().searchTotal === 0 && get().selectedVirtualFolder !== 'virtual-unified';
-    const countQuery = { ...activeSearchParsed, folderId: activeSearchContext?.folderId, aiCategory: activeSearchContext?.aiCategory };
-    set({ searching: true });
+    const countQuery = activeSearchQuery();
+    set({ searching: true, searchError: null });
     try {
       await get()._loadSearchPage(page, query);
       // Removal invalidates the cached denominator along with the page rows.
@@ -209,156 +234,171 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
           }
         } catch { /* leave total unknown -> hasMore-gated */ }
       }
+    } catch (error) {
+      log.error('could not load a page of search results', errorDiagnostic(error));
+      if (!isStale()) set({ searchError: SEARCH_FAILED });
     } finally {
       if (!isStale() || !get().searchQuery) set({ searching: false });
     }
   },
 
-  // Fetch one page (offset = page * pageSize) via the same route the initial
-  // search used: single-account (ai.search), or on All Inboxes unifiedSearch
-  // (free text) / unifiedInbox (pure filter). hasMore = a full page came back.
+  // Fetch one page (offset = page * pageSize): in this account (ai.search), or on
+  // All Inboxes in every account (unifiedSearch). Both take the whole query and
+  // say where they looked. Throws when the search failed: that is not "nothing
+  // found", and the rows already on screen stay until the caller decides.
   _loadSearchPage: async (page, query) => {
     if (get().searchQuery !== query) return;
     const isStale = searchStaleCheck(get);
-    const q = activeSearchParsed;
+    const parsed = activeSearchParsed;
     const context = activeSearchContext;
-    if (!q) return;
+    if (!parsed) return;
     const pageSize = getEmailsPerPage();
     const offset = page * pageSize;
-    // Not literally "has free text": the question is whether a ViewFilter could
-    // carry this query, because the unifiedInbox route below takes nothing else.
-    const hasFreeText = needsFullQuerySearch(q);
+    const unified = get().selectedVirtualFolder === 'virtual-unified';
+    const pageQuery = { ...activeSearchQuery(), limit: pageSize, offset };
 
-    if (get().selectedVirtualFolder === 'virtual-unified') {
-      const accountIds = get().accounts.filter((a) => a.includeInUnified !== false).map((a) => a.id);
-      if (hasFreeText) {
-        const res = await window.electronAPI.accounts.unifiedSearch({
-          accountIds,
-          searchQuery: { ...q, aiCategory: context?.aiCategory ?? q.aiCategory },
+    const result: Awaited<ReturnType<typeof window.electronAPI.accounts.unifiedSearch>> = unified
+      ? await window.electronAPI.accounts.unifiedSearch({
+          accountIds: allInboxesAccountIds(get().accounts),
+          searchQuery: { ...parsed, aiCategory: context?.aiCategory ?? parsed.aiCategory },
           limit: pageSize,
           offset,
-        });
-        if (res?.success && res.data && !isStale()) {
-          const count = threadRowCount(res.data);
-          const total = 'total' in res && typeof res.total === 'number' ? res.total : undefined;
-          set({
-            searchResults: res.data, searchPage: page,
-            searchHasMore: total !== undefined ? offset + count < total : count >= pageSize,
-            ...(total !== undefined ? { searchTotal: total } : {}),
-          });
-        }
-      } else {
-        const filter = { isUnread: q.isUnread, isFlagged: q.isFlagged, hasAttachments: q.hasAttachments, noCategory: q.noCategory };
-        const res = await window.electronAPI.accounts.unifiedInbox({ accountIds, limit: pageSize, offset, filter, aiCategory: context?.aiCategory ?? q.aiCategory });
-        if (res?.success && res.data && !isStale()) set({
-          searchResults: res.data.emails, searchPage: page, searchHasMore: res.data.hasMore,
-          ...(typeof res.data.total === 'number' ? { searchTotal: res.data.total } : {}),
-        });
-      }
-      return;
-    }
+        })
+      : await window.electronAPI.ai.search(pageQuery);
+    if (isStale()) return;
+    if (!result?.success || !result.data) throw new Error('search refused');
 
-    const searchQuery = { ...q, folderId: context?.folderId, aiCategory: context?.aiCategory, limit: pageSize, offset };
-    const searchResult = await window.electronAPI.ai.search(searchQuery);
-    if (searchResult.success && searchResult.data && !isStale()) {
-      const count = threadRowCount(searchResult.data);
-      const total = get().searchTotal;
-      set({ searchResults: searchResult.data, searchPage: page, searchHasMore: total > 0 ? offset + count < total : count >= pageSize });
-    }
+    const count = threadRowCount(result.data);
+    // Only All Inboxes counts with every page; one account counts once per search.
+    const total = result.total ?? (unified ? 0 : get().searchTotal);
+    set({
+      searchResults: result.data, searchPage: page, searchRange: result.range ?? null,
+      searchHasMore: total > 0 ? offset + count < total : result.total === undefined && count >= pageSize,
+      searchError: missingAccountsNote(get().accounts, result.failedAccountIds, 'search'),
+      ...(result.total !== undefined ? { searchTotal: result.total } : {}),
+    });
   },
 
   // Explicit "Search server" affordance: force a server search for the active
-  // query even when local returned plenty. Same worker as the auto path.
+  // query even when local returned plenty. Same worker as the auto path, which
+  // asks about one folder only: this one goes through all of them.
   searchServer: async () => {
     const query = get().searchQuery;
     if (!query || !activeSearchParsed) return;
-    await get()._runServerSearch(query, true);
+    await get()._runServerSearch(query, { everyFolder: true });
   },
 
   // Shared worker for both the automatic (thin-local) and manual escalations.
   // Sends the server-searchable fields to the main process, which runs the IMAP
-  // UID SEARCH and pulls the newest MISSING matches into the local index; when
-  // anything new lands we re-load the current local page so the rows appear
-  // through the normal (already-paginated, already-deduped) search path.
-  _runServerSearch: async (query, manual) => {
-    if (get().searchQuery !== query || !activeSearchParsed) return;
+  // UID SEARCH, pulls the newest MISSING matches into the local index and names
+  // the ones to list on the server's word; the current local page is then loaded
+  // again, so the rows appear through the normal (already-paginated,
+  // already-deduped) search path. Searching again looks further back.
+  // A server searches ONE folder at a time: the ones main named for this query,
+  // one after the other. How it ended is always said, for the automatic run too
+  // — a failure that only brings the button back reads as "there is nothing more".
+  _runServerSearch: async (query, { everyFolder = false } = {}) => {
+    const parsed = activeSearchParsed;
+    if (get().searchQuery !== query || !parsed) return;
     // Unified ("All Inboxes") has no single folder to SEARCH — skip silently.
     if (get().selectedVirtualFolder === 'virtual-unified') return;
 
-    const parsed = activeSearchParsed;
-    const context = activeSearchContext;
-    const serverQuery = {
-      textQuery: parsed.textQuery,
-      from: parsed.from,
-      to: parsed.to,
-      cc: parsed.cc,
-      subject: parsed.subject,
-      isUnread: parsed.isUnread,
-      isFlagged: parsed.isFlagged,
-      dateFrom: parsed.dateFrom,
-      dateTo: parsed.dateTo,
-      sizeMin: parsed.sizeMin,
-      sizeMax: parsed.sizeMax,
-    };
+    const conversations = () => Math.max(get().searchTotal, threadRowCount(get().searchResults));
+    const before = conversations();
+    // Without a folder from main, main asks about the Inbox.
+    const folders: { id?: string; path: string; name: string }[] = get().searchRange?.servers ?? [];
+    const all = folders.length > 0 ? folders : [{ path: 'INBOX', name: 'INBOX' }];
+    const targets = everyFolder ? nextServerFolders(all, activeServerAnswer.asked) : all.slice(0, 1);
 
     const isStale = searchStaleCheck(get);
-    set({ searchingServer: true });
+    set({ searchingServer: true, serverSearchStatus: null });
+    const found: string[] = [];
+    const searched: string[] = [];
+    let inserted = 0;
+    let failed = 0;
+    let skipped = false;
+    let more = false;
+    let refusal: string | undefined;
     try {
-      const res = await window.electronAPI.emails.searchServer({
-        query: serverQuery,
-        folderId: context?.folderId,
-      });
-      if (isStale()) return;
-      if (res?.success && res.data) {
-        set({ serverSearchRan: true, serverSearchStatus: describeServerSearchResult(res.data) });
-        // New rows were persisted — re-run the current page (and refresh the "of
-        // N" total) so they show up through the ordinary local search path.
-        if (res.data.inserted > 0) {
-          await get()._loadSearchPage(get().searchPage, query);
-          try {
-            const c = await window.electronAPI.ai.searchCount({ ...parsed, folderId: context?.folderId, aiCategory: context?.aiCategory } as any);
-            if (c?.success && typeof c.data === 'number' && !isStale()) set(searchTotalPatch(get(), c.data));
-          } catch { /* leave total as-is */ }
+      for (const [index, folder] of targets.entries()) {
+        const name = serverFolderName(get(), folder);
+        set({ serverSearchStep: { folder: name, at: index + 1, of: targets.length } });
+        const { asked, emailIds } = activeServerAnswer;
+        const runs = asked.get(folder.id)?.runs ?? 0;
+        const note = (known: AskedFolder, ids = emailIds) => {
+          activeServerAnswer = { asked: new Map(asked).set(folder.id, known), emailIds: ids };
+        };
+        const res = await window.electronAPI.emails.searchServer({
+          query: serverSearchQuery(parsed), folderId: folder.id, maxFetch: SERVER_SEARCH_STEP * (runs + 1),
+        });
+        if (isStale()) return;
+        if (!res?.success || !res.data) {
+          note({ runs, more: false, failed: true });
+          failed++;
+          refusal ??= res?.error;
+          // One folder can be refused by itself. Nothing at all from the first two: it is the server.
+          if (failed === 2 && searched.length === 0) break;
+          continue;
         }
-      } else {
-        // Mark it ran so auto-escalation doesn't loop; surface the error only
-        // when the user explicitly asked (a silent auto attempt stays quiet).
-        set({ serverSearchRan: true, serverSearchStatus: manual ? (res?.error ?? 'Server search failed') : null });
+        if (res.data.skipped) { skipped = true; break; }
+        // An email stays listed for this search once its text has been downloaded.
+        note({ runs: runs + 1, more: res.data.more, failed: false }, [...new Set([...emailIds, ...res.data.emailIds])]);
+        searched.push(name);
+        inserted += res.data.inserted;
+        more ||= res.data.more;
+        // Re-run the current page (and refresh the "of N" total) so what the server
+        // added shows up through the ordinary local search path.
+        if (res.data.inserted === 0 && activeServerAnswer.emailIds.length === emailIds.length) continue;
+        found.push(name);
+        await get()._loadSearchPage(get().searchPage, query);
+        try {
+          const c = await window.electronAPI.ai.searchCount(activeSearchQuery());
+          if (c?.success && typeof c.data === 'number' && !isStale()) set(searchTotalPatch(get(), c.data));
+        } catch { /* leave total as-is */ }
+        if (isStale()) return;
       }
+      if (failed > 0 && searched.length === 0) {
+        set({ serverSearchRan: true, serverSearchStatus: refusal ?? SERVER_SEARCH_FAILED });
+        return;
+      }
+      const left = all.filter((folder) => !activeServerAnswer.asked.has(folder.id)).length;
+      const result = { skipped, inserted, more, found, searched, failed, left, place: serverSearchPlace(get()) };
+      set({ serverSearchRan: true, serverSearchStatus: describeServerFolders(result, Math.max(0, conversations() - before)) });
     } catch (error) {
-      if (!isStale()) set({ serverSearchRan: true, serverSearchStatus: manual ? 'Server search failed' : null });
+      log.error('server search failed', errorDiagnostic(error));
+      if (!isStale()) set({ serverSearchRan: true, serverSearchStatus: SERVER_SEARCH_FAILED });
     } finally {
-      if (!isStale() || !get().searchQuery) set({ searchingServer: false });
+      if (!isStale() || !get().searchQuery) set({ searchingServer: false, serverSearchStep: null });
     }
   },
+
+  chooseSearchRange: (range) => set({ searchRangeChoice: { view: searchRangeView(get()), range } }),
 
   clearSearch: () => {
     ++searchRequestSeq;
     activeSearchParsed = null;
     activeSearchContext = null;
-    set({ searchQuery: '', searchResults: [], searching: false, searchInterpretation: null, searchSuggestions: [], searchFilter: null, searchPage: 0, searchHasMore: false, searchTotal: 0, searchingServer: false, serverSearchRan: false, serverSearchStatus: null });
+    activeServerAnswer = NO_SERVER_ANSWER;
+    set({ ...NO_SEARCH, searchSuggestions: [] });
   },
 
-  // Apply (or toggle off) a quick-filter over the sectioned inbox. Same label
-  // again — or an explicit null — clears it. Unlike a text search this stays in
+  // Apply a quick-filter over the sectioned inbox; only an explicit null clears it.
+  // The same one again keeps it: it may still be on behind a search, where asking
+  // for it once more used to list all mail. Unlike a text search this stays in
   // the sectioned layout; it's just ANDed into every section query + its
   // pagination. sectionData is reset so stale (unfiltered) rows don't linger.
   setInboxFilter: async (filter, label) => {
-    const clearing = !filter || (!!label && get().activeInboxFilterLabel === label);
-    const s = get();
-    const folder = s.folders.find((f) => f.id === s.selectedFolderId);
-    const folderPath = s.selectedVirtualFolder === 'virtual-all' ? undefined : folder?.path;
     set({
-      activeInboxFilter: clearing ? null : filter,
-      activeInboxFilterLabel: clearing ? null : (label ?? null),
+      activeInboxFilter: filter,
+      activeInboxFilterLabel: filter ? label ?? null : null,
       // Guarantee the sectioned view is what's showing (not a text search or a
       // full-page section drill-down), so the filter is visibly applied at once.
       searchQuery: '', searchResults: [], searchInterpretation: null, searchFilter: null,
       searchPage: 0, searchHasMore: false, searchTotal: 0,
       viewingSection: null, viewingSectionLabel: null,
-      sectionData: {},
+      sectionData: {}, sectionScope: null,
     });
-    await get().loadAllSections(folderPath);
+    await openListView(get, set);
   },
 
   fetchSearchSuggestions: async (partial: string) => {
@@ -377,7 +417,7 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
   },
 
   loadAICategoryEmails: async (category) => {
-    const { selectedFolderId, searchQuery, viewingAICategory: currentCategory, selectedVirtualFolder, activeInboxFilter, activeAccountId } = get();
+    const { selectedFolderId, searchQuery, viewingAICategory: currentCategory } = get();
     // The category's slug is not log material: a custom one is made from the
     // name the user typed for it.
     log.info(
@@ -412,26 +452,13 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
       return;
     }
 
-    // With a quick-filter the category page and its denominator must both
-    // apply it in SQL; filtering only the loaded rows can hide a whole page.
-    const query = categoryViewQuery(category, selectedFolderId, activeInboxFilter);
-    const filterKey = JSON.stringify(activeInboxFilter);
-    const fetchCategoryTotal = (): Promise<number> => query
-      ? selectedVirtualFolder === 'virtual-unified' ? Promise.resolve(0) : countCategoryView(query)
-      : fetchAICategoryTotal({
-          category,
-          selectedFolderId,
-          selectedVirtualFolder,
-          unifiedAccountIds: get().accounts.filter((a) => a.includeInUnified !== false).map((a) => a.id),
-        });
-
     // Keep sectionData cached (not rendered in the AI-category view) so
     // returning to the sectioned INBOX shows it instantly instead of
     // hitting the full loading spinner. See selectFolder note.
     set({
       loadingEmails: true,
       emails: [],
-      selectedEmailId: null,
+      selectedEmailId: null, viewAccountId: null,
       highlightedEmailId: null,
       viewingAICategory: category,
       viewingSnoozed: false,
@@ -442,56 +469,22 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
       viewingSection: null, viewingSectionLabel: null, viewingSectionPageSize: SECTION_FULL_PAGE_SIZE,
       emailsPage: 0, emailsTotal: 0,
     });
-    // Bail if the user left this category (or this view) while in flight
-    const isStale = () => get().viewingAICategory !== category
-      || get().selectedFolderId !== selectedFolderId
-      || get().selectedVirtualFolder !== selectedVirtualFolder
-      || get().activeAccountId !== activeAccountId
-      || JSON.stringify(get().activeInboxFilter) !== filterKey;
+    // Bail if the user left this category (or this view) while in flight, or All
+    // Inboxes lists other accounts by now.
+    const viewKey = emailListViewKey(get());
+    const isStale = () => emailListViewKey(get()) !== viewKey;
     try {
       // On All Inboxes, browse the category across EVERY opted-in account (each
       // row tagged with its accountId for the color) instead of just the active
       // account — so category tabs respect the unified view like the list does.
-      let result: { success: boolean; data?: any[]; error?: string };
-      let unifiedTotal = 0;
-      let unifiedHasMore: boolean | undefined;
-      if (selectedVirtualFolder === 'virtual-unified') {
-        const accountIds = get().accounts
-          .filter((a) => a.includeInUnified !== false)
-          .map((a) => a.id);
-        const res = await window.electronAPI.accounts.unifiedInbox({
-          accountIds, limit: PAGE_SIZE, offset: 0, aiCategory: category,
-          ...(activeInboxFilter ? { filter: activeInboxFilter } : {}),
-        });
-        result = res?.success && res.data ? { success: true, data: res.data.emails } : { success: false, error: res?.error };
-        unifiedTotal = res?.success && res.data ? (res.data.total ?? 0) : 0;
-        unifiedHasMore = res?.success && res.data ? res.data.hasMore : undefined;
-      } else {
-        result = query
-          ? await pageCategoryView(query, PAGE_SIZE, 0)
-          : await window.electronAPI.ai.getByCategory(category, PAGE_SIZE, 0, selectedFolderId ?? undefined);
-      }
-      const categoryTotal = await fetchCategoryTotal();
+      const result = await readCategoryPage(get(), category, { limit: PAGE_SIZE, offset: 0, knownTotal: 0 });
       if (isStale()) return;
-      const total = selectedVirtualFolder === 'virtual-unified' ? unifiedTotal : categoryTotal;
-      if (result.success && result.data) {
-        set({
-          emails: result.data,
-          loadingEmails: false,
-          hasMoreEmails: total ? threadRowCount(result.data) < total
-            : selectedVirtualFolder === 'virtual-unified' ? (unifiedHasMore ?? threadRowCount(result.data) >= PAGE_SIZE)
-              : threadRowCount(result.data) >= PAGE_SIZE,
-          emailsTotal: total,
-        });
-      } else {
-        // Main's error text can name the category (a custom slug is the
-        // user's words): whether it gave one, not what it says.
-        log.error(`main could not load AI category emails (error=${result.error ? 'set' : 'none'})`);
-        set({ loadingEmails: false });
-      }
+      const problem = inboxProblemPatch(get(), [result]);
+      const page = result && { emails: result.emails, hasMoreEmails: result.hasMoreEmails, emailsTotal: result.total };
+      set({ ...problem, ...page, loadingEmails: false });
     } catch (error) {
       log.error('failed to load AI category emails', errorDiagnostic(error));
-      if (!isStale()) set({ loadingEmails: false });
+      if (!isStale()) set({ ...inboxProblemPatch(get(), [null]), loadingEmails: false });
     }
   },
 
@@ -515,45 +508,6 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
     log.info('AI processing stopped by the user');
   },
 
-  processRecentEmailsForSignatures: async () => {
-    if (!isSignatureDetectionEnabled()) {
-      return;
-    }
-
-    try {
-      log.info('processing recent emails for signature detection');
-
-      const result = await window.electronAPI.emails.getRecent({ minutes: 10, limit: 20 });
-
-      if (!result.success || !result.data || result.data.length === 0) {
-        log.info('no recent emails to process for signatures');
-        return;
-      }
-
-      let detected = 0;
-      for (const email of result.data) {
-        const body = email.rawBody || email.cleanBody;
-        if (!body || !email.fromAddress) {
-          continue;
-        }
-
-        try {
-          const signatureResult = await detectSignature(body, email.fromAddress, email.id);
-
-          if (signatureResult.hasSignature) detected += 1;
-        } catch (error) {
-          log.error(`failed to detect a signature for email ${email.id}`, errorDiagnostic(error));
-        }
-      }
-
-      // One line for the batch: the sender and the selector (taken from the
-      // sender's own HTML) are not log material.
-      log.info(`signature detection processing complete (emails=${result.data.length}, detected=${detected})`);
-    } catch (error) {
-      log.error('failed to process recent emails for signatures', errorDiagnostic(error));
-    }
-  },
-
   processEmailsForAICategorization: async () => {
     if (get().aiProcessing) {
       log.info('AI categorization already in progress');
@@ -574,21 +528,7 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
       return;
     }
 
-    let userEmail = '';
-    try {
-      const settingsStr = localStorage.getItem('sarvinbox-settings');
-      if (settingsStr) {
-        const settings = JSON.parse(settingsStr);
-        userEmail = settings.profileEmail || '';
-      }
-      if (!userEmail) {
-        const credsStr = localStorage.getItem('sarvinbox-credentials');
-        if (credsStr) {
-          const creds = JSON.parse(credsStr);
-          userEmail = creds.username || '';
-        }
-      }
-    } catch { /* ignore */ }
+    const userEmail = activeAccountEmail(get());
 
     const maxAIEmails = getMaxAIProcessingEmails();
 
@@ -654,21 +594,7 @@ export const createSearchAISlice: SliceCreator<SearchAISlice> = (set, get) => ({
       return;
     }
 
-    let userEmail = '';
-    try {
-      const settingsStr = localStorage.getItem('sarvinbox-settings');
-      if (settingsStr) {
-        const settings = JSON.parse(settingsStr);
-        userEmail = settings.profileEmail || '';
-      }
-      if (!userEmail) {
-        const credsStr = localStorage.getItem('sarvinbox-credentials');
-        if (credsStr) {
-          const creds = JSON.parse(credsStr);
-          userEmail = creds.username || '';
-        }
-      }
-    } catch { /* ignore */ }
+    const userEmail = activeAccountEmail(get());
 
     // Carry OAuth metadata through so main-process can attach a fresh-
     // bearer resolver. For plain apiKey providers these fields are

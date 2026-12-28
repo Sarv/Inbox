@@ -75,7 +75,9 @@ const flush = async () => {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 };
 
-const banners = (view: Mounted) => view.all('button').filter((b) => b.textContent === 'Load images');
+const buttons = (view: Mounted, text: string) => view.all('button').filter((b) => b.textContent === text);
+/** The banner of a sender who can be remembered. */
+const banners = (view: Mounted) => buttons(view, 'Always from this sender');
 const frames = (view: Mounted) => view.all('iframe') as HTMLIFrameElement[];
 /** Whether a frame's CSP lets remote images through. */
 const loadsRemote = (frame: HTMLIFrameElement) => /img-src [^;]*https:/.test(frame.srcdoc);
@@ -115,9 +117,9 @@ describe('SandboxedEmailBody — remote images', () => {
     expect(loadsRemote(frames(view)[0])).toBe(true);
   });
 
-  // The other half: "Load images" remembers the sender, and every OTHER open
-  // message from that sender loads at once — without its own click.
-  it('applies "Load images" to every open message from that sender immediately', async () => {
+  // The other half: "Always from this sender" remembers the sender, and every OTHER
+  // open message from that sender loads at once — without its own click.
+  it('applies "Always from this sender" to every open message from that sender immediately', async () => {
     install();
     const view = render(
       <>
@@ -139,7 +141,25 @@ describe('SandboxedEmailBody — remote images', () => {
     expect(banners(view)).toHaveLength(1);
   });
 
-  // Multi-account: "Load images" on account A's message (unified view) is
+  // Breaks: a click meant for one mail puts its sender on the allowed list for ever, without saying so.
+  it('loads one message "Only this time" and remembers nobody', async () => {
+    install();
+    const view = render(
+      <>
+        <SandboxedEmailBody html={HTML} remoteImagesFrom={{ fromAddress: 'boss@x.test' }} />
+        <SandboxedEmailBody html={`${HTML}<p>2</p>`} remoteImagesFrom={{ fromAddress: 'boss@x.test' }} />
+      </>,
+    );
+    await flush();
+    await act(async () => { buttons(view, 'Only this time')[0].click(); });
+    await flush();
+    const [clicked, other] = frames(view);
+    expect(loadsRemote(clicked)).toBe(true);
+    expect(loadsRemote(other)).toBe(false);
+    expect(api.emails.allowImagesForSender).not.toHaveBeenCalled();
+  });
+
+  // Multi-account: "Always from this sender" on account A's message (unified view) is
   // remembered in A — B's copy of mail from the same sender stays blocked.
   it("remembers in the message's own account and leaves other accounts blocked", async () => {
     install();
@@ -199,10 +219,8 @@ describe('SandboxedEmailBody — remote images', () => {
     expect(loadsRemote(frames(view)[0])).toBe(false);
   });
 
-  // Breaks: "Load images" on a forgery remembers the forged From — and the
-  // allowlist outranks every guard, so every later forgery of that address
-  // would load its tracking pixels in every mode. The clicked message still
-  // shows its images this once; nothing is remembered.
+  // Breaks: a forged From is put on the allowed list, or the banner offers to.
+  // The clicked message still shows its images this once; nothing is remembered.
   it('loads a Spam or failed-authentication message once without remembering its sender', async () => {
     install();
     const failed = JSON.stringify({ spf: 'fail', dkim: 'fail', dmarc: 'fail', overall: 'fail' });
@@ -214,8 +232,9 @@ describe('SandboxedEmailBody — remote images', () => {
       </>,
     );
     await flush();
-    await act(async () => { banners(view)[0].click(); });
-    await act(async () => { banners(view)[0].click(); }); // the Spam one, now first
+    expect(banners(view)).toHaveLength(1); // the genuine one only
+    await act(async () => { buttons(view, 'Load images')[0].click(); });
+    await act(async () => { buttons(view, 'Load images')[0].click(); }); // the Spam one, now first
     await flush();
     const [spoof, spam, genuine] = frames(view);
     expect(loadsRemote(spoof)).toBe(true);

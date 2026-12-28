@@ -71,6 +71,14 @@ afterEach(() => {
 });
 
 describe('SendLaterDropdown', () => {
+  // Breaks: nothing tells the reader that a closed app cannot send, and the
+  // message leaves hours after the time they picked.
+  it('says that the app must be running and the computer awake at that time', () => {
+    const view = openMenu();
+    expect(view.container.textContent).toContain('Sarv Inbox must be running and the computer awake at this time. Otherwise it is sent when you next open the app.');
+    view.unmount();
+  });
+
   it('offers the shared presets, each labelled with the time it means', () => {
     const view = openMenu();
     const rows = view.all('button').filter((button) => button.textContent?.includes('Tomorrow morning'));

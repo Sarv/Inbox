@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   AI_ACTION_KINDS, aiActionKindForLoggedAction, aiActionShowsIcon, appendAiAction, describeAiAction,
-  iconAiActions, MAX_AI_ACTIONS_PER_EMAIL, parseAiActions, removeLatestAiAction, type AiAction,
+  AUTO_MAYBE_SENT_ACTION, AUTO_SENT_ACTION, iconAiActions, MAX_AI_ACTIONS_PER_EMAIL, parseAiActions, removeLatestAiAction, type AiAction,
 } from '../../../src/utils/ai-actions';
 
 const at = (kind: AiAction['kind'], seconds: number, auto = true): AiAction => ({ kind, at: seconds, auto });
@@ -69,5 +69,12 @@ describe('the AI action record on an email', () => {
     ['open', null, null], ['ignore', null, null], ['mute', null, null],
   ])('names a logged %s (%s) as %s', (type, value, kind) => {
     expect(aiActionKindForLoggedAction(type, value)).toBe(kind);
+  });
+
+  // Breaks: a reply that may have been sent is shown in the list as "drafted" or as "sent",
+  // and neither is known.
+  it('claims neither a draft nor a sent reply for one that may have been sent', () => {
+    expect(aiActionKindForLoggedAction('reply', AUTO_MAYBE_SENT_ACTION)).toBeNull();
+    expect(aiActionKindForLoggedAction('reply', AUTO_SENT_ACTION)).toBe('sent');
   });
 });

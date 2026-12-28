@@ -26,17 +26,24 @@
       "@sarvinbox/core/ai-provider-auth": ["../../packages/core/src/utils/ai-provider-auth.ts"],
       "@sarvinbox/core/html-escape": ["../../packages/core/src/utils/html-escape.ts"],
       "@sarvinbox/core/connection-security": ["../../packages/core/src/utils/connection-security.ts"],
+      // Same: which folders on the server are a label, and which mail is under it.
+      "@sarvinbox/core/label-folders": ["../../packages/core/src/utils/label-folders.ts"],
       // Same: the one dot-anchored "host is or is under domain" rule, shared
       // with core's provider detection.
       "@sarvinbox/core/host-match": ["../../packages/core/src/utils/host-match.ts"],
+      "@sarvinbox/core/meeting-link": ["../../packages/core/src/utils/meeting-link.ts"],
       "@sarvinbox/core/smtp-config": ["../../packages/core/src/utils/smtp-config.ts"],
       // Same: the pages the app's own buttons link to, which main's external-link
       // gate opens without a warning — one list, so a button cannot drift off it.
       "@sarvinbox/core/app-links": ["../../packages/core/src/utils/app-links.ts"],
       // Mirror the Vite aliases: linear trailing-slash trim and address scans.
       "@sarvinbox/core/trailing-slash": ["../../packages/core/src/utils/trailing-slash.ts"],
+      "@sarvinbox/core/fold-text": ["../../packages/core/src/utils/fold-text.ts"],
       "@sarvinbox/core/truncate-middle": ["../../packages/core/src/utils/truncate-middle.ts"],
       "@sarvinbox/core/address-tokens": ["../../packages/core/src/utils/address-tokens.ts"],
+      // Same: who a reply goes to, shared with main's AI drafts.
+      "@sarvinbox/core/reply-address": ["../../packages/core/src/utils/reply-address.ts"],
+      "@sarvinbox/core/sender-name": ["../../packages/core/src/utils/sender-name.ts"],
       // Mirrors the Vite alias — subpath import of the pure contact-enrichment
       // module, so renderer and main share one implementation.
       "@sarvinbox/core/contact-enrichment": ["../../packages/core/src/contact-enrichment/index.ts"],
@@ -81,6 +88,9 @@
       // Same: the one conversation-membership predicate (drafts, Trash copies,
       // order), shared so the thread view and main's counts/drafter agree.
       "@sarvinbox/core/conversation-membership": ["../../packages/core/src/utils/conversation-membership.ts"],
+      // Same: the one order of a mail list and of the inbox sections, shared so
+      // the window shows a page in the order main cut it in.
+      "@sarvinbox/core/thread-order": ["../../packages/core/src/utils/thread-order.ts"],
       // Same: the first-email split cache's key/validity/retry rules, shared
       // with main, which writes the cache.
       "@sarvinbox/core/first-split": ["../../packages/core/src/utils/first-split.ts"],
@@ -89,6 +99,9 @@
       // Same: the one HTML-to-plain-text conversion (the AI split's no-loss check).
       "@sarvinbox/core/ai-actions": ["../../packages/core/src/utils/ai-actions.ts"],
       "@sarvinbox/core/html-text": ["../../packages/core/src/utils/html-text.ts"],
+      "@sarvinbox/core/plain-text-html": ["../../packages/core/src/utils/plain-text-html.ts"],
+      "@sarvinbox/core/signature-hiding": ["../../packages/core/src/utils/signature-hiding.ts"],
+      "@sarvinbox/core/empty-body": ["../../packages/core/src/utils/empty-body.ts"],
       // Same: the one FNV-1a (read-model stateVersion, duplicate buckets, split fingerprint).
       "@sarvinbox/core/fnv1a": ["../../packages/core/src/utils/fnv1a.ts"],
       // Same: the AI failure classifier (transient vs permanent), shared with main.

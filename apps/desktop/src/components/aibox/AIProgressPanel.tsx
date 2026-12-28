@@ -123,7 +123,7 @@ export function AIProgressPanel({ compact = false }: AIProgressPanelProps) {
               )}
             </div>
             <div className="text-xs text-muted-foreground">
-              {isCheckingEmails ? 'Looking for unprocessed emails...' : `Batch ${progress.currentBatch} · ${elapsed} elapsed${rate ? ` · ${rate}` : ''}`}
+              {isCheckingEmails ? 'Looking for unprocessed emails...' : progress.currentBatch < 1 ? 'Starting...' : `Batch ${progress.currentBatch} · ${elapsed} elapsed${rate ? ` · ${rate}` : ''}`}
             </div>
           </div>
         </div>

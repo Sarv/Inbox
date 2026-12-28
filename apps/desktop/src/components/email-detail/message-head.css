@@ -1,0 +1,16 @@
+/*
+ * The head of a message in the reader: who sent it, and beside that the star,
+ * the date and the menu. The name used to give up all of its room to them.
+ *
+ * In a narrow head the date loses its "(2 days ago)" (the whole date is in its
+ * tooltip), and where that is still not enough the star, the date and the menu
+ * go to a line of their own.
+ */
+.message-head { container-type: inline-size; }
+.message-head-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; }
+.message-head-sender { flex: 1 1 10rem; min-width: 0; }
+.message-head-facts { flex-shrink: 0; margin-left: auto; }
+
+@container (max-width: 32rem) {
+  .message-head-ago { display: none; }
+}

@@ -37,13 +37,12 @@ export interface FolderCountBroadcastDeps {
 
 /**
  * Make `storage` push a badge refresh to the renderer whenever the drain moves a
- * count.
+ * count, with the folders whose count moved (`countedFolders`).
  *
- * Deliberately sends NO `folderPath`. Naming a folder tells the renderer to
- * re-run that folder's list query as well, which is right after a flag
- * reconcile but wrong here: the list already reads the read model directly, so
- * it was never the stale half — only the badge was. Badge-only keeps a
- * background repair from re-querying whatever the user happens to be reading.
+ * Those are not sent as `folderPath`, which says "this folder's list must be
+ * read again" and re-reads the inbox and its sections too. The renderer uses
+ * them for one thing: the page of a folder that is open while a filter or the
+ * spam check puts mail into it, which no other event names.
  */
 export function wireFolderCountBroadcast(storage: FolderCountSource, deps: FolderCountBroadcastDeps): void {
   storage.setFolderCountsListener((folderPaths) => {
@@ -52,7 +51,7 @@ export function wireFolderCountBroadcast(storage: FolderCountSource, deps: Folde
     if (folderPaths.length === 0) return;
     try {
       const accountId = deps.accountId();
-      deps.send(FOLDERS_UPDATED_CHANNEL, accountId ? { accountId } : {});
+      deps.send(FOLDERS_UPDATED_CHANNEL, { ...(accountId ? { accountId } : {}), countedFolders: folderPaths });
     } catch (error) {
       logger.warn('Failed to push folder-count refresh:', (error as Error).message);
     }

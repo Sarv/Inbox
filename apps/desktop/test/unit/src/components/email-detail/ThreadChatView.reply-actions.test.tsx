@@ -418,6 +418,13 @@ describe('ThreadChatView — the reply row stays in view', () => {
     expect(scrolled).toEqual([]);
   });
 
+  // Breaks: an unsent answer that opens in the chat takes the cursor, and the
+  // next key is typed into it.
+  it.each([true, false])('tells its reply composer whether it opened by itself (%s)', (inlineReplyOpenedItself) => {
+    mount(<ThreadChatView ctx={context([OPENER, ANSWER], newHandlers(), { showInlineReply: true, replyingToEmail: ANSWER, inlineReplyOpenedItself })} />);
+    expect(composerProps.reply).toMatchObject({ openedItself: inlineReplyOpenedItself });
+  });
+
   // With a composer open the row is not drawn, and nothing scrolls to it.
   it('does not scroll to the row while a composer is open', () => {
     const view = mount(

@@ -5,10 +5,14 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 
+import { heavyTestTimeout } from '../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { builderOptionsProblems } from '../../../../../scripts/lib/windows-signing.mjs';
+
+// Room for a slow CI runner, never a bound on the work: see heavy-test-timeout.ts.
+vi.setConfig({ testTimeout: heavyTestTimeout(1_400) });
 
 /**
  * Guards the GitHub Actions half of Windows Authenticode signing: the steps

@@ -9,7 +9,7 @@ import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { NO_EXTERNAL_CONTENT, composeMime, outgoingPartProblem } from '../../../src/smtp/outgoing-mime';
+import { NO_EXTERNAL_CONTENT, composeMime, outgoingPartProblem, withPicturesAsParts } from '../../../src/smtp/outgoing-mime';
 
 // What breaks if this file fails: a message part that NAMES a file or a URL is
 // read or fetched by nodemailer, and what it gets back is mailed to whoever
@@ -144,6 +144,29 @@ describe('composeMime — never a file or a URL for any part', () => {
   });
 });
 
+describe('composeMime — who sees the Bcc people', () => {
+  const withBcc = { ...base, text: 'hi', bcc: 'secret@example.com' };
+
+  // Breaks (compose-5): everyone who gets the message reads who else got it
+  // unseen — whatever the options ask for.
+  it('never writes them into a message that is sent', async () => {
+    for (const options of [withBcc, { ...withBcc, keepBcc: true }]) {
+      const mime = (await composeMime(options)).toString('utf-8');
+      expect(mime).toContain('To: you@example.com');
+      // The header and the address, not the letters "bcc": a random Message-ID can hold those.
+      expect(mime).not.toMatch(/^(resent-)?bcc[ \t]*:/im);
+      expect(mime.toLowerCase()).not.toContain('secret@example.com');
+    }
+  });
+
+  // Breaks: a draft opened on another computer has silently lost them, and they
+  // never get the mail.
+  it('keeps them in the user\'s own draft copy', async () => {
+    const parsed = await simpleParser(await composeMime(withBcc, 'draft'));
+    expect(parsed.bcc).toMatchObject({ text: 'secret@example.com' });
+  });
+});
+
 describe('NO_EXTERNAL_CONTENT on a transport', () => {
   // Breaks: the transport-level switches do not reach the messages nodemailer
   // builds from sendMail options (it forces them onto every message's data),
@@ -225,5 +248,54 @@ describe('outgoingPartProblem', () => {
     expect(outgoingPartProblem(bytes, { bytes: true })).toBeNull();
     expect(outgoingPartProblem(view, { bytes: true })).toBeNull();
     expect(outgoingPartProblem({ attachments: [{ filename: 'a', content: { path: '/etc/hosts' } }] }, { bytes: true })).toBe('attachments[0].content');
+  });
+});
+
+describe('withPicturesAsParts', () => {
+  const PIXEL = 'iVBORw0KGgo=';
+  const png = `data:image/png;base64,${PIXEL}`;
+
+  // Breaks (W10): THE regression. The logo of a signature and every pasted or
+  // forwarded picture is an empty box in Gmail and Outlook.
+  it('moves every picture of the HTML into a part it names, each one once', () => {
+    const { html, pictures } = withPicturesAsParts(`<p>Hi</p><img class="logo" src="${png}"><IMG alt='x' SRC='${png}'><img src="data:image/jpeg;base64,/9j/"/>`, 'mine.example');
+    expect(pictures).toMatchObject([
+      { filename: 'picture1.png', contentType: 'image/png', contentDisposition: 'inline', content: Buffer.from(PIXEL, 'base64') },
+      { filename: 'picture2.jpg', contentType: 'image/jpeg' },
+    ]);
+    expect(html).toBe(`<p>Hi</p><img class="logo" src="cid:${pictures[0]!.cid}"><IMG alt='x' SRC='cid:${pictures[0]!.cid}'><img src="cid:${pictures[1]!.cid}"/>`);
+    expect(pictures[0]!.cid).toMatch(/^picture1\.[a-z0-9]+@mine\.example$/);
+    // Two messages never share an id: a reply quoting both would show one twice.
+    expect(withPicturesAsParts(`<img src="${png}">`, 'mine.example').pictures[0]!.cid).not.toBe(pictures[0]!.cid);
+  });
+
+  it('reads a picture written as text', () => {
+    const { pictures } = withPicturesAsParts('<img src="data:image/svg+xml,%3Csvg%2F%3E">', 'x');
+    expect(pictures).toMatchObject([{ filename: 'picture1.svg', contentType: 'image/svg+xml', content: Buffer.from('<svg/>') }]);
+  });
+
+  // Breaks: text the user wrote about such pictures is replaced, or a message
+  // with something unreadable in it cannot be sent.
+  it.each([
+    ['text that only looks like one', `<p>src="${png}"</p>`],
+    ['another attribute', `<img data-src="${png}">`],
+    ['a style', `<div style="background:url('${png}')">x</div>`],
+    ['no comma', '<img src="data:image/png;base64">'],
+    ['nothing in it', '<img src="data:image/png;base64,">'],
+    ['broken escapes', '<img src="data:image/svg+xml,%E0%A4%A">'],
+    ['no closing quote', `<img src="${png}`],
+    ['no picture at all', '<p>Hi</p>'],
+    ['', ''],
+  ])('leaves %s as it is', (_what, html) => {
+    expect(withPicturesAsParts(html, 'x')).toEqual({ html, pictures: [] });
+  });
+
+  // Breaks: a hostile quoted message freezes the send. Counted, not timed: every
+  // character is copied once.
+  it('stays in step with the size of the HTML', () => {
+    const many = `<img src="${png}">`.repeat(20_000);
+    const { html, pictures } = withPicturesAsParts(many, 'x');
+    expect(pictures).toHaveLength(1);
+    expect(html).toHaveLength(20_000 * `<img src="cid:${pictures[0]!.cid}">`.length);
   });
 });

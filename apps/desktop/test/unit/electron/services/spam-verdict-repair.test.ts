@@ -3,6 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 const runtimes = new Map<string, { storage: unknown; syncEngine: unknown }>();
 vi.mock('../../../../electron/shared', () => ({ getAllAccountRuntimes: () => runtimes }));
+// Its twin, the once-only repair of spam reports, has its own file (spam-report-repair.test.ts).
+vi.mock('../../../../electron/services/accounts-registry', () => ({ readOwnAddresses: () => new Set<string>() }));
+vi.mock('../../../../electron/services/core-db', async () => await import('../../../../electron/services/__testing__/fake-core-db'));
 
 import { unfileFromSpam } from '../../../../electron/services/spam-verdict-actions';
 import {
@@ -14,6 +17,7 @@ import {
   repairMessage,
   type RepairStorage,
 } from '../../../../electron/services/spam-verdict-repair';
+import { queueAnswers } from '../../../helpers/queue-answers';
 
 /**
  * The one-shot repair of verdicts written by two fixed bugs (v96): the IMAP
@@ -55,7 +59,7 @@ const email = (over: Partial<EmailRecord> = {}): EmailRecord => ({
 function fakes() {
   const updates: Array<[string, Record<string, unknown>]> = [];
   const storage = { updateEmail: vi.fn(async (id: string, u: Record<string, unknown>) => { updates.push([id, u]); }) };
-  const queue = { move: vi.fn<(s: string, uid: number, d: string) => Promise<unknown>>().mockResolvedValue(undefined) };
+  const queue = { move: vi.fn(queueAnswers()) };
   return { storage, queue, updates };
 }
 
@@ -73,7 +77,7 @@ describe('repairMessage', () => {
     expect(u.spamReasons).toBe('[]');
     expect(u.folderId).toBe('f-inbox');
     expect(u.tags).not.toContain('|spam|');
-    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move)
+    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1', { file: expect.any(Function) }); // CHANGED: + the row's id (re-filed before the move)
   });
 
   // Attachment reasons cannot be recomputed (no bytes): they stay charged,
@@ -118,7 +122,7 @@ describe('repairMessage', () => {
     const { storage, queue } = fakes();
     const r = await repairMessage(email({ aiProcessedAt: T0 }), 6, FOLDERS, storage, queue);
     expect(r.unfiled).toBe(true);
-    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1'); // CHANGED: + the row's id (re-filed before the move)
+    expect(queue.move).toHaveBeenCalledWith('Spam', 42, 'INBOX', 'e1', { file: expect.any(Function) }); // CHANGED: + the row's id (re-filed before the move)
   });
 
   // A repair corrects what the two bugs wrote; it does not judge afresh. A
@@ -178,7 +182,7 @@ describe('repairMessage', () => {
   // A failed server move is logged, never thrown: the local repair stands.
   it('survives a failing server move', async () => {
     const { storage, updates } = fakes();
-    const queue = { move: vi.fn().mockRejectedValue(new Error('offline')) };
+    const queue = { move: vi.fn(queueAnswers(() => { throw new Error('NO refused'); })) };
     await expect(repairMessage(email(), 6, FOLDERS, storage, queue)).resolves.toMatchObject({ unfiled: true });
     await new Promise((r) => setImmediate(r));
     expect(updates).toHaveLength(1);

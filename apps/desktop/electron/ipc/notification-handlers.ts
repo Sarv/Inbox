@@ -9,6 +9,7 @@ import { createLogger } from '@sarvinbox/core';
 import { app, ipcMain } from 'electron';
 
 import { readFocusStatus, systemFocusStatusDeps } from '../services/focus-status';
+import { noteInAppListening } from '../services/in-app-notices';
 import { setNotificationConfig, showTestNotification } from '../services/notification-service';
 import { ipcFailure } from '../utils/ipc-failure';
 
@@ -23,6 +24,9 @@ export function registerNotificationHandlers(): void {
       return ipcFailure('notifications:setConfig', error, 'Could not apply your notification settings.');
     }
   });
+
+  // The window shows in-app notices from now on (or no longer): what is due is kept until then.
+  ipcMain.handle('notifications:inAppListening', (event, on: unknown) => { noteInAppListening(event.sender, on === true); });
 
   // Fire a sample toast on demand — lets the user verify the OS/permission layer
   // and iterate on the notification look without waiting for real mail.

@@ -7,7 +7,7 @@ import {
   resolveWithinDir,
   SDK_HOST,
 } from '@sarvinbox/core';
-import { protocol } from 'electron';
+import { protocol, type WebContents } from 'electron';
 
 import { PANEL_SDK_FILENAME, PANEL_SDK_SOURCE } from './extension-panel-sdk';
 
@@ -63,8 +63,11 @@ let lookupExtension: PanelExtensionLookup = () => undefined;
  *  - no `connect-src` beyond `'self'`, so a panel cannot phone home with the
  *    mail it was shown. An extension that needs the network asks for
  *    `network:fetch` and does it in its module, where the host can see it.
- *  - `frame-ancestors 'self'` plus the app's own origin, so a panel page cannot
- *    be framed by anything else even if its URL leaks.
+ *  - `frame-ancestors 'self'` plus the app's own page, so a panel page cannot
+ *    be framed by anything else even if its URL leaks. A release loads its
+ *    window from a file, which has no origin to name: only the scheme source
+ *    `file:` matches it. Which local file may show a panel is then up to the
+ *    frame guard, and that admits the bundled page alone (navigation-policy.ts).
  *
  * `style-src` allows inline styles because a no-build panel is one HTML file
  * with a `<style>` block in it; `script-src` deliberately does not.
@@ -77,7 +80,6 @@ let lookupExtension: PanelExtensionLookup = () => undefined;
  * so naming it grants a panel nothing an extension could supply itself.
  */
 function panelContentSecurityPolicy(): string {
-  const frameAncestors = appOrigin && appOrigin !== 'null' ? `'self' ${appOrigin}` : `'self'`;
   return [
     "default-src 'none'",
     `script-src 'self' ${PANEL_SCHEME}://${SDK_HOST}`,
@@ -88,12 +90,21 @@ function panelContentSecurityPolicy(): string {
     "media-src 'self'",
     "form-action 'none'",
     "base-uri 'none'",
-    `frame-ancestors ${frameAncestors}`,
+    `frame-ancestors 'self'${appAncestor && ` ${appAncestor}`}`,
   ].join('; ');
 }
 
 /** The renderer's own origin — the only one allowed to fetch panel assets. */
 let appOrigin: string | null = null;
+
+/** The app's own page as a `frame-ancestors` source; empty when it cannot be named. */
+let appAncestor = '';
+
+function ancestorSource(url: string): string {
+  const origin = toOrigin(url);
+  if (origin && origin !== 'null') return origin;
+  return URL.canParse(url) && new URL(url).protocol === 'file:' ? 'file:' : '';
+}
 
 /** Reduce a loaded URL to the origin its documents will send. */
 function toOrigin(url: string): string | null {
@@ -210,6 +221,24 @@ export async function handlePanelRequest(request: Request): Promise<Response> {
   return new Response(new Uint8Array(body), { status: 200, headers });
 }
 
+/** Chromium's code for a load that something else replaced or that nobody waits for any more. */
+const ERR_ABORTED = -3;
+
+/**
+ * Report a panel page that this window could not load, by its extension. The
+ * frame is then an empty area with no word in it, and the page that shows it
+ * cannot see why: the frame is another origin.
+ */
+export function watchPanelLoads(contents: Pick<WebContents, 'on'>, report: (extensionId: string) => void): void {
+  contents.on('did-fail-load', (_event, errorCode, _description, url, isMainFrame) => {
+    if (isMainFrame || errorCode === ERR_ABORTED) return;
+    const ref = parsePanelUrl(url);
+    if (!ref || ref.host === SDK_HOST) return;
+    logger.warn(`[panel-protocol] a panel of ${ref.host} did not load (${errorCode})`);
+    report(ref.host);
+  });
+}
+
 /**
  * Wire the scheme up. Call once, inside `app.whenReady()`, after the extension
  * manager exists.
@@ -219,6 +248,7 @@ export async function handlePanelRequest(request: Request): Promise<Response> {
  */
 export function registerPanelProtocol(rendererUrl: string, lookup: PanelExtensionLookup): void {
   appOrigin = toOrigin(rendererUrl);
+  appAncestor = ancestorSource(rendererUrl);
   lookupExtension = lookup;
   protocol.handle(PANEL_SCHEME, handlePanelRequest);
   logger.info(`[panel-protocol] ${PANEL_SCHEME}:// registered`);

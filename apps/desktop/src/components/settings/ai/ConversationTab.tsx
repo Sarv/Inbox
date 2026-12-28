@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from 'react';
 
 import { syncBackgroundSplitToMain } from '../../../services/ai-features';
 import { loadAIFeatures, type AIProvider } from '../../../services/ai-service';
+import { requestConfirm } from '../../../store/confirm-service';
 import { useEmailStore } from '../../../store/email-store';
 import type { AIFeatureConfig } from '../types';
 import { AI_FEATURES_KEY } from '../types';
@@ -83,14 +84,10 @@ export function ConversationTab({ aiProviders }: ConversationTabProps) {
     void syncBackgroundSplitToMain();
   };
 
+  // The two switches under it keep their own values: they do nothing while this
+  // one is off (services/ai-features), and are as the user left them after it.
   const toggleFeature = () => {
-    const updated = { ...feature, enabled: !feature.enabled };
-    saveFeatureById('conversation-mode', updated);
-    // If disabling conversation mode, also disable sub-features
-    if (!updated.enabled) {
-      if (autoFeature.enabled) saveFeatureById('auto-chat-view', { ...autoFeature, enabled: false });
-      if (extractFeature.enabled) saveFeatureById('auto-chat-extract', { ...extractFeature, enabled: false });
-    }
+    saveFeatureById('conversation-mode', { ...feature, enabled: !feature.enabled });
   };
 
   const toggleAutoFeature = () => {
@@ -105,9 +102,11 @@ export function ConversationTab({ aiProviders }: ConversationTabProps) {
     accounts.find((account) => account.id === accountId)?.email || accountId;
 
   const handleClearCache = async () => {
-    if (!confirm('Clear the saved AI splits in every account? Each looped-in conversation is split again the next time it needs it. This cannot be undone.')) {
-      return;
-    }
+    if (!await requestConfirm({
+      title: 'Clear the saved AI splits in every account?',
+      message: 'Each looped-in conversation is split again the next time it needs it. This cannot be undone.',
+      confirmLabel: 'Clear',
+    })) return;
     if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
     clearTimerRef.current = null;
     setClearing(true);

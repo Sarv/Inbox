@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { addProvider, aiProviderFetch, hydrateAiSecrets, loadAISettings, removeProvider } from '../../../../src/services/ai-service';
+import { addProvider, aiProviderFetch, hydrateAiSecrets, loadAISettings, makeAICompletion, removeProvider } from '../../../../src/services/ai-service';
 
 // The renderer also renders untrusted email HTML, so it never holds a SAVED AI
 // key (CASA H-1) or a Sarv access token (CASA I-2 — that token is also the Sarv
@@ -103,9 +103,158 @@ describe('aiProviderFetch — direct requests', () => {
 
   // Keyless Custom services are supported; any other keyless provider is a clear error.
   it('sends no auth for a keyless Custom service and refuses a keyless OpenAI one', async () => {
-    await aiProviderFetch({ id: 'c', type: 'custom', name: 'Local', apiKey: '' }, 'http://localhost:8080/v1/x', {});
+    // Over https: plain http to this computer goes through main (next test).
+    await aiProviderFetch({ id: 'c', type: 'custom', name: 'Ours', apiKey: '' }, 'https://models.ours.example/v1/x', {});
     expect(fetchMock.mock.calls[0][1].headers).toEqual({});
     await expect(aiProviderFetch({ id: 'o', type: 'openai', name: 'OpenAI', apiKey: '' }, 'https://api.openai.com/v1/x', {})).rejects.toThrow(/missing/);
+  });
+});
+
+describe('aiProviderFetch — a model server on this computer', () => {
+  // Breaks: the released app cannot use Ollama or LM Studio at all: its page policy lets
+  // the window reach no http address (test/unit/vite/app-csp.test.ts), and a dev build has
+  // no policy, so nobody sees it there.
+  it.each([
+    ['a typed key', { apiKey: 'typed' }, 'http://127.0.0.1:1234/v1/models'],
+    ['no key', { apiKey: '' }, 'http://localhost:11434/v1/chat/completions'],
+    ['the IPv6 address', { apiKey: '' }, 'http://[::1]:11434/v1/models'],
+  ])('is asked through main with %s, never by the window', async (_what, key, url) => {
+    const res = await aiProviderFetch({ id: 'onboarding-test', type: 'custom', name: 'Local', ...key }, url, { method: 'GET' });
+    expect(res.status).toBe(200);
+    expect(proxyFetch).toHaveBeenCalledWith(expect.objectContaining({ url, method: 'GET', local: key }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // Breaks: a saved key is typed out to main as "local" (it is main's), or a provider that
+  // needs a key is sent without one.
+  it('leaves saved keys to main and still refuses a missing key', async () => {
+    await aiProviderFetch({ ...saved, type: 'custom' }, 'http://127.0.0.1:1234/v1/models', { method: 'GET' });
+    expect(proxyFetch.mock.calls[0]![0]).not.toHaveProperty('local');
+    await expect(aiProviderFetch({ id: 'o', type: 'openai', name: 'OpenAI', apiKey: '' }, 'http://127.0.0.1:1234/v1/models', {})).rejects.toThrow(/missing/);
+    expect(proxyFetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * CASA 6.2.1: a direct request (a keyless Custom server, a key just typed) used to
+ * hand the server's own error body, the browser's error text or the JSON parser's
+ * message to the caller, which shows it. Main already stops these for a saved key.
+ */
+describe('aiProviderFetch — direct requests keep the server\'s words out', () => {
+  const custom = { id: 'c', type: 'custom' as const, name: 'Ours', apiKey: '' };
+  const SENTINEL = 'SENTINEL: prompt "Dear Neha" at 10.1.2.3';
+  const direct = () => aiProviderFetch(custom, 'https://models.ours.example/v1/x', {});
+
+  // Breaks: an AI server's own reply (it can quote the mail that was sent) is
+  // shown in the composer or the AI settings, or the status and the wait time the
+  // retry rules read are lost.
+  it.each([
+    [500, JSON.stringify({ message: SENTINEL }), {}, 'server err'],
+    [403, JSON.stringify({ error: { message: SENTINEL, code: SENTINEL } }), {}, 'API key'],
+    [429, SENTINEL, { 'retry-after': '7' }, 'rate'],
+    [402, JSON.stringify({ error: 'insufficient_balance', message: SENTINEL }), {}, 'credit'],
+  ])('answers a %i with a fixed sentence, its status and headers', async (status, body, headers, words) => {
+    fetchMock.mockResolvedValueOnce(new Response(body, { status, headers: headers as Record<string, string> }));
+    const res = await direct();
+    expect(res.status).toBe(status);
+    expect(res.headers.get('retry-after')).toBe((headers as Record<string, string>)['retry-after'] ?? null);
+    expect(res.headers.get('content-type')).toBe('application/json');
+    const text = await res.text();
+    expect(text).not.toContain('SENTINEL');
+    const answer = JSON.parse(text) as { error?: string; error_description: string };
+    expect(answer.error_description.toLowerCase()).toContain(words.toLowerCase());
+    expect(answer.error).toBe(status === 402 ? 'insufficient_balance' : undefined);
+  });
+
+  // Breaks: a body that breaks off mid-read turns a refused request into an
+  // unexplained error, or a 304 (which may carry no body) throws.
+  it('copes with an error body that cannot be read, and passes a 304 through', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 503, headers: new Headers(), text: async () => { throw new Error(SENTINEL); } });
+    const broken = await direct();
+    expect(broken.status).toBe(503);
+    expect(await broken.text()).toContain('temporarily unavailable');
+    const notModified = new Response(null, { status: 304 });
+    fetchMock.mockResolvedValueOnce(notModified);
+    expect(await direct()).toBe(notModified);
+  });
+
+  // Breaks: the browser's own error text is shown ("Failed to fetch"), a
+  // cancelled request is reported as a broken connection, or the retry on a
+  // network failure (it looks for a TypeError) stops working.
+  it('says one sentence when the server cannot be reached, and leaves a cancel alone', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError(SENTINEL));
+    const failure = await direct().catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(TypeError);
+    expect((failure as Error).message).toBe('Could not reach the AI provider. Check your connection and try again.');
+    const cancelled = Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' });
+    fetchMock.mockRejectedValueOnce(cancelled);
+    await expect(direct()).rejects.toBe(cancelled);
+  });
+
+  const UNREADABLE = 'The AI provider sent an answer that could not be read. Check its address and model in AI → Providers.';
+  const complete = (type: 'custom' | 'gemini', answer: () => Response) => {
+    fetchMock.mockImplementation(async () => answer());
+    localStorage.setItem('sarvinbox-ai-settings', JSON.stringify({ providers: [
+      type === 'gemini'
+        ? { id: 'g', type, name: 'G', apiKey: 'synthetic-key', model: 'm', isDefault: true }
+        : { id: 'c', type, name: 'L', apiKey: '', model: 'm', baseUrl: 'https://models.ours.example/v1', isDefault: true },
+    ] }));
+    return makeAICompletion({ systemPrompt: 's', userPrompt: 'u' });
+  };
+  // Breaks: an "OK" answer that is not a completion (a login page, another
+  // API's JSON) shows the parser's message, which quotes the page, or a crash.
+  it.each([
+    ['custom', '<html>SENTINEL</html>'], ['custom', '{"detail":"SENTINEL"}'], ['custom', 'null'], ['gemini', '<html>SENTINEL</html>'],
+  ] as const)('says a %s answer could not be read: %s', async (type, body) => {
+    await expect(complete(type, () => new Response(body, { status: 200 }))).rejects.toThrow(UNREADABLE);
+  });
+
+  // Some models (reasoning ones) send the text as a list of parts.
+  // Breaks: the composer or an extension is told "….trim is not a function".
+  it.each([
+    ['custom', { choices: [{ message: { content: [{ type: 'text', text: 'SENTINEL' }] } }] }],
+    ['gemini', { candidates: [{ content: { parts: [{ text: { value: 'SENTINEL' } }] } }] }],
+  ] as const)('says a %s answer that is not text could not be read', async (type, body) => {
+    await expect(complete(type, () => new Response(JSON.stringify(body), { status: 200 }))).rejects.toThrow(UNREADABLE);
+  });
+
+  // Breaks: a connection that drops halfway through the answer is blamed on the
+  // provider's address and model, so the user changes settings that are right.
+  it.each(['custom', 'gemini'] as const)('says a %s answer that broke off is the connection, not the settings', async (type) => {
+    const cutOff = () => new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode('{"choices":[{"message":{"content":"SENTINEL')); },
+      pull(c) { c.error(new TypeError(SENTINEL)); },
+    }), { status: 200 });
+    const failure = await complete(type, cutOff).catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(TypeError);
+    expect((failure as Error).message).toBe('Could not reach the AI provider. Check your connection and try again.');
+  });
+
+  // Breaks: a refusal that quotes the user's own draft tells them their AI
+  // provider is out of credits, only because the draft says "billing".
+  it.each([
+    ['custom', 422, 'The AI provider rejected the request (HTTP 422). Check your provider settings.'],
+    ['gemini', 400, 'The AI provider rejected the request (HTTP 400). Check your provider settings.'],
+  ] as const)('does not read a %s refusal\'s sentence out of the quoted draft', async (type, status, sentence) => {
+    const quoting = JSON.stringify({ error: { message: 'Invalid input: "please update our billing address and top up"' } });
+    await expect(complete(type, () => new Response(quoting, { status }))).rejects.toThrow(sentence);
+  });
+
+  // Breaks: a server or a proxy that answers with a number outside HTTP's own
+  // range (999) shows "Failed to construct 'Response'…", also to an extension.
+  it('takes a status no Response can carry for a server error', async () => {
+    const odd = { ok: false, status: 999, headers: new Headers(), text: async () => SENTINEL } as unknown as Response;
+    fetchMock.mockResolvedValueOnce(odd);
+    expect((await direct()).status).toBe(500);
+    await expect(complete('custom', () => odd)).rejects.toThrow('The AI provider returned a server error.');
+  });
+
+  // Breaks: a request cancelled while its answer is being read is reported as a
+  // bad answer, so "Cancel" shows an error.
+  it('leaves a cancel during the answer a cancel', async () => {
+    const cancelled = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    await expect(complete('custom', () => ({ ok: true, status: 200, headers: new Headers(), json: async () => { throw cancelled; } }) as unknown as Response))
+      .rejects.toThrow(/abort|cancel|timed out/i);
   });
 });
 

@@ -10,12 +10,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  *     can take its own card away and cannot take away anyone else's,
  *   - nothing is sent for a dismiss whose id is unusable,
  *   - a panel request and a message-open request reach their own channels and
- *     carry the extension's id, so the renderer can tell whose request it is.
+ *     carry the extension's id, so the renderer can tell whose request it is,
+ *   - a card raised while no window is listening waits for one,
+ *   - a message named without its account gets the account it is in.
  */
 
 const h = vi.hoisted(() => ({
   sent: [] as Array<{ channel: string; payload: unknown }>,
   warnings: [] as string[],
+  /** Which account holds which message. */
+  accountOf: new Map<string, string>(),
 }));
 
 // The real sanitiser, imported straight from core SRC: it is pure (no imports of
@@ -45,6 +49,8 @@ vi.mock('../../../../electron/shared', () => ({
     h.sent.push({ channel, payload });
     return true;
   },
+  findStorageForEmail: (emailId: string) => h.accountOf.get(emailId) ?? null,
+  getAccountIdForStorage: (storage: string | null) => storage,
 }));
 
 import {
@@ -52,7 +58,10 @@ import {
   EXTENSION_NOTIFY_CHANNEL,
   EXTENSION_OPEN_MESSAGE_CHANNEL,
   EXTENSION_OPEN_PANEL_CHANNEL,
+  HELD_BACK_CARD,
+  MAX_HELD_CARDS,
   createExtensionUIBackend,
+  dismissHeldBackCard,
   noteWindowGone,
   takeHeldProblems,
 } from '../../../../electron/services/extension-ui-backend';
@@ -69,6 +78,8 @@ function makeBackend() {
 beforeEach(() => {
   h.sent.length = 0;
   h.warnings.length = 0;
+  h.accountOf.clear();
+  takeHeldProblems(); // whatever an earlier test left waiting, and a window that listens
 });
 
 describe('createExtensionUIBackend - notify', () => {
@@ -235,6 +246,21 @@ describe('openMessage', () => {
     });
   });
 
+  // Regression: the window looks for a message in the active account, so one named without its
+  // account did not open when it was in another: the button did nothing.
+  it('fills in the account the message is in', () => {
+    h.accountOf.set('email-1', 'home');
+    const { backend, sent } = makeBackend();
+
+    backend.openMessage!('otp-code', 'email-1');
+    backend.openMessage!('otp-code', 'email-1', 'named-by-the-extension');
+    backend.notify('otp-code', { id: 'c', title: 'T', emailId: 'email-1' });
+    backend.notify('otp-code', { id: 'c', title: 'T', emailId: 'email-1', accountId: 'named-by-the-extension' });
+    backend.notify('otp-code', { id: 'c', title: 'T' });
+
+    expect(sent.map((entry) => entry.payload.accountId)).toEqual(['home', 'named-by-the-extension', 'home', 'named-by-the-extension', undefined]);
+  });
+
   it('sends nothing without a message id', () => {
     const { backend, sent } = makeBackend();
 
@@ -331,5 +357,104 @@ describe('a card about an extension that is not working', () => {
     backend.reportProblem?.('old', { id: '', title: '' });
     expect(takeHeldProblems()).toEqual([]);
     expect(sent).toEqual([]);
+  });
+});
+
+describe('a card raised before anyone could see it', () => {
+  beforeEach(() => noteWindowGone());
+  const titles = () => takeHeldProblems().map((card) => card.title);
+
+  // Regression: "your trial ends in 3 days", raised while the app was starting, was lost, and
+  // the extension had noted it as given, so it was never said again.
+  it('waits for the window, and is handed over once', () => {
+    const { backend } = makeBackend();
+    backend.notify('receipts', { id: 'renewal', title: 'Trial ends in 3 days' });
+
+    expect(titles()).toEqual(['Trial ends in 3 days']);
+    expect(titles()).toEqual([]);
+  });
+
+  // Regression: a card the reader has seen and closed comes back with the next window.
+  it('is not kept once a window is listening', () => {
+    const { backend } = makeBackend();
+    takeHeldProblems();
+    backend.notify('receipts', { id: 'renewal', title: 'Seen' });
+    expect(titles()).toEqual([]);
+  });
+
+  // Regression: with the window closed on macOS the push reaches nobody.
+  it('waits when there is no window to push to, even if one was listening', () => {
+    takeHeldProblems();
+    createExtensionUIBackend(() => false).notify('receipts', { id: 'renewal', title: 'Later' });
+    expect(titles()).toEqual(['Later']);
+  });
+
+  // Regression: a code that ran out while nothing was open is shown as if it still worked.
+  it('is dropped when its time ran out meanwhile', () => {
+    const { backend } = makeBackend();
+    const expiresAt = Date.now() + 60_000;
+    backend.notify('otp-code', { id: 'old', title: 'Expired code', expiresAt });
+    backend.notify('receipts', { id: 'renewal', title: 'Still true' });
+
+    expect(takeHeldProblems(expiresAt + 1).map((card) => card.title)).toEqual(['Still true']);
+  });
+
+  // Regression: a card its extension took back while nobody was listening is shown anyway.
+  it('is dropped when its extension takes it back', () => {
+    const { backend } = makeBackend();
+    backend.notify('otp-code', { id: 'code', title: 'Used on another device' });
+    backend.notify('vip', { id: 'code', title: "Another extension's" });
+    backend.dismiss('otp-code', 'code');
+    expect(titles()).toEqual(["Another extension's"]);
+  });
+
+  // Regression: a window opened after a day away starts under a pile of cards, or an updated
+  // card is shown twice.
+  it('keeps only the newest few, and one per card id', () => {
+    const { backend } = makeBackend();
+    for (let n = 1; n <= MAX_HELD_CARDS + 2; n += 1) backend.notify('receipts', { id: `c${n}`, title: `Card ${n}` });
+    backend.notify('receipts', { id: 'c3', title: 'Card 3, corrected' });
+
+    const held = titles();
+    expect(held).toHaveLength(MAX_HELD_CARDS);
+    expect(held).toEqual(['Card 4', 'Card 5', 'Card 6', 'Card 7', 'Card 3, corrected']);
+  });
+
+  // Regression: ordinary cards push out the one saying that an extension stopped working, or
+  // bury it: the window puts what it is handed last on top.
+  it('never costs a card about an extension that is not working', () => {
+    const { backend } = makeBackend();
+    backend.reportProblem?.('old', { id: 'extension-problem', title: 'Old has a problem' });
+    for (let n = 1; n <= MAX_HELD_CARDS + 2; n += 1) backend.notify('receipts', { id: `c${n}`, title: `Card ${n}` });
+    const handedOver = titles();
+    expect(handedOver).toHaveLength(MAX_HELD_CARDS + 1);
+    expect(handedOver.at(-1)).toBe('Old has a problem');
+  });
+});
+
+describe('the card about extensions that did not start', () => {
+  const raise = (backend: ReturnType<typeof makeBackend>['backend']) => backend.reportProblem?.(HELD_BACK_CARD.source, { id: HELD_BACK_CARD.id, title: 'Extensions did not start' });
+
+  // Regression: the user turned them on again and the notice stays on screen, or comes back with the next window.
+  it('is taken off the screen by the id it was shown with, and out of the waiting ones', () => {
+    const { backend, sent } = makeBackend();
+    raise(backend);
+    dismissHeldBackCard((channel, payload) => { sent.push({ channel, payload }); return true; });
+    expect(sent.map(({ channel, payload }) => [channel, payload.id])).toEqual([[EXTENSION_NOTIFY_CHANNEL, sent[0].payload.id], [EXTENSION_DISMISS_CHANNEL, sent[0].payload.id]]);
+
+    noteWindowGone();
+    raise(backend);
+    backend.reportProblem?.('old', { id: 'extension-problem', title: 'Old has a problem' });
+    dismissHeldBackCard();
+    expect(takeHeldProblems().map((card) => card.title)).toEqual(['Old has a problem']);
+  });
+
+  // Regression: an extension takes back the card that says it is broken, before anybody has seen it.
+  it('is the only one that can be taken back while it waits', () => {
+    const { backend } = makeBackend();
+    noteWindowGone();
+    backend.reportProblem?.('old', { id: 'extension-problem', title: 'Old has a problem' });
+    backend.dismiss('old', 'extension-problem');
+    expect(takeHeldProblems().map((card) => card.title)).toEqual(['Old has a problem']);
   });
 });

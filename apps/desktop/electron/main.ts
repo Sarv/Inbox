@@ -28,17 +28,21 @@ import { join } from 'path';
 import { pathToFileURL } from 'url';
 
 import { accountLogLabel, SyncEngine, ExtensionManager, createLogger, errorDiagnostic, getEventBus, getLogLevel, setLogLevel, isConnectionError, raiseAutoSelectFamilyAttemptTimeout } from '@sarvinbox/core';
-import { SQLiteStorage } from '@sarvinbox/storage-node';
-import { app, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, protocol, session } from 'electron';
+import { isDatabaseDamage, isFileRefused, SQLiteStorage } from '@sarvinbox/storage-node';
+import { app, autoUpdater, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, protocol, session } from 'electron';
+
+import { setSystemClock, type SystemClock } from '../src/utils/clock';
 
 import { registerAllHandlers } from './ipc';
-import { sendEmailFromMain, appendSentCopy, connectSavedSendingAccount } from './ipc/smtp-handlers';
+import { sendEmailFromMain, appendSentCopy, connectSavedSendingAccount, newOutboxMessageId, sentDraftsRemoved } from './ipc/smtp-handlers';
+import { APP_COMMAND_CHANNEL, buildFileMenu, keepAppCommand, settingsItem, type AppCommand } from './menu/app-commands';
 import { buildViewMenu } from './menu/view-menu';
 import { initSentryMain, captureFatal } from './sentry';
 import {
   seedAccountRegistryFromDurableStores,
   getRegistryActiveAccountId,
   readRegistryAccounts,
+  readOwnAddresses,
   listRegistryAccounts,
   cleanupMigratedLegacyFiles,
   resolveAccountEmail,
@@ -47,15 +51,19 @@ import {
   PRIMARY_DB_FILE,
   activatePersistedAccount,
   loadPrimaryAccountId,
+  mailboxHooks,
+  openMailbox,
   cleanupOrphanedAccountDbs,
+  keptAttachmentFolders,
   cleanupStaleUserDataArtifacts,
 } from './services/accounts-runtime';
 import { loadAgentConfig } from './services/agent-config-store';
 import { getAllAiSecrets } from './services/ai-secret-store';
 import { createAntivirusDesktopBackend } from './services/antivirus-desktop-backend';
+import { mendScannerExtension } from './services/antivirus-extension-files';
+import { installDefaultAntivirusExtension } from './services/antivirus-onboarding';
 import { cleanupOrphanedAttachmentStores } from './services/attachment-cache';
 import { migrateLegacyAttachmentCache } from './services/attachment-cache-legacy';
-import { attachmentScanRequired } from './services/attachment-download-protection';
 import { getAttachmentPreviewProtection } from './services/attachment-preview-protection';
 import {
   ATTACHMENT_SCHEME_PRIVILEGES,
@@ -69,6 +77,7 @@ import { startCalendarMailSync, stopCalendarMailSync } from './services/calendar
 import { startContactEnrichmentScheduler, stopContactEnrichmentScheduler } from './services/contact-enrichment-scheduler';
 import { startConversationScheduler, stopConversationScheduler } from './services/conversation-extraction-scheduler';
 import { backupCoreDb } from './services/core-db';
+import { ensureCoreDbForStartup } from './services/core-db-recovery';
 import { getDbEncryptionKey } from './services/db-key-store';
 import { describeDevSessionReset, resetDevSessionCaches } from './services/dev-session-reset';
 import { installEmailImageRequestHandlers } from './services/email-image-requests';
@@ -79,6 +88,7 @@ import {
   heldBackNotice,
   setExtensionCrashGuard,
   watchForCleanExit,
+  watchWindowForCleanExit,
 } from './services/extension-crash-guard';
 import { createExtensionMailBackend } from './services/extension-mail-backend';
 import { installSystemExtensions } from './services/extension-marketplace';
@@ -86,9 +96,10 @@ import { createExtensionNetworkBackend } from './services/extension-network-back
 import {
   PANEL_SCHEME_PRIVILEGES,
   registerPanelProtocol,
+  watchPanelLoads,
 } from './services/extension-panel-protocol';
 import { createSandboxChannel, SANDBOX_SCHEME_PRIVILEGES } from './services/extension-runtime';
-import { createExtensionUIBackend, noteWindowGone } from './services/extension-ui-backend';
+import { createExtensionUIBackend, HELD_BACK_CARD, noteWindowGone } from './services/extension-ui-backend';
 import { startExtensionWorkflowRunner, stopExtensionWorkflowRunner } from './services/extension-workflow-runner';
 import { openExternalUrl } from './services/external-link-gate';
 import { calendarFileErrorBox, getExternalOpenService } from './services/external-open-service';
@@ -99,22 +110,31 @@ import { useSystemHostResolver } from './services/host-resolver';
 import { startLocalCalendarReminders, stopLocalCalendarReminders } from './services/local-calendar-reminders';
 import { initializeLocalDataReset, isLocalDataResetRestarting, localDataResetErrorBox } from './services/local-data-reset';
 import { offerMoveToApplications } from './services/mac-install-location';
+import { askAboutMailboxes, replaceDamagedMailboxes, startMailboxRecovery } from './services/mailbox-recovery';
 import { ensureNativeSqliteLoadable } from './services/native-abi-guard';
 import { installNativeAttachmentDownloadGuard } from './services/native-attachment-download-guard';
 import { startNotificationService, stopNotificationService } from './services/notification-service';
 import { startOAuthRefreshScheduler, stopOAuthRefreshScheduler } from './services/oauth-refresh-scheduler';
 import { initializeOAuth, abortInFlightTokenRefreshes } from './services/oauth-service';
 import { isOsBackedEncryption, secretStorageDescription } from './services/os-encryption';
-import { initOutbox, stopOutbox, rebindOutboxStorage } from './services/outbox-service';
+import { initOutbox, noteOutboxWindowGone, stopOutbox, rebindOutboxStorage } from './services/outbox-service';
 import { attachAutocrypt } from './services/pgp-service';
 import { loadPipelineAIConfigSync } from './services/pipeline-ai-config-store';
-import { startPipelineEventPersister, stopPipelineEventPersister } from './services/pipeline-event-persister';
 import { bootPipelineConfig } from './services/pipeline-init-config';
 import { attachReputation } from './services/reputation-service';
+import { attachmentScanRequiredNow } from './services/scanners-in-use';
 import { migrateSecureCredsFromFile } from './services/secure-credential-store';
 import { relaunchForSecureStorage, restoreSecureStorageLaunchInputs } from './services/secure-storage-relaunch';
 import { ensureSecureStorageForStartup, reportStartupInitializationFailure } from './services/secure-storage-startup';
 import { startSenderIdentityScheduler, stopSenderIdentityScheduler } from './services/sender-identity-service';
+import {
+  endOnSignals,
+  keepMessagesWhenClosing,
+  quitInOrder,
+  registerShutdownHandlers,
+  restartInOrder,
+  watchForUpdateRestart,
+} from './services/shutdown-order';
 import {
   defaultDevReclaimDeps,
   defaultHeartbeatDeps,
@@ -138,9 +158,12 @@ import { startSnoozeChecker, stopSnoozeChecker } from './services/snooze-checker
 import { startSpamReputationScheduler, stopSpamReputationScheduler } from './services/spam-reputation-service';
 import { startSpamVerdictRepair, stopSpamVerdictRepair } from './services/spam-verdict-repair';
 import { startStartupThreadRepair, stopStartupThreadRepair } from './services/startup-thread-repair';
+import { readSystemClock } from './services/system-clock';
 import { initializeUnifiedPipeline, stopUnifiedPipeline } from './services/unified-pipeline-service';
 import { checkForUpdates, startUpdateService, stopUpdateService } from './services/update-service';
+import { closeUpgradeWindow, hideUpgradeWindow } from './services/upgrade-window';
 import { captureRegistryForLegacyBinding } from './services/vault-credentials';
+import { startWaitingDraftUpload, stopWaitingDraftUpload } from './services/waiting-draft-upload';
 import {
   setMainWindow,
   getMainWindow,
@@ -165,6 +188,7 @@ import { initFileLogger, flushFileLogger, muteTerminalOutput, appendExternalLog 
 import { installIpcSenderGuard } from './utils/ipc-sender-guard';
 import { loadDotEnv, defaultDotEnvPaths } from './utils/load-env';
 import { logPath } from './utils/log-path';
+import { isReplacingMainWindow, MAIN_WINDOW_PLACE, removeOldMainWindow } from './utils/main-window-place';
 import { mainWindowWebPreferences } from './utils/main-window-preferences';
 import { installNavigationGuards, installWindowOpenGuard } from './utils/navigation-guards';
 import { installPermissionPolicy } from './utils/permission-policy';
@@ -305,17 +329,6 @@ const APP_VERSION = packageJson.version;
 // storage.close() on shutdown, otherwise pending ticks hit a closed DB
 // and log "Storage not initialized". Idempotent — safe to call twice.
 let backgroundTimersStopped = false;
-// The one teardown step that is asynchronous (a final DB write). Awaited by
-// awaitBackgroundTimerShutdown() on the quit path; ignored elsewhere, where
-// losing a buffered log batch is acceptable.
-let pendingPersisterFlush: Promise<void> | null = null;
-
-/** Await the async part of stopBackgroundTimers(). Safe to call more than once. */
-async function awaitBackgroundTimerShutdown(): Promise<void> {
-  const pending = pendingPersisterFlush;
-  pendingPersisterFlush = null;
-  if (pending) await pending.catch(() => { /* shutdown: never block on a log write */ });
-}
 
 function stopBackgroundTimers(): void {
   if (backgroundTimersStopped) return;
@@ -333,15 +346,11 @@ function stopBackgroundTimers(): void {
   try { stopSenderIdentityScheduler(); } catch {}
   try { stopSpamReputationScheduler(); } catch {}
   try { stopBodyRehealScheduler(); } catch {}
-  // Returns a promise: its final flush is a DB write, so the shutdown path must
-  // await it or the last batch of pipeline events dies in the buffer. Captured
-  // here (this function is sync and called from several places) and awaited by
-  // the async teardown below via awaitBackgroundTimerShutdown().
-  try { pendingPersisterFlush = stopPipelineEventPersister(); } catch {}
   try { stopUnifiedPipeline(); } catch {}
   try { stopNotificationService(); } catch {}
   try { stopLocalCalendarReminders(); } catch {}
   try { stopCalendarMailSync(); } catch {}
+  try { stopWaitingDraftUpload(); } catch {}
   try { stopUpdateService(); } catch {}
   try { stopOAuthRefreshScheduler(); } catch {}
 }
@@ -370,6 +379,15 @@ const viewMenu = buildViewMenu((clickedWindow, command) => {
   target?.webContents.send('appearance:zoom-command', command);
 }, { devTools: isDev });
 
+// New Message and Settings… (menu/app-commands.ts). The window fetches the command;
+// on macOS there may be none, and then it is opened for it.
+const runAppCommand = (command: AppCommand): void => {
+  keepAppCommand(command);
+  showExternalOpenWindow();
+  getMainWindow()?.webContents.send(APP_COMMAND_CHANNEL);
+};
+const fileMenu = buildFileMenu(runAppCommand);
+
 const checkForUpdatesItem: Electron.MenuItemConstructorOptions = {
   // The ellipsis is the platform convention for "this opens something".
   label: 'Check for Updates...',
@@ -390,6 +408,8 @@ if (process.platform === 'darwin') {
       // rather than in Help where Windows and Linux expect it.
       checkForUpdatesItem,
       { type: 'separator' },
+      settingsItem(runAppCommand),
+      { type: 'separator' },
       { role: 'services' },
       { type: 'separator' },
       { role: 'hide', label: `Hide ${APP_NAME}` },
@@ -402,7 +422,7 @@ if (process.platform === 'darwin') {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       appMenu,
-      { role: 'fileMenu' },
+      fileMenu,
       { role: 'editMenu' },
       viewMenu,
       { role: 'windowMenu' },
@@ -411,7 +431,7 @@ if (process.platform === 'darwin') {
 } else {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
-      { role: 'fileMenu' },
+      fileMenu,
       { role: 'editMenu' },
       viewMenu,
       { role: 'windowMenu' },
@@ -521,29 +541,40 @@ process.on('unhandledRejection', (reason: any) => {
   flushFileLogger();
 });
 
+/** Read again for each window, so that a changed setting of the computer is picked up; main's own texts follow it. */
+function clockForWindow(): SystemClock {
+  const clock = readSystemClock();
+  setSystemClock(clock);
+  return clock;
+}
+
 /**
  * Create main window
  */
 function createWindow(): void {
+  removeOldMainWindow(getMainWindow());
   const mainWindow = new BrowserWindow({
+    ...MAIN_WINDOW_PLACE,
     width: 1200,
     height: 800,
     minWidth: 800,
     minHeight: 600,
     center: true,
-    webPreferences: mainWindowWebPreferences({ preload: join(__dirname, 'preload.js'), isDev }),
+    webPreferences: mainWindowWebPreferences({ preload: join(__dirname, 'preload.js'), isDev, clock: clockForWindow() }),
     title: 'Sarv Inbox',
     show: false,
     icon: resolveAppIconPath(__dirname, isDev),
   });
 
   setMainWindow(mainWindow);
+  keepMessagesWhenClosing(mainWindow);
+  watchWindowForCleanExit(mainWindow);
 
   // Chromium PDF/media controls use session downloads instead of the attachment IPC.
   // Install before navigation, and tie the listener to this window's lifecycle.
   const removeNativeDownloadGuard = installNativeAttachmentDownloadGuard(mainWindow.webContents.session, {
     inboxWebContents: () => mainWindow.isDestroyed() ? undefined : mainWindow.webContents,
-    scanningRequired: () => attachmentScanRequired(getExtensionManager()),
+    scanningRequired: attachmentScanRequiredNow,
     notifyBlocked: () => dialog.showMessageBox(mainWindow, {
       type: 'info',
       title: 'Attachment download protected',
@@ -593,9 +624,14 @@ function createWindow(): void {
 
   // Both navigation guards share one decision (electron/utils/navigation-policy.ts).
   installNavigationGuards(mainWindow.webContents, APP_URL, leaveWindow);
+  // A panel that does not load says so where it would have been.
+  watchPanelLoads(mainWindow.webContents, (extensionId) => {
+    if (!mainWindow.isDestroyed()) mainWindow.webContents.send('extensions:panelFailed', { extensionId });
+  });
 
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
+    closeUpgradeWindow();
     // Open DevTools AFTER the window is visible, docked to the right. Opening it
     // earlier (during createWindow, while the window is still `show: false`)
     // docked into a not-yet-visible window, so it never appeared. Docked mode
@@ -607,9 +643,13 @@ function createWindow(): void {
 
   mainWindow.on('closed', () => {
     noteWindowGone();
+    noteOutboxWindowGone();
     removeNativeDownloadGuard();
     setMainWindow(null);
   });
+
+  // What there is to say about a mailbox that cannot be read waits for a window.
+  askAboutMailboxes();
 }
 
 /**
@@ -639,10 +679,19 @@ async function initializeStorage(): Promise<void> {
     // (accounts-runtime) get the modest default so N accounts don't multiply
     // into a huge footprint.
     cacheSizeKb: 32768, // 32 MB
+    ownAddresses: readOwnAddresses,
     providerHost: listRegistryAccounts().find((account) => account.id === loadPrimaryAccountId())?.imapConfig?.host,
+    ...mailboxHooks(PRIMARY_DB_FILE, loadPrimaryAccountId),
   });
 
-  await storage.initialize();
+  try {
+    await openMailbox(storage, PRIMARY_DB_FILE, loadPrimaryAccountId());
+  } catch (error) {
+    // One mailbox that is damaged, locked or may not be opened: the user is told, and the other accounts work.
+    if (!isDatabaseDamage(error) && !isFileRefused(error)) throw error;
+    logger.error('[Main] The legacy mailbox cannot be read; the app starts without it:', errorDiagnostic(error));
+    return;
+  }
   setStorage(storage);
   // Same wiring as the per-account runtimes: a badge the drain repairs must
   // reach the sidebar without waiting for the user's next action.
@@ -734,7 +783,7 @@ async function initializeAccountRegistry(): Promise<void> {
     const removed = cleanupOrphanedAccountDbs({ keepAccountIds });
     if (removed.length) logger.info(`[Main] Cleaned ${removed.length} orphaned DB file(s):`, removed.join(', '));
     // The same keep-set and rules for the accounts' cached attachments.
-    void cleanupOrphanedAttachmentStores(keepAccountIds)
+    void cleanupOrphanedAttachmentStores(keepAccountIds, { keepFolders: keptAttachmentFolders() })
       .then((count) => { if (count) logger.info(`[Main] Cleaned ${count} orphaned attachment folder(s)`); })
       .catch((e) => logger.warn('[Main] Orphaned attachment cleanup failed:', (e as Error)?.message));
   } catch (e) {
@@ -837,7 +886,7 @@ async function initializeExtensionManager(): Promise<void> {
     : null;
   if (crashGuard) {
     setExtensionCrashGuard(crashGuard);
-    watchForCleanExit(crashGuard, { app, powerMonitor, process });
+    watchForCleanExit(crashGuard, { app, autoUpdater, powerMonitor, process });
   }
 
   const extensionManager = new ExtensionManager({
@@ -864,6 +913,7 @@ async function initializeExtensionManager(): Promise<void> {
     showErrorDetails: !isReleaseBundle(),
   });
 
+  await mendScannerExtension(join(extensionsBaseDir, 'extensions'));
   try {
     await extensionManager.initialize({
       decideHold: (idsWithCode) => crashGuard?.decide(idsWithCode) ?? false,
@@ -873,8 +923,8 @@ async function initializeExtensionManager(): Promise<void> {
     const heldBack = extensionManager.getHeldBack();
     if (heldBack.length > 0) {
       const names = heldBack.map((id) => extensionManager.getExtensionInfo(id)?.manifest.name ?? id);
-      uiBackend.reportProblem?.('sarv-inbox', {
-        id: 'extensions-held-back',
+      uiBackend.reportProblem?.(HELD_BACK_CARD.source, {
+        id: HELD_BACK_CARD.id,
         title: 'Extensions did not start',
         body: heldBackNotice(names),
       });
@@ -891,6 +941,11 @@ async function initializeExtensionManager(): Promise<void> {
     // installed is left alone, so this is a no-op on every run but the first.
     void installSystemExtensions().catch((error) => {
       logger.warn('[Main] Could not install the default extensions:', error);
+    });
+    // The antivirus extension is on by default but does nothing until the
+    // user signs in to the scanner; once per profile, never over their choice.
+    void installDefaultAntivirusExtension().catch((error) => {
+      logger.warn('[Main] Could not install the antivirus extension by default:', errorDiagnostic(error));
     });
   } catch (error) {
     logger.error('[Main] Failed to initialize extension manager:', error);
@@ -979,7 +1034,9 @@ app.on('second-instance', (_event, commandLine) => {
     && !existing.isDestroyed()
     && !!existing.webContents
     && !existing.webContents.isCrashed();
-  const action = decideSecondInstanceAction({ hasWindow: !!existing, windowUsable, isReady: app.isReady() });
+  // Ready is when startup made its window, not when Electron is: a click during a long
+  // mailbox upgrade is answered after it, and would open a second window beside that one.
+  const action = decideSecondInstanceAction({ hasWindow: !!existing, windowUsable, isReady: externalOpenReady });
   if (action === 'focus' && existing) {
     restoreAndFocusWindow(existing);
   } else if (action === 'create') {
@@ -1126,6 +1183,13 @@ app.whenReady().then(async () => {
     // A temporarily locked OS store must never produce plaintext credentials or
     // a partial startup that looks like the user's saved accounts disappeared.
     if (!await ensureSecureStorageForStartup({ restart: relaunchForSecureStorage })) return;
+    // The core database next, for the same reason: one that is damaged or lost must
+    // stop here with its backup on offer, and never open as an app with no accounts.
+    if (!await ensureCoreDbForStartup({ restart: relaunchForSecureStorage })) return;
+    // Then the mailboxes: a damaged one the user agreed to replace is moved aside
+    // now, while nothing has it open, and one that cannot be read is reported.
+    startMailboxRecovery({ restartApp: () => restartInOrder(relaunchForSecureStorage) });
+    replaceDamagedMailboxes();
 
     // Session creation can initialize Chromium's cookie encryption provider.
     // Request native Keychain authorization before either encryption backend
@@ -1173,7 +1237,6 @@ app.whenReady().then(async () => {
     startSpamReputationScheduler();
     startSpamVerdictRepair();
     startBodyRehealScheduler();
-    startPipelineEventPersister();
     startNotificationService();
     // Hourly check for a newer published release, plus the background
     // download that makes "Install and Relaunch" instant. No-ops on an
@@ -1193,6 +1256,7 @@ app.whenReady().then(async () => {
     // tab. DB-derived userEmail wins over any stale persisted copy.
     initializeUnifiedPipeline(bootPipelineConfig(loadAgentConfig(), userEmail));
     startCalendarMailSync();
+    startWaitingDraftUpload();
 
     // Load OAuth client IDs from env (see OAUTH_SETUP.md).
     initializeOAuth();
@@ -1203,6 +1267,8 @@ app.whenReady().then(async () => {
 
     // Register all IPC handlers
     registerAllHandlers();
+    registerShutdownHandlers();
+    watchForUpdateRestart(autoUpdater);
     getExternalOpenService().setNotifier(() => {
       try { getMainWindow()?.webContents.send('defaultApps:pendingOpen'); } catch { /* Retained until acknowledged. */ }
     });
@@ -1215,7 +1281,7 @@ app.whenReady().then(async () => {
     // connectSavedSendingAccount opens ANOTHER open account's sending, with
     // that account's own saved settings and sign-in, when its outbox has mail
     // due — a send scheduled from it while a different account is active.
-    initOutbox({ sendFn: sendEmailFromMain, appendSentFn: appendSentCopy, connectSendingFn: connectSavedSendingAccount });
+    initOutbox({ sendFn: sendEmailFromMain, appendSentFn: appendSentCopy, connectSendingFn: connectSavedSendingAccount, nameMessageFn: newOutboxMessageId });
 
     // Create main window
     createWindow();
@@ -1326,6 +1392,7 @@ app.whenReady().then(async () => {
     logger.info('[Main] App initialization complete');
   } catch (error) {
     logger.error('[Main] Failed to initialize app:', error);
+    hideUpgradeWindow();
     await reportStartupInitializationFailure(error, { restart: relaunchForSecureStorage });
     return;
   }
@@ -1338,6 +1405,8 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  // A crashed window made room for the next one: nobody closed the app.
+  if (isReplacingMainWindow()) return;
   // In dev, closing the window fully quits the app so the vite dev server
   // (our parent process) exits too: quit -> before-quit teardown ->
   // app.exit() -> the Electron child process exits -> vite-plugin-electron's
@@ -1374,7 +1443,21 @@ let teardownDone = false;
 app.on('before-quit', (event) => {
   if (teardownDone) return;
   event.preventDefault();
+  void quitInOrder({
+    erased: isLocalDataResetRestarting(),
+    begin: beginQuit,
+    sentDraftsRemoved,
+    disconnect: closeEverything,
+    // process.exit is more forceful than app.exit, which can be swallowed mid-quit.
+    exit: () => {
+      teardownDone = true;
+      process.exit(0);
+    },
+  });
+});
 
+/** The app is certain to end: nothing here may run while the user can still choose to stay. */
+function beginQuit(): void {
   // Reverse teardown: closing the app (Cmd+Q / window close) should also bring
   // down the terminal's `pnpm dev:desktop`, mirroring how Ctrl+C closes the app.
   // Skipped on a signal-driven quit (vite hot-restart) so an edit doesn't kill the
@@ -1410,101 +1493,74 @@ app.on('before-quit', (event) => {
     // Best-effort.
   }
 
-  // Hard force-exit backstop, independent of the teardown promise below. The
-  // teardown no longer performs a synchronous DB close, so the event loop stays
-  // responsive and this timer reliably fires even if an async disconnect hangs.
-  setTimeout(() => {
-    logger.warn('[Shutdown] force-exit watchdog fired — hard exit');
-    process.exit(0);
-  }, 3500);
-
-  const teardown = async () => {
-    setIsQuitting(true);
-    // Stop spraying shutdown logs onto the terminal — the shell prompt has already
-    // returned (pnpm/vite exited), so further output just buries it. app.log still
-    // captures everything below.
-    muteTerminalOutput();
-    stopBackgroundTimers();
-    // Cancel pending attachment actions and erase retained clean preview bytes
-    // before disconnecting their account runtimes or exiting the process.
-    try {
-      await getAttachmentPreviewProtection()?.dispose();
-    } catch (error) {
-      // Its code only: a failed unlink quotes the copy's path, which ends in the attachment's name.
-      logger.warn('Could not clear attachment previews on shutdown:', errorDiagnostic(error));
-    }
-    // Let the pipeline-event persister's final flush reach the DB before we
-    // start closing things underneath it.
-    await awaitBackgroundTimerShutdown();
-
-    // Graceful IMAP shutdown: disconnect EVERY account's engine (active +
-    // background) so no pool/IDLE socket leaks across a restart and piles up
-    // against the server's per-account connection cap. See disconnectAllImapEngines.
-    await disconnectAllImapEngines();
-
-    const smtpClient = getSmtpClient();
-    if (smtpClient) {
-      try {
-        await smtpClient.disconnect();
-      } catch {
-        // Ignore errors during shutdown
-      }
-    }
-
-    // Stop feeding the runner BEFORE shutting the manager down, so a message
-    // still draining cannot call into an extension that is being deactivated.
-    stopExtensionWorkflowRunner();
-
-    const extensionManager = getExtensionManager();
-    if (extensionManager) {
-      try {
-        await extensionManager.shutdown();
-      } catch {
-        // Ignore errors during shutdown
-      }
-    }
-
-    // Stop the outbox drain timer before tearing down storage.
-    stopOutbox();
-
-    // NOTE: storage.close() is deliberately NOT called on the exit path.
-    // better-sqlite3's db.close() is SYNCHRONOUS and, on a large WAL database,
-    // blocks the event loop long enough to freeze EVERY timer — including the
-    // force-exit watchdog and the race timeout below — which is exactly the
-    // "Ctrl+C hangs forever" bug. WAL is crash-safe: the DB is recovered and
-    // checkpointed on the next open, so skipping a clean close on shutdown is
-    // safe. A guaranteed fast exit matters more than a tidy close.
-  };
-
-  // Bound the teardown so a hung IMAP logout can never make the app
-  // un-quittable; then exit for real. process.exit is more forceful than
-  // app.exit (which can be swallowed mid-quit). Now that no synchronous DB close
-  // freezes the loop, this timer reliably fires.
-  void Promise.race([
-    teardown().catch(() => { /* never block quit */ }),
-    new Promise<void>((resolve) => setTimeout(resolve, 3000)),
-  ]).finally(() => {
-    teardownDone = true;
-    process.exit(0);
-  });
-});
-
-// A SIGNAL (dev hot-restart, OS shutdown, `kill`) terminates the main process
-// WITHOUT firing 'before-quit', so IMAP sockets (IDLE + pool) would close only
-// via an abrupt OS RST — which servers don't always free promptly (an IDLE
-// connection can be held to its ~29-min timeout), letting sockets pile up against
-// Gmail's 15-connections/account cap across restarts. Route the CATCHABLE signals
-// through the normal quit so the graceful teardown (clean LOGOUT of every engine,
-// close pools + IDLE, close storage) runs first. SIGKILL is uncatchable — nothing
-// can help there. `once` so a repeated signal can't re-enter (before-quit is also
-// guarded by teardownDone).
-for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
-  process.once(sig, () => {
-    logger.info(`[Shutdown] ${sig} received — graceful quit`);
-    // Mark this as signal-driven so before-quit does NOT kill the launcher: a vite
-    // hot-restart arrives as SIGTERM and must be free to respawn us, and on Ctrl+C
-    // the launcher is already dying — no need to signal it back.
-    quitInitiatedBySignal = true;
-    try { app.quit(); } catch { app.exit(); }
-  });
+  setIsQuitting(true);
+  // Stop spraying shutdown logs onto the terminal — the shell prompt has already
+  // returned (pnpm/vite exited), so further output just buries it. app.log still
+  // captures everything below.
+  muteTerminalOutput();
 }
+
+/**
+ * Close what runs in the background and every connection. quitInOrder gives it
+ * a limited time and exits either way, so a hung IMAP logout can never make the
+ * app un-quittable; it performs no synchronous DB close, so that limit fires.
+ */
+async function closeEverything(): Promise<void> {
+  stopBackgroundTimers();
+  // Cancel pending attachment actions and erase retained clean preview bytes
+  // before disconnecting their account runtimes or exiting the process.
+  try {
+    await getAttachmentPreviewProtection()?.dispose();
+  } catch (error) {
+    // Its code only: a failed unlink quotes the copy's path, which ends in the attachment's name.
+    logger.warn('Could not clear attachment previews on shutdown:', errorDiagnostic(error));
+  }
+  // Graceful IMAP shutdown: disconnect EVERY account's engine (active +
+  // background) so no pool/IDLE socket leaks across a restart and piles up
+  // against the server's per-account connection cap. See disconnectAllImapEngines.
+  await disconnectAllImapEngines();
+
+  const smtpClient = getSmtpClient();
+  if (smtpClient) {
+    try {
+      await smtpClient.disconnect();
+    } catch {
+      // Ignore errors during shutdown
+    }
+  }
+
+  // Stop feeding the runner BEFORE shutting the manager down, so a message
+  // still draining cannot call into an extension that is being deactivated.
+  stopExtensionWorkflowRunner();
+
+  const extensionManager = getExtensionManager();
+  if (extensionManager) {
+    try {
+      await extensionManager.shutdown();
+    } catch {
+      // Ignore errors during shutdown
+    }
+  }
+
+  // Stop the outbox drain timer before tearing down storage.
+  stopOutbox();
+
+  // NOTE: storage.close() is deliberately NOT called on the exit path.
+  // better-sqlite3's db.close() is SYNCHRONOUS and, on a large WAL database,
+  // blocks the event loop long enough to freeze EVERY timer — including the
+  // force-exit watchdog and the race timeout below — which is exactly the
+  // "Ctrl+C hangs forever" bug. WAL is crash-safe: the DB is recovered and
+  // checkpointed on the next open, so skipping a clean close on shutdown is
+  // safe. A guaranteed fast exit matters more than a tidy close.
+}
+
+// A SIGNAL (dev hot-restart, OS shutdown, `kill`) goes through the normal quit, so
+// the graceful teardown (clean LOGOUT of every engine, close pools + IDLE, close
+// storage) runs first. Without it the IMAP sockets close only via an abrupt OS RST,
+// which servers don't always free promptly (an IDLE connection can be held to its
+// ~29-min timeout), letting sockets pile up against Gmail's 15-connections/account
+// cap across restarts. SIGKILL is uncatchable — nothing can help there.
+// Marked as signal-driven so before-quit does NOT kill the launcher: a vite
+// hot-restart arrives as SIGTERM and must be free to respawn us, and on Ctrl+C the
+// launcher is already dying — no need to signal it back.
+endOnSignals(() => { quitInitiatedBySignal = true; });

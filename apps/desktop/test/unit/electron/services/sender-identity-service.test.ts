@@ -32,7 +32,7 @@ vi.mock('@sarvinbox/core', async (importOriginal) => ({
 }));
 
 import { captureLogs, type CapturedLogs } from '../../../../../../packages/core/src/test-support/log-capture';
-import { VMC_DOMAIN, VMC_VERIFIED, vmcLookupOptions } from '../../../../../../packages/core/test/unit/utils/fixtures/bimi/vmc-fixture';
+import { VMC_DOMAIN, VMC_VERIFIED, vmcBrandFetch, vmcLookupOptions } from '../../../../../../packages/core/test/unit/utils/fixtures/bimi/vmc-fixture';
 import { DomainIdentityStore } from '../../../../electron/services/domain-identity-store';
 import {
   SenderIdentityService,
@@ -196,10 +196,11 @@ describe('SenderIdentityService.getForAddress', () => {
   // life, not a hole the next render falls into again.
   it('records a thrown lookup as an error and retries it only after the short TTL', async () => {
     const { svc, store, lookupBimi, advance } = harness();
-    lookupBimi.mockRejectedValueOnce(new Error('SERVFAIL'));
+    lookupBimi.mockRejectedValueOnce(new Error('queryTxt SERVFAIL SENTINEL.example'));
     svc.getForAddress('a@brand.example');
     await svc.refresh('brand.example');
-    expect(store.get('brand.example')).toMatchObject({ bimiStatus: 'error', bimiDetail: expect.stringContaining('SERVFAIL') });
+    // Changed deliberately (1.5.5, CASA 6.2.1): a fixed sentence, never the error's text.
+    expect(store.get('brand.example')).toMatchObject({ bimiStatus: 'error', bimiDetail: 'The lookup failed. It is tried again later, or use the refresh button to try now.' });
 
     advance(30 * 60);
     expect(svc.getForAddress('a@brand.example').pending).toBe(false);
@@ -261,11 +262,48 @@ describe('SenderIdentityService.refresh', () => {
     expect(svc.inFlightCount).toBe(0);
   });
 
+  // Breaks: the REAL library's failure text (a resolver quoting the sender's
+  // domain, a certificate parser quoting the file) reaches the window: the
+  // answer about an address, the Security page's list, or the log.
+  it('shows none of the library\'s own caught text for a failed resolver or a broken certificate', async () => {
+    const logs = captureLogs({ setLogSink, setLogLevel, getLogLevel });
+    try {
+      const { svc, store, lookupBimi } = harness();
+      lookupBimi.mockImplementationOnce((domain) => realLookupBimi(domain, { ...vmcLookupOptions(), query: async () => { throw new Error(`queryTxt ESERVFAIL _dmarc.SENTINEL.${domain}`); } }));
+      await svc.refresh('down.example', { bimi: true });
+      lookupBimi.mockImplementationOnce((domain) => realLookupBimi(domain, {
+        ...vmcLookupOptions(),
+        fetch: (async (url: string) => {
+          const answer = await vmcBrandFetch(url);
+          return url.endsWith('.pem') ? new Response('-----BEGIN CERTIFICATE-----\nU0VOVElORUw=\n-----END CERTIFICATE-----\n') : answer;
+        }) as never,
+      }));
+      await svc.refresh(VMC_DOMAIN, { bimi: true });
+
+      expect(svc.getForAddress('a@down.example').bimi).toMatchObject({ status: 'error', detail: 'The lookup failed. It is tried again later, or use the refresh button to try now.' });
+      expect(svc.getForAddress(`a@${VMC_DOMAIN}`).bimi).toMatchObject({ status: 'logo', detail: 'Certificate not verified: The certificate could not be read or checked' });
+      expect(JSON.stringify([store.list(), logs.lines])).not.toContain('SENTINEL');
+    } finally { logs.stop(); }
+  });
+
+  // Breaks: the service puts a caught error's text into what it saves again.
+  // The store cleans it too, so only what it is HANDED shows this.
+  it('hands the store no caught text, for a logo or a favicon', async () => {
+    const { svc, store, lookupBimi, discoverFavicon } = harness();
+    const saved = [vi.spyOn(store, 'upsertBimi'), vi.spyOn(store, 'upsertFavicon')];
+    lookupBimi.mockRejectedValueOnce(new Error('queryTxt SERVFAIL SENTINEL.example'));
+    discoverFavicon.mockRejectedValueOnce(new Error('connect ECONNREFUSED SENTINEL.example'));
+    await svc.refresh('brand.example', { bimi: true, favicon: true });
+    const handed = saved.map((spy) => spy.mock.calls.map((call) => call[1]));
+    expect(handed).toMatchObject([[{ status: 'error' }], [{ status: 'error' }]]);
+    expect(JSON.stringify(handed)).not.toContain('SENTINEL');
+  });
+
   it('records a thrown favicon discovery as an error too', async () => {
     const { svc, store, discoverFavicon } = harness();
     discoverFavicon.mockRejectedValueOnce(new Error('ECONNRESET'));
     await svc.refresh('brand.example', { favicon: true });
-    expect(store.get('brand.example')).toMatchObject({ faviconStatus: 'error', faviconDetail: expect.stringContaining('ECONNRESET') });
+    expect(store.get('brand.example')).toMatchObject({ faviconStatus: 'error', faviconDetail: 'The domain could not be reached' }); // changed deliberately (1.5.5, CASA 6.2.1)
   });
 
   // Breaks if a caller other than getForAddress (the scheduler, the

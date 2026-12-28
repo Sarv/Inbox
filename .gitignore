@@ -190,3 +190,6 @@ apps/desktop/build/*
 !apps/desktop/build/windows-signing-chain.pem
 # Throwaway TEST certificates (no private keys) for the signing config tests.
 !apps/desktop/test/unit/scripts/fixtures/windows-signing/*.pem
+
+# Graphify outputs
+graphify-out/

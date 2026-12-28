@@ -11,7 +11,7 @@ import { cleanup, fire, render, settle, toggle, typeInto, type Mounted } from '.
 // starts) keeping the AI away from mail, or the menu item doing nothing.
 
 vi.mock('../../../../../src/store/email-store', () => ({
-  useEmailStore: (select: (state: unknown) => unknown) => select({ folders: [], labels: [] }),
+  useEmailStore: (select: (state: unknown) => unknown) => select({ folders: [], labels: [], accounts: [] }),
 }));
 vi.mock('../../../../../src/components/settings/BlockedSendersPanel', () => ({ BlockedSendersPanel: () => null }));
 
@@ -72,6 +72,14 @@ describe('"Filter messages like this"', () => {
 });
 
 describe('the "Skip AI checks" tickbox', () => {
+  // Breaks: the option does not say how far it goes, and the user believes their mail still goes to the AI, or that it never can (LT-029).
+  it('says that no AI reads the mail in the background, and that the user still can ask', async () => {
+    const view = render(<FiltersTab />);
+    await settle();
+    fire(view.all('button').find(button => button.textContent?.includes('New filter'))!, 'click');
+    expect(skipBox(view).closest('label')?.textContent).toMatch(/No AI reads matching emails in the background.*contact details.*You can still ask it/s);
+  });
+
   /** Open "New filter" and fill in a name and one condition. */
   const newFilter = async () => {
     const view = render(<FiltersTab />);
@@ -139,7 +147,7 @@ describe('editing a saved filter', () => {
     expect(skipBox(view).checked).toBe(true);
     fire(saveButton(view), 'click');
     await settle();
-    expect(api.filters.update).toHaveBeenCalledWith('r1', expect.objectContaining({ actions: [{ type: 'skipAI' }] }));
+    expect(api.filters.update).toHaveBeenCalledWith('r1', expect.objectContaining({ actions: [{ type: 'skipAI' }] }), undefined);
   });
 
   // Breaks: a filter saved before this option existed gains it on its next
@@ -152,6 +160,6 @@ describe('editing a saved filter', () => {
     expect(skipBox(view).checked).toBe(false);
     fire(saveButton(view), 'click');
     await settle();
-    expect(api.filters.update).toHaveBeenCalledWith('r1', expect.objectContaining({ actions: [{ type: 'star' }] }));
+    expect(api.filters.update).toHaveBeenCalledWith('r1', expect.objectContaining({ actions: [{ type: 'star' }] }), undefined);
   });
 });

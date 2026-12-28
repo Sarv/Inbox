@@ -17,6 +17,10 @@
  * destroyed frame, or when anything throws while deciding, the sender is not
  * trusted.
  *
+ * One refusal is ordinary: a call the app's own page made just before its window
+ * closed. It is not carried out either, but it is answered without an exception,
+ * which Electron would print as an error at every such quit, and not logged.
+ *
  * The same wrapper is the safety net for what a handler's failure says (CASA
  * 6.2.1): Electron hands the window the MESSAGE of any exception that escapes
  * an `ipcMain.handle` listener, and a library's message can quote a server's
@@ -97,6 +101,9 @@ function windowSafeError(channel: string, error: unknown): Error {
   return new Error(publicErrorMessage(error, IPC_GENERIC_FAILURE_MESSAGE));
 }
 
+/** The answer to a call from the app's own page that is closing. Nobody is left to read it. */
+const CLOSING_ANSWER = { success: false, error: 'The window is closing.' };
+
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   (typeof value === 'object' || typeof value === 'function') && value !== null
   && typeof (value as { then?: unknown }).then === 'function';
@@ -120,7 +127,8 @@ function answerSafely(channel: string, run: () => unknown): unknown {
 
 /**
  * Wrap `ipc`'s registration methods so every listener registered from now on
- * is only called for a trusted sender. A refused `invoke` rejects; a refused
+ * is only called for a trusted sender. A refused `invoke` rejects (one from the
+ * app's own closing window gets a plain refusal); a refused
  * `send` is dropped; a refused `sendSync` gets `null` back instead of hanging
  * its sender. An invoke handler's own exception reaches the window only as a
  * safe sentence (see the header). Call once, before anything registers a
@@ -128,8 +136,29 @@ function answerSafely(channel: string, run: () => unknown): unknown {
  */
 export function installIpcSenderGuard(ipc: IpcMainLike, deps: IpcSenderGuardDeps): void {
   const refusedChannels = new Set<string>();
+  /** The windows (their webContents) that a trusted call has come from. */
+  const appPages = new WeakSet<object>();
+
+  /** A call of the app's own page whose window is gone by now. Never a page at another address, nor a frame inside it. */
+  const isLateCall = (event: IpcSenderEvent): boolean => {
+    try {
+      if (!event?.sender || !appPages.has(event.sender as object)) return false;
+      const window = deps.mainWindow();
+      if (window && !window.isDestroyed() && window.webContents === event.sender) return false;
+      const frame = event.senderFrame;
+      const appUrl = deps.appUrl();
+      return !frame || (frame.parent === null && typeof frame.url === 'string' && !!appUrl && isAppUrl(frame.url, appUrl));
+    } catch {
+      return false;
+    }
+  };
+
   const trusted = (channel: string, event: IpcSenderEvent): boolean => {
-    if (isTrustedIpcSender(event, deps.mainWindow(), deps.appUrl())) return true;
+    if (isTrustedIpcSender(event, deps.mainWindow(), deps.appUrl())) {
+      appPages.add(event.sender as object);
+      return true;
+    }
+    if (isLateCall(event)) return false;
     if (!refusedChannels.has(channel)) {
       refusedChannels.add(channel);
       let url = '(no frame)';
@@ -160,7 +189,10 @@ export function installIpcSenderGuard(ipc: IpcMainLike, deps: IpcSenderGuardDeps
   for (const method of ['handle', 'handleOnce'] as const) {
     const original = ipc[method].bind(ipc);
     ipc[method] = (channel: string, listener: Listener) => original(channel, (event, ...args) => {
-      if (!trusted(channel, event)) throw new Error(`Refused IPC "${channel}": not from the app window`);
+      if (!trusted(channel, event)) {
+        if (isLateCall(event)) return CLOSING_ANSWER;
+        throw new Error(`Refused IPC "${channel}": not from the app window`);
+      }
       return answerSafely(channel, () => listener(event, ...args));
     });
   }
