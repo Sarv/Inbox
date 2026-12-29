@@ -342,6 +342,10 @@ jobs:
         run: pnpm exec tsc && pnpm exec vite build
         env:
           NODE_ENV: production
+          # The type check needs about 2.5 GB. Node's own limit follows the
+          # machine's memory: about 2 GB on GitHub's 7 GB Macs, where the first
+          # 1.6.0 build ran out, and 4 GB on the Linux and Windows runners.
+          NODE_OPTIONS: --max-old-space-size=4096
           # Inlined at build time by vite/build-defines.ts: the OAuth values into
           # the main-process bundle only, never the renderer (whose build fails
           # if it carries the client secret). Without them the shipped app has no
