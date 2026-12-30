@@ -144,3 +144,19 @@ export async function settle(): Promise<void> {
 }
 
 export { act };
+
+/**
+ * Move the mouse onto an element. With `movement` 0 it is a pointer that rests
+ * while the page moves or opens something under it, as the browser reports that.
+ */
+export function mouseOver(element: Element | null, movement = 3): void {
+  if (!element) throw new Error('mouseOver: element not found');
+  act(() => {
+    // React makes its "enter" of a "mouseover".
+    for (const kind of ['mouseover', 'mousemove']) {
+      const event = new MouseEvent(kind, { bubbles: true });
+      Object.defineProperties(event, { movementX: { value: movement }, movementY: { value: 0 } });
+      element.dispatchEvent(event);
+    }
+  });
+}

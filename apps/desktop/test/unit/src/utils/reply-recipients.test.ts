@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { replyRecipients } from '../../../../src/utils/reply-recipients';
+import { peopleOnMessage, replyRecipients } from '../../../../src/utils/reply-recipients';
 
 // Who a reply is addressed to. Wrong here and a reply goes to the wrong
 // people — or, replying to our own sent message (the follow-up "Follow up"
@@ -103,5 +103,15 @@ describe('replyRecipients', () => {
 
   it('plain reply to an incoming message does not add other recipients', () => {
     expect(replyRecipients(incoming, 'reply', ME, ['alias@example.com'])).toEqual({ to: 'alice@example.com', cc: '' });
+  });
+});
+
+describe('peopleOnMessage', () => {
+  // Breaks: on a mailing list "@anna" offers nobody, though Anna wrote the message that is answered.
+  it('has the sender too when answers go elsewhere, and never the user', () => {
+    const fromList = { fromAddress: 'anna@example.com', fromName: 'Anna Bee', replyTo: 'list@lists.test', toAddress: 'list@lists.test, me@example.com', ccAddress: 'bob@example.com' };
+    expect(peopleOnMessage(fromList, ME)).toEqual(['list@lists.test', 'bob@example.com', 'Anna Bee <anna@example.com>']);
+    expect(peopleOnMessage({ ...fromList, replyTo: 'Anna@example.com' }, ME)).toEqual(['Anna Bee <Anna@example.com>', 'list@lists.test', 'bob@example.com']);
+    expect(peopleOnMessage(sent, 'other@example.com', [ME])).toEqual(['Alice <alice@example.com>', 'carol@example.com']);
   });
 });

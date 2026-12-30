@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 import { useClickAway } from '../hooks/useClickAway';
 import { useEscapeToClose } from '../hooks/useEscapeToClose';
-import { currentViewport, placeMenu } from '../utils/menu-placement';
+import { usePlacedMenu } from '../hooks/usePlacedMenu';
 
 interface AnchoredMenuProps {
   /** What the menu is, for a screen reader. */
@@ -20,9 +20,6 @@ interface AnchoredMenuProps {
   children: ReactNode;
 }
 
-/** Before it is placed. */
-const NOWHERE: CSSProperties = { top: -9999, left: -9999 };
-
 /**
  * An open menu at its button. Put it beside the button, in a box around both.
  *
@@ -35,7 +32,7 @@ const NOWHERE: CSSProperties = { top: -9999, left: -9999 };
 export function AnchoredMenu({ label, onClose, width, height, edge = 'right', held = false, className = '', children }: AnchoredMenuProps) {
   const anchorRef = useRef<HTMLElement | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const [style, setStyle] = useState<CSSProperties>(NOWHERE);
+  const style = usePlacedMenu(menuRef, { open: true, anchor: () => anchorRef.current?.getBoundingClientRect(), width, height, edge });
   // Read before anything in the menu can take the focus (a filter box does).
   const [cameFrom] = useState(() => document.activeElement);
 
@@ -51,23 +48,6 @@ export function AnchoredMenu({ label, onClose, width, height, edge = 'right', he
       if (document.activeElement === document.body && cameFrom instanceof HTMLElement) cameFrom.focus({ preventScroll: true });
     };
   }, [cameFrom]);
-
-  useLayoutEffect(() => {
-    const place = () => {
-      const rect = anchorRef.current?.getBoundingClientRect();
-      if (rect) setStyle(placeMenu({ kind: 'rect', rect, edge }, currentViewport(), width, height));
-    };
-    const onScroll = (event: Event) => {
-      if (!menuRef.current?.contains(event.target as Node)) place();
-    };
-    place();
-    window.addEventListener('resize', place);
-    document.addEventListener('scroll', onScroll, true);
-    return () => {
-      window.removeEventListener('resize', place);
-      document.removeEventListener('scroll', onScroll, true);
-    };
-  }, [width, height, edge]);
 
   return (
     <>

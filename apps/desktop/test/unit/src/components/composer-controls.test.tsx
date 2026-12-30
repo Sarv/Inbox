@@ -145,6 +145,52 @@ describe.each(ALL)('%s, folded and opened again', (_name, composer) => {
   });
 });
 
+// What breaks if this block fails: "@name" offers nobody in one of the composers,
+// a person is named who never gets the mail, or one taken back with Undo still does.
+describe.each(ALL)('somebody mentioned in %s', (_name, composer) => {
+  const people = () => [...document.querySelectorAll('[role="listbox"] [role="option"]')];
+
+  it('gets the mail, and not after an Undo', async () => {
+    h.contacts.mockResolvedValue({ success: true, data: { contacts: [
+      { email: 'neha@work.test', name: 'Neha Singh', displayName: null }, { email: 'neha@old.test', name: 'Neha Jain', displayName: null },
+    ] } });
+    const view = await open(composer());
+    act(() => { editorOf(view).commands.focus(); });
+    await wait(50);
+    write(view, 'Hi @neha');
+    await wait(400);
+    expect(people().map((row) => row.textContent)).toEqual([expect.stringContaining('Neha Singh'), expect.stringContaining('Neha Jain')]);
+    fire(people()[1]!, 'click');
+    await settle();
+    expect(editorOf(view).getText()).toBe('Hi @Neha Jain ');
+
+    act(() => { editorOf(view).commands.undo(); });
+    await wait(400);
+    fire(people()[0]!, 'click');
+    await wait(50);
+    await key(view.find('.ProseMirror'), SEND);
+    await wait(50);
+    expect(sent().to.filter((entry) => entry.includes('neha'))).toEqual(['Neha Singh <neha@work.test>']);
+    expect(sent().htmlBody).toMatch(/<a [^>]*href="mailto:neha@work\.test"[^>]*>@Neha Singh<\/a>/);
+  });
+});
+
+// THE report, answering the sender alone: somebody in Cc of the message who is no contact was not offered.
+describe.each([
+  REPLY[0], 'the popup',
+])('"@" in a reply in %s', (where) => {
+  it('offers who else is on the message', async () => {
+    const message = { ccAddress: 'me@work.test, Abhilash Kurian <abhi@other.test>' };
+    const view = await open(where === REPLY[0] ? reply(message)
+      : <ComposeEmail mode="reply" replyToEmail={{ ...RECEIVED, ...message } as never} onClose={onClose} />);
+    act(() => { editorOf(view).commands.focus('end'); });
+    await wait(50);
+    write(view, '@abhi');
+    await wait(400);
+    expect([...document.querySelectorAll('[role="listbox"] [role="option"]')].map((row) => row.textContent)).toEqual(['AKAbhilash Kurianabhi@other.test']);
+  });
+});
+
 describe('the popup', () => {
   // Breaks (W30): undo is lost by switching to the full window.
   it('keeps its undo history in full screen', async () => {

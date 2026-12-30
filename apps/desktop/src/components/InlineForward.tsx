@@ -67,6 +67,7 @@ function InlineForwardComposer({ forwardEmail, draft, onClose, embedded = false 
     polishSelection,
     handleEditorChange,
     recipients,
+    mentions,
     sendProblem,
     showSendProblem,
     readyToSend,
@@ -306,6 +307,7 @@ function InlineForwardComposer({ forwardEmail, draft, onClose, embedded = false 
           content={htmlBody}
           onChange={handleEditorChange}
           onPictures={(files) => { void attachPictures(files); }}
+          mentions={mentions}
           placeholder="Add a message..."
           className="border-0 rounded-none"
         />

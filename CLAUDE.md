@@ -2549,6 +2549,32 @@ Established shared helpers (extend this list as you add more):
   Gmail each copy of a mail has flags of its own, so only the message the row is
   filed under (`emails.folder_id`) decides Important, the star and the category
   keywords, as in `syncFlags`. A copy says only which category folder it is in.
+- `searchContactSuggestions(typed)` / `contactLabel(contact)` / `startsWithTyped` —
+  `apps/desktop/src/utils/contact-suggestions.ts`, with `ContactOptions`
+  (`src/components/ContactOptions.tsx`) for the rows. The ONE order in which the app
+  suggests people (To, Cc, Bcc, an "@" in the text): the contact directory's
+  'relevance', then whoever's address or name starts with the typed text first. Use
+  them for any new place that offers people; never call `contacts.list` with an empty
+  search there.
+- `mentions` of `RichTextEditor`, from `useCompose` — `useMentionList`
+  (`apps/desktop/src/hooks/useMentionList.tsx`), `findMention` / `composerMention`
+  (`src/components/composer-mention.ts`), `mentionCandidates` / `peopleInFields`
+  (`src/utils/mention-people.ts`). The people an "@" offers: the contacts, who is in a
+  field, and who is on the message that is answered (`peopleOnMessage` in
+  `src/utils/reply-recipients.ts`, handed to `useCompose`). A mention is stored as an
+  ordinary `mailto:` link (`mentionLink(address)`) whose text begins with "@", so drafts,
+  sent mail and other programs need nothing for it; a link without the "@" is an address
+  that was only written down and mentions nobody (`mentionedEntries` answers whom a text
+  mentions: give it the user's own words, not what they quote). Whoever is mentioned and
+  gets the mail in no field yet is added to To, and taken out again by Undo only
+  (`onMentionUndone`): a mention that is deleted or rewritten does not prove that the
+  person should not get the mail. When a composer addresses its message anew (Reply to
+  Reply All, or back) it goes through `addressAnew` of `useCompose`, which keeps them;
+  show the To row when it answers true.
+- `usePlacedMenu(menuRef, { open, anchor, … })` — `apps/desktop/src/hooks/usePlacedMenu.ts`.
+  Where a menu drawn over the page stands beside a box (a button, the cursor in a text)
+  while things scroll or the window changes. `AnchoredMenu` is built on it; use that for
+  a menu with a button.
 
 ## Prefer a mature library over hand-rolled / regex logic
 

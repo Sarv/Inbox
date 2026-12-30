@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Type "@" in a message to mention somebody.** A list of your contacts opens at
+  the cursor, in the same order as in the To field, and shows who is in To or Cc
+  already. In a reply it also offers everybody on the email you answer, contact
+  or not. Choose with the arrow keys and Enter, or click. The name becomes a
+  link to the person's address, and somebody who was not getting the email yet
+  is added to To; Undo takes both back. It works in new emails, replies and
+  forwards.
+
+### Fixed
+- **The list of people under To, Cc and Bcc scrolls with the arrow keys.** The
+  highlighted person could be below the edge of the list. A pointer that only
+  rests where the list opens no longer highlights anybody.
+- **Somebody you take out of To, Cc or Bcc stays out.** With another address
+  still being typed in that field, the person you had just removed came back a
+  moment later. The same happened to the people in Cc when you changed from
+  Reply All to Reply.
+
 ## [1.6.0] - 2026-12-25
 
 > **1.6.0 is for macOS and Linux only.** The service that signs the Windows

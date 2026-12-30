@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../../../src/components/Avatar', () => ({ Avatar: () => null }));
 
 import { EmailInput } from '../../../../src/components/EmailInput';
-import { act, cleanup, fire, render, settle, typeInto } from '../../../helpers/render';
+import { act, cleanup, fire, mouseOver, render, settle, typeInto } from '../../../helpers/render';
 
 type Contact = { id: string; email: string; name: string | null; displayName: string | null };
 const contact = (email: string, name: string | null = null): Contact => ({ id: email, email, name, displayName: null });
@@ -75,13 +75,15 @@ describe('a complete typed address', () => {
     expect(rows()).toHaveLength(0);
   });
 
-  // A pointer resting where the list opens highlights a row the user never chose.
+  // A pointer that rests where the list opens, or passes over it, is no choice.
   it('is not replaced by the row under the pointer', async () => {
     list.mockResolvedValue(answer(contact('bigjohn@gmail.com')));
-    const { type, press, rows } = open();
+    const { type, press, rows, highlighted } = open();
     await type('john@gmail.com');
+    mouseOver(rows()[0]!, 0);
+    expect(highlighted()).toBe(-1);
     press('ArrowDown');
-    fire(rows()[0]!, 'mouseover');
+    mouseOver(rows()[0]!);
     press('Enter');
     expect(value).toBe('john@gmail.com');
   });
@@ -100,6 +102,38 @@ describe('a complete typed address', () => {
     press('ArrowUp'); // from "nobody" up to the last row
     press('Tab');
     expect(value).toBe('Big John <bigjohn@gmail.com>, littlejohn@gmail.com');
+  });
+
+  // Breaks: the arrow keys choose a person below the edge of the list, whom the
+  // user cannot see; or the row that comes under a resting pointer takes over.
+  it('brings a row reached with the arrow keys into view, and leaves the list alone for the pointer', async () => {
+    list.mockResolvedValue(answer(contact('a@x.com'), contact('b@x.com'), contact('c@x.com')));
+    const { view, type, press, rows, highlighted } = open();
+    await type('x.com');
+    const box = view.find('[role="listbox"]')!;
+    Object.defineProperty(box, 'clientHeight', { value: 80 });
+    rows().forEach((row, i) => Object.defineProperties(row, { offsetTop: { value: i * 50 }, offsetHeight: { value: 50 } }));
+    mouseOver(rows()[2]!);
+    expect(highlighted()).toBe(2);
+    expect(box.scrollTop).toBe(0);
+    press('ArrowUp');
+    expect(box.scrollTop).toBe(20);
+    mouseOver(rows()[0]!, 0);
+    expect(highlighted()).toBe(1);
+    // THE unseen person: the next answer highlights its first row, which was above the edge.
+    await type('x.co');
+    expect(highlighted()).toBe(0);
+    expect(box.scrollTop).toBe(0);
+  });
+
+  // Breaks: somebody who is in the field already is offered, and gets a second chip.
+  it('does not offer who is in the field already', async () => {
+    list.mockResolvedValue(answer(contact('Ann@x.com', 'Ann'), contact('anna@x.com', 'Anna')));
+    const { type, press, rows } = open();
+    await type('ann');
+    press('Enter');
+    await type('ann');
+    expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining('anna@x.com')]);
   });
 
   // Typing a known address in full must still show the person's name to them and to the reader.
@@ -165,6 +199,31 @@ describe('a complete typed address', () => {
     expect(value).toBe('john@gmail.com');
     expect(input.value).toBe('');
     expect(view.container.textContent).toContain('Email already added');
+  });
+
+  // THE extra recipient: an address still in the box is added a moment after the cursor leaves it, and that
+  // brought back whoever had been removed (or left out by a change to Reply) in that moment.
+  it('left in the box, brings nobody back who was removed meanwhile', async () => {
+    const { view, input, type, paste } = open();
+    act(() => { input.focus(); });
+    paste('boss@x.example, kim@x.example');
+    await type('tom@x.example');
+    act(() => { input.blur(); vi.advanceTimersByTime(80); });
+    fire(view.find('button[aria-label="Remove boss@x.example"]')!, 'click');
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(value).toBe('kim@x.example, tom@x.example');
+  });
+
+  // Breaks: Tab adds the address and moves on, and a moment later the field complains that it is there already.
+  it('finished with Tab, says nothing more about it', async () => {
+    const { view, input, type, press } = open();
+    act(() => { input.focus(); });
+    tabOut.mockImplementation(() => input.blur());
+    await type('tom@x.example');
+    press('Tab');
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(value).toBe('tom@x.example');
+    expect(view.container.textContent).not.toContain('already added');
   });
 });
 

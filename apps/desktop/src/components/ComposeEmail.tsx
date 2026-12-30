@@ -26,7 +26,7 @@ import { recheckDraftCalendarAvailability } from '../utils/calendar-draft';
 import { assembleOutgoingHtml, convertToEmailHtml } from '../utils/email-html';
 import { buildForwardQuoteHtml, buildReplyQuoteHtml, composeForwardDraft, forwardSubject, splitForwardDraft } from '../utils/forward-quote';
 import { answerForPopupDrafts } from '../utils/popup-draft';
-import { replyRecipients } from '../utils/reply-recipients';
+import { peopleOnMessage, replyRecipients } from '../utils/reply-recipients';
 import { answeredIdOf, inReplyToOf } from '../utils/reply-source';
 import { replySubject } from '../utils/reply-subject';
 import { textToParagraphsHtml } from '../utils/saved-draft-content';
@@ -164,6 +164,11 @@ function PopupComposer({ mode, replyToEmail, draft: givenDraft, draftBody, opene
     </div>
   ) : null;
 
+  // Not ours: the sending account's address and aliases, whichever account is
+  // active. The login name stands in only while no account is known.
+  const ownEmail = sendingAccount?.email ?? (composeAccountId ? '' : imapConfig?.username ?? '');
+  const [everybody] = useState(() => (answeredMessage ? peopleOnMessage(answeredMessage, ownEmail, sendingAccount?.identities) : []));
+
   const {
     to, setTo, pendingTo, setPendingTo,
     cc, setCc, pendingCc, setPendingCc,
@@ -184,6 +189,7 @@ function PopupComposer({ mode, replyToEmail, draft: givenDraft, draftBody, opene
     polishSelection,
     handleEditorChange,
     recipients,
+    mentions,
     sendProblem,
     showSendProblem,
     readyToSend,
@@ -196,6 +202,7 @@ function PopupComposer({ mode, replyToEmail, draft: givenDraft, draftBody, opene
   } = useCompose({
     initialDraft: draft,
     isForward: mode === 'forward',
+    peopleOnMessage: everybody,
   });
   // The message this one answers or passes on, opened first when it is encrypted.
   const source = useMemo(
@@ -350,9 +357,6 @@ function PopupComposer({ mode, replyToEmail, draft: givenDraft, draftBody, opene
     switch (mode) {
       case 'reply':
       case 'replyAll': {
-        // Not ours: the sending account's address and aliases, whichever account
-        // is active. The login name stands in only while no account is known.
-        const ownEmail = sendingAccount?.email ?? (composeAccountId ? '' : imapConfig?.username ?? '');
         const recipients = replyRecipients(answeredMessage!, mode, ownEmail, sendingAccount?.identities);
         setTo(recipients.to);
         setCc(recipients.cc);
@@ -635,6 +639,7 @@ function PopupComposer({ mode, replyToEmail, draft: givenDraft, draftBody, opene
                   content={htmlBody}
                   onChange={handleEditorChange}
                   onPictures={(files) => { void attachPictures(files); }}
+                  mentions={mentions}
                   cursorAtEnd={!!draft && isReply}
                   placeholder="Compose your message..."
                   className="flex-1 border-0 rounded-none"

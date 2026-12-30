@@ -2,7 +2,7 @@
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({ autosave: vi.fn(), send: vi.fn() }));
+const h = vi.hoisted(() => ({ autosave: vi.fn(), send: vi.fn(), editor: vi.fn() }));
 vi.mock('../../../../src/store/email-store', async () => {
   const { create } = await import('zustand');
   return { useEmailStore: create(() => ({ accounts: [], activeAccountId: null, viewAccountId: null,
@@ -15,7 +15,7 @@ vi.mock('../../../../src/hooks/useDraftAutosave', () => ({ useDraftAutosave: (va
 vi.mock('../../../../src/hooks/useCloseComposePrompt', () => ({ useCloseComposePrompt: () => ({ requestClose: vi.fn(), isAsking: () => false, closePromptDialog: null }) }));
 vi.mock('../../../../src/hooks/usePgpCompose', () => ({ usePgpCompose: () => ({ state: { encrypt: false }, settled: async () => true }) }));
 vi.mock('../../../../src/services/ai-service', () => ({ getDefaultProvider: () => undefined }));
-vi.mock('../../../../src/components/RichTextEditor', () => ({ RichTextEditor: () => null }));
+vi.mock('../../../../src/components/RichTextEditor', () => ({ RichTextEditor: (editor: unknown) => { h.editor(editor); return null; } }));
 vi.mock('../../../../src/components/ComposeToolbar', () => ({ ComposeToolbar: () => null }));
 vi.mock('../../../../src/components/SmtpNotConfiguredBanner', () => ({ SmtpNotConfiguredBanner: () => null }));
 vi.mock('../../../../src/components/PolishModal', () => ({ PolishModal: () => null }));
@@ -27,6 +27,7 @@ vi.mock('../../../../src/components/EmailInput', () => ({ EmailInput: ({ value, 
 import { InlineReply } from '../../../../src/components/InlineReply';
 import { useEmailStore } from '../../../../src/store/email-store';
 import type { StoredAccount } from '../../../../src/store/types';
+import type { MentionPerson, Mentions } from '../../../../src/utils/mention-people';
 import type { ReplySource } from '../../../../src/utils/reply-source';
 import { act, cleanup, fire, render, settle, typeInto } from '../../../helpers/render';
 
@@ -200,5 +201,217 @@ describe('InlineReply — a reply that goes where the message asks', () => {
     expect(note(view)).toBeNull();
     const chosen = render(<InlineReply {...props} mode="reply" replyToEmail={asked} draft={saved('colleague@work.test')} />);
     expect(note(chosen)).toBeNull();
+  });
+});
+
+// What breaks if this block fails: "@" in a reply does not offer the people it goes
+// to, or somebody is named in it who never gets it.
+describe('InlineReply — people mentioned in the text', () => {
+  const mentions = () => (h.editor.mock.lastCall![0] as { mentions: Mentions }).mentions;
+  const person = (email: string, name: string | null = null): MentionPerson => ({ email, name, displayName: null });
+  const mention = (whom: MentionPerson) => act(() => mentions().onMention(whom));
+  const takeBack = (whom: MentionPerson) => { let got: boolean | undefined; act(() => { got = mentions().onMentionUndone(whom); }); return got; };
+  const write = (html: string) => act(() => { (h.editor.mock.lastCall![0] as { onChange: (html: string, text: string) => void }).onChange(html, 'text'); });
+  const toField = (view: ReturnType<typeof render>) => view.find('input[placeholder="Recipients"]') as HTMLInputElement | null;
+
+  // THE report: the person in Cc was not offered.
+  it('offers To first, then Cc', () => {
+    render(<InlineReply {...props} />);
+    expect(mentions().people.map(({ email, field }) => [email, field])).toEqual([
+      ['client@example.test', 'To'], ['active@home.test', 'Cc'], ['teammate@example.test', 'Cc'],
+    ]);
+  });
+
+  // THE report again, answering the sender alone: whoever else is on the message was offered only if they are a contact.
+  it('offers who else is on the message, but not the user, and adds them when chosen', () => {
+    render(<InlineReply {...props} mode="reply" />);
+    expect(mentions().people.map(({ email, field }) => [email, field])).toEqual([
+      ['client@example.test', 'To'], ['active@home.test', undefined], ['teammate@example.test', undefined],
+    ]);
+    mention(person('teammate@example.test', 'Team Mate'));
+    expect(recipients()).toMatchObject({ to: 'Client <client@example.test>, Team Mate <teammate@example.test>', cc: '' });
+  });
+
+  // Breaks: a person who is in Cc already is written into To as well.
+  it('leaves the recipients alone for somebody who gets the mail already', () => {
+    const view = render(<InlineReply {...props} />);
+    mention(person('Teammate@Example.test', 'Team Mate'));
+    expect(recipients()).toMatchObject({ to: 'Client <client@example.test>', cc: 'active@home.test, teammate@example.test' });
+    expect(toField(view)).toBeNull();
+  });
+
+  // Breaks: a colleague is asked in the text and never gets the mail, or is added where the user does not see it.
+  it('puts somebody else into To, once, and shows the field', () => {
+    const view = render(<InlineReply {...props} />);
+    mention(person('abhi@example.test', 'KURIAN, abhilash'));
+    expect(recipients().to).toBe('Client <client@example.test>, "Kurian, Abhilash" <abhi@example.test>');
+    expect(toField(view)!.value).toBe(recipients().to);
+    expect(mentions().people.at(1)).toMatchObject({ email: 'abhi@example.test', field: 'To' });
+    mention(person('abhi@example.test', 'KURIAN, abhilash'));
+    expect(recipients().to.match(/abhi@example\.test/g)).toHaveLength(1);
+  });
+
+  // THE wrong recipient: somebody chosen by mistake and taken back with Undo still got the mail.
+  // The other way round: Undo must take nobody away who was there before, or whom the user has changed.
+  it('takes somebody out of To again after an Undo, and nobody else', () => {
+    render(<InlineReply {...props} />);
+    mention(person('abhi@example.test', 'KURIAN, abhilash'));
+    mention(person('neha@example.test'));
+    takeBack(person('abhi@example.test', 'KURIAN, abhilash'));
+    expect(recipients().to).toBe('Client <client@example.test>, neha@example.test');
+    mention(person('client@example.test'));
+    takeBack(person('client@example.test'));
+    expect(recipients().to).toBe('Client <client@example.test>, neha@example.test');
+    typeInto(document.querySelector('input[placeholder="Recipients"]'), 'Neha <neha@example.test>');
+    takeBack(person('neha@example.test'));
+    expect(recipients().to).toBe('Neha <neha@example.test>');
+  });
+
+  // THE missing recipient: after Reply All the text still asked them something, and they got no mail.
+  it('keeps who is mentioned when the reply goes to everybody, unless the user took them out', () => {
+    const view = render(<InlineReply {...props} mode="reply" />);
+    mention(person('abhi@example.test', 'Abhi'));
+    mention(person('teammate@example.test', 'Team Mate'));
+    mention(person('neha@example.test'));
+    write(['abhi', 'teammate', 'neha'].map((name) => `<a href="mailto:${name}@example.test">@${name}</a>`).join(' '));
+    typeInto(toField(view), recipients().to.replace(', neha@example.test', ', typed@example.test'));
+    view.rerender(<InlineReply {...props} mode="replyAll" />);
+    // The team mate is in Cc by now, once.
+    expect(recipients()).toMatchObject({ to: 'Client <client@example.test>, Abhi <abhi@example.test>', cc: 'active@home.test, teammate@example.test' });
+    // Back again the team mate is not in Cc any more, and the text still asks them.
+    view.rerender(<InlineReply {...props} mode="reply" />);
+    expect(recipients()).toMatchObject({ to: 'Client <client@example.test>, Abhi <abhi@example.test>, teammate@example.test', cc: '' });
+  });
+
+  // THE missing recipient after AI Polish: the name stays in the text without its link, and only Undo may take the person out.
+  it('keeps whom a mention added when the text has no link to them any more', () => {
+    const view = render(<InlineReply {...props} mode="reply" />);
+    mention(person('Abhi@example.test', 'Abhi'));
+    write('<p>@Abhi, could you please check?</p>');
+    view.rerender(<InlineReply {...props} mode="replyAll" />);
+    expect(recipients().to).toBe('Client <client@example.test>, Abhi <Abhi@example.test>');
+    takeBack(person('Abhi@example.test', 'Abhi'));
+    expect(recipients().to).toBe('Client <client@example.test>');
+  });
+
+  // The same for somebody on the message: in Cc for Reply All, they were forgotten on the way back to Reply.
+  it('keeps them there and back when they are in Cc meanwhile', () => {
+    const view = render(<InlineReply {...props} mode="reply" />);
+    const everybodyAndBack = () => {
+      view.rerender(<InlineReply {...props} mode="replyAll" />);
+      expect(recipients()).toMatchObject({ to: 'Client <client@example.test>', cc: 'active@home.test, teammate@example.test' });
+      view.rerender(<InlineReply {...props} mode="reply" />);
+      return recipients().to;
+    };
+    mention(person('teammate@example.test', 'Team Mate'));
+    write('<p>@Team Mate, could you please check?</p>');
+    expect(everybodyAndBack()).toBe('Client <client@example.test>, teammate@example.test');
+    expect(everybodyAndBack()).toBe('Client <client@example.test>, teammate@example.test');
+    // Undo still takes them out, and then they stay out.
+    takeBack(person('teammate@example.test', 'Team Mate'));
+    expect(recipients().to).toBe('Client <client@example.test>');
+    expect(everybodyAndBack()).toBe('Client <client@example.test>');
+  });
+
+  // THE extra recipient nobody saw: from Reply All to Reply the box named the sender and "+1",
+  // and Undo of the mention left that one on the mail.
+  it('shows who stays because of a mention, and Undo takes them out, but nobody typed in', () => {
+    const view = render(<InlineReply {...props} />);
+    mention(person('teammate@example.test', 'Team Mate'));
+    write('<a href="mailto:teammate@example.test">@Team Mate</a>');
+    expect(toField(view)).toBeNull();
+    view.rerender(<InlineReply {...props} mode="reply" />);
+    expect(toField(view)!.value).toBe('Client <client@example.test>, teammate@example.test');
+    expect(takeBack(person('teammate@example.test', 'Team Mate'))).toBe(true);
+    expect(recipients().to).toBe('Client <client@example.test>');
+
+    typeInto(toField(view), 'Client <client@example.test>, hand@example.test');
+    mention(person('hand@example.test'));
+    write('<a href="mailto:hand@example.test">@Hand</a>');
+    view.rerender(<InlineReply {...props} mode="replyAll" />);
+    takeBack(person('hand@example.test'));
+    expect(recipients().to).toBe('Client <client@example.test>, hand@example.test');
+  });
+
+  // Breaks: the box opens its fields at every change between Reply and Reply All.
+  it('keeps the fields folded when nobody stays', () => {
+    const view = render(<InlineReply {...props} />);
+    view.rerender(<InlineReply {...props} mode="reply" />);
+    expect(toField(view)).toBeNull();
+  });
+
+  // Breaks: Redo writes to somebody the user has taken out of To by hand.
+  it('says of somebody removed by hand that they were not to get the mail', () => {
+    const view = render(<InlineReply {...props} />);
+    mention(person('Abhi@example.test', 'Abhi'));
+    typeInto(toField(view), 'Client <client@example.test>');
+    expect(takeBack(person('Abhi@example.test', 'Abhi'))).toBe(false);
+  });
+
+  // Breaks: a person in To and in Cc stands in To twice, in the field and in the saved draft.
+  it('has somebody from To and Cc in To once', () => {
+    const view = render(<InlineReply {...props} />);
+    fire(view.all('button').find(button => button.textContent?.startsWith('Cc:'))!, 'click');
+    typeInto(toField(view), 'Client <client@example.test>, teammate@example.test');
+    write('<a href="mailto:teammate@example.test">@Team Mate</a>');
+    view.rerender(<InlineReply {...props} mode="reply" />);
+    expect(recipients().to).toBe('Client <client@example.test>, teammate@example.test');
+  });
+
+  // THE extra recipient, answering the sender alone: somebody the QUOTED message links or mentions stayed on the mail.
+  it('keeps nobody because of what a reopened draft quotes', () => {
+    const quote = '<div class="gmail_quote"><a href="mailto:teammate@example.test">@Team Mate</a> wrote:</div>';
+    const htmlContent = `<p><a href="mailto:active@home.test">@Active</a> see below</p>${quote}`;
+    const draft = { to: 'client@example.test', cc: 'active@home.test, teammate@example.test', subject: 'Re: Quote', htmlContent, attachments: [] };
+    const view = render(<InlineReply {...props} draft={draft} />);
+    view.rerender(<InlineReply {...props} draft={draft} mode="reply" />);
+    expect(recipients()).toMatchObject({ to: 'Client <client@example.test>, active@home.test', cc: '' });
+  });
+
+  // Breaks: the person answered stands in To twice.
+  it('has the person answered in To once when they are mentioned', () => {
+    const view = render(<InlineReply {...props} mode="reply" />);
+    write('<a href="mailto:client@example.test">@Client</a>');
+    view.rerender(<InlineReply {...props} mode="replyAll" />);
+    expect(recipients().to).toBe('Client <client@example.test>');
+  });
+
+  // Breaks: a person in Bcc is written into To, where everybody reads the name.
+  it('leaves somebody in Bcc there', () => {
+    const draft = { to: 'client@example.test', cc: '', bcc: 'boss@example.test', subject: 'Re: Quote', htmlContent: '<p>x</p>', attachments: [] };
+    render(<InlineReply {...props} draft={draft} />);
+    expect(mentions().people).toContainEqual(expect.objectContaining({ email: 'boss@example.test', field: 'Bcc' }));
+    mention(person('boss@example.test', 'Boss'));
+    expect(recipients()).toMatchObject({ to: 'client@example.test', bcc: 'boss@example.test' });
+  });
+
+  // THE Bcc everybody could read: Reply All and back wrote somebody from Bcc into To, because the text mentions them.
+  it('leaves somebody in Bcc there when the answer goes to everybody, and back', () => {
+    const draft = { to: 'client@example.test', cc: '', bcc: 'teammate@example.test', subject: 'Re: Quote', htmlContent: '<p>x</p>', attachments: [] };
+    const view = render(<InlineReply {...props} draft={draft} mode="reply" />);
+    write('<a href="mailto:teammate@example.test">@Team Mate</a>');
+    view.rerender(<InlineReply {...props} draft={draft} mode="replyAll" />);
+    view.rerender(<InlineReply {...props} draft={draft} mode="reply" />);
+    expect(recipients()).toMatchObject({ to: 'Client <client@example.test>', cc: '', bcc: 'teammate@example.test' });
+  });
+
+  // Breaks: an Undo takes out somebody the user has put into To since.
+  it('leaves somebody in To whom the user added after an Undo', () => {
+    render(<InlineReply {...props} />);
+    mention(person('abhi@example.test', 'Abhi'));
+    takeBack(person('abhi@example.test', 'Abhi'));
+    typeInto(document.querySelector('input[placeholder="Recipients"]'), 'Client <client@example.test>, Abhi <abhi@example.test>');
+    mention(person('abhi@example.test', 'Abhi'));
+    takeBack(person('abhi@example.test', 'Abhi'));
+    expect(recipients().to).toBe('Client <client@example.test>, Abhi <abhi@example.test>');
+  });
+
+  // Breaks: with an empty To the mail goes out to ", Abhi <…>".
+  it('is the first one in an empty To', () => {
+    render(<InlineReply {...props} />);
+    fire(document.querySelectorAll('button').item([...document.querySelectorAll('button')].findIndex((button) => button.textContent?.startsWith('Cc:'))), 'click');
+    typeInto(document.querySelector('input[placeholder="Recipients"]'), ' ');
+    mention(person('abhi@example.test'));
+    expect(recipients().to).toBe('abhi@example.test');
   });
 });

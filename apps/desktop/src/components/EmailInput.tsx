@@ -1,15 +1,18 @@
 import { angleBracketed } from '@sarvinbox/core/address-tokens';
 import { errorDiagnostic } from '@sarvinbox/core/error-diagnostic';
-import { foldText } from '@sarvinbox/core/fold-text';
 import { createLogger } from '@sarvinbox/core/logger';
 import { X } from 'lucide-react';
 import { useState, KeyboardEvent, useId, useRef, useEffect, useCallback, useMemo } from 'react';
 
 import { composerHasCursor } from '../hooks/useComposerKeys';
 import { useEscapeToClose } from '../hooks/useEscapeToClose';
+import {
+  capitalizeWords, CONTACT_SEARCH_DELAY_MS, contactName, MAX_SUGGESTIONS, MIN_CONTACT_SEARCH, searchContactSuggestions, startsWithTyped,
+  type ContactSuggestion,
+} from '../utils/contact-suggestions';
 import { formatRecipient, readRecipientText, recipientEntries, recipientName } from '../utils/recipient-text';
 
-import { Avatar } from './Avatar';
+import { ContactOptions } from './ContactOptions';
 import { IconButton } from './Tooltip';
 
 const logger = createLogger('EmailInput');
@@ -25,15 +28,6 @@ interface EmailInputProps {
   onPendingChange?: (value: string) => void;
 }
 
-interface ContactSuggestion {
-  id: string;
-  email: string;
-  name: string | null;
-  displayName: string | null;
-  lastSeen: number;
-  emailCount: number;
-}
-
 // Extract email from "Name <email>" format or return as-is
 const extractEmail = (input: string): string => {
   const inner = angleBracketed(input);
@@ -45,27 +39,6 @@ const isCompleteAddress = (input: string): boolean => {
   const { recipients, rest } = readRecipientText(input);
   return recipients.length > 0 && !rest;
 };
-
-// Capitalize each word written all in one case; "McDonald" is already as its owner writes it.
-const capitalizeWords = (str: string): string => {
-  return str
-    .split(/[\s]+/)
-    .map(word => (word === word.toLowerCase() || word === word.toUpperCase()
-      ? word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()
-      : word))
-    .join(' ');
-};
-
-/** A contact's name: as the user typed it, else the one from mail with its words capitalized. */
-const contactName = (contact: { displayName: string | null; name: string | null }): string | null =>
-  contact.displayName || (contact.name ? capitalizeWords(contact.name) : null);
-
-const formatDisplayName = (contact: { displayName: string | null; name: string | null; email: string }): string =>
-  contactName(contact) ?? capitalizeWords(contact.email.split('@')[0]);
-
-/** The contact's address, or a word of its name, starts with what was typed. */
-const startsWithTyped = (contact: ContactSuggestion, typed: string): boolean =>
-  [contact.email, contact.name, contact.displayName].some((text) => !!text && ` ${foldText(text)}`.includes(` ${foldText(typed)}`));
 
 export function EmailInput({ value, onChange, label, placeholder, autoFocus, onTabOut, onPendingChange }: EmailInputProps) {
   const [inputValue, setInputValue] = useState('');
@@ -142,74 +115,26 @@ export function EmailInput({ value, onChange, label, placeholder, autoFocus, onT
     enteredRef.current = null;
   }, [sayNotAnAddress]);
 
-  // Search contacts function with smart sorting
-  // Uses 'relevance' sort which weights recent activity higher than total count
   const searchContacts = useCallback(async (query: string, search: { stale: boolean }) => {
     setLoading(true);
     try {
-      // Use 'relevance' sort: recent contacts rank higher even with fewer emails
-      const result = await window.electronAPI.contacts.list({
-        limit: 15,
-        offset: 0,
-        search: query,
-        sortBy: 'relevance',
-        sortOrder: 'desc',
-      });
+      const found = await searchContactSuggestions(query);
       // The text changed or was added meanwhile: this list answers nothing now.
       if (search.stale) return;
-
-      if (result.success && result.data) {
-        const queryLower = query.toLowerCase();
-        const queryName = foldText(query);
-        const currentEmailAddresses = emailAddressesRef.current;
-
-        // Apply additional sort for exact matches within relevance-sorted results
-        const sorted = [...result.data.contacts].sort((a, b) => {
-          const aEmail = a.email.toLowerCase();
-          const bEmail = b.email.toLowerCase();
-          const aName = foldText(a.displayName || a.name || '');
-          const bName = foldText(b.displayName || b.name || '');
-
-          // Exact email match gets highest priority
-          const aExactEmail = aEmail === queryLower;
-          const bExactEmail = bEmail === queryLower;
-          if (aExactEmail && !bExactEmail) return -1;
-          if (bExactEmail && !aExactEmail) return 1;
-
-          // Name starts with query (prioritized over email prefix)
-          const aStartsName = aName.startsWith(queryName);
-          const bStartsName = bName.startsWith(queryName);
-          if (aStartsName && !bStartsName) return -1;
-          if (bStartsName && !aStartsName) return 1;
-
-          // Email starts with query
-          const aStartsEmail = aEmail.startsWith(queryLower);
-          const bStartsEmail = bEmail.startsWith(queryLower);
-          if (aStartsEmail && !bStartsEmail) return -1;
-          if (bStartsEmail && !aStartsEmail) return 1;
-
-          // Keep backend relevance order for other cases
-          return 0;
-        });
-
-        // Filter out already added emails, limit to 10
-        const filtered = sorted.filter(c => !currentEmailAddresses.includes(c.email.toLowerCase())).slice(0, 10);
-
-        if (filtered.length === 0) {
-          noSuggestions(query);
-          return;
-        }
-        enteredRef.current = null;
-        setSuggestions(filtered);
-        setShowSuggestions(!leftRef.current);
-        // A complete address stands for itself: only its own contact is offered
-        // ready to take, never one that merely contains the typed text.
-        setSelectedIndex(isCompleteAddress(query) && filtered[0]?.email.toLowerCase() !== queryLower ? -1 : 0);
-        setMovedByKeys(false);
-        setSuggestionsFor(query);
-      } else {
+      const already = emailAddressesRef.current;
+      const people = found.filter((contact) => !already.includes(contact.email.toLowerCase())).slice(0, MAX_SUGGESTIONS);
+      if (people.length === 0) {
         noSuggestions(query);
+        return;
       }
+      enteredRef.current = null;
+      setSuggestions(people);
+      setShowSuggestions(!leftRef.current);
+      // A complete address stands for itself: only its own contact is offered
+      // ready to take, never one that merely contains the typed text.
+      setSelectedIndex(isCompleteAddress(query) && people[0]?.email.toLowerCase() !== query.toLowerCase() ? -1 : 0);
+      setMovedByKeys(false);
+      setSuggestionsFor(query);
     } catch (error) {
       logger.warn('Contact suggestions failed:', errorDiagnostic(error));
       if (!search.stale) noSuggestions(query);
@@ -226,10 +151,10 @@ export function EmailInput({ value, onChange, label, placeholder, autoFocus, onT
 
     const query = inputValue.trim();
     const search = { stale: false };
-    if (query.length >= 2) {
+    if (query.length >= MIN_CONTACT_SEARCH) {
       debounceRef.current = setTimeout(() => {
         searchContacts(query, search);
-      }, 150);
+      }, CONTACT_SEARCH_DELAY_MS);
     } else {
       noSuggestions(query);
       setLoading(false);
@@ -314,6 +239,10 @@ export function EmailInput({ value, onChange, label, placeholder, autoFocus, onT
     setInputValue('');
     setError(null);
   };
+
+  // For the timer of a blur: the people and the text may have changed by the time it runs.
+  const latest = useRef({ addEmail, inputValue });
+  latest.current = { addEmail, inputValue };
 
   /** `recipients` as this field keeps them, without the ones already in it (or twice in the text). */
   const withoutKnown = (recipients: ReturnType<typeof readRecipientText>['recipients']): string[] => {
@@ -412,15 +341,13 @@ export function EmailInput({ value, onChange, label, placeholder, autoFocus, onT
     if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
     blurTimerRef.current = setTimeout(() => {
       blurTimerRef.current = null;
-      if (inputValue.trim() && !showSuggestions) {
-        addEmail(inputValue);
-      }
+      if (!showSuggestions) latest.current.addEmail(latest.current.inputValue);
     }, 150);
   };
 
   const handleFocus = () => {
     leftRef.current = false;
-    if (inputValue.length >= 2 && suggestions.length > 0) {
+    if (inputValue.length >= MIN_CONTACT_SEARCH && suggestions.length > 0) {
       setShowSuggestions(true);
     }
   };
@@ -509,43 +436,20 @@ export function EmailInput({ value, onChange, label, placeholder, autoFocus, onT
             aria-label="People"
             className="absolute left-0 top-full mt-1 w-72 max-h-60 overflow-y-auto bg-popover border border-border rounded-md shadow-lg z-50"
           >
-            {suggestions.map((contact, index) => (
-              <button
-                key={contact.id}
-                id={`${listId}-${index}`}
-                type="button"
-                role="option"
-                aria-selected={index === selectedIndex}
-                tabIndex={-1}
-                onClick={() => selectSuggestion(contact)}
-                onMouseEnter={() => { setSelectedIndex(index); setMovedByKeys(false); }}
-                className={`w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-accent transition-colors ${index === selectedIndex ? 'bg-accent' : ''
-                  }`}
-              >
-                {/* Avatar: colored initials + Gravatar photo when available */}
-                <Avatar email={contact.email} name={formatDisplayName(contact)} size={32} />
-
-                {/* Contact Info */}
-                <div className="flex-1 min-w-0">
-                  <div className="text-sm font-medium truncate">
-                    {formatDisplayName(contact)}
-                  </div>
-                  <div className="text-xs text-muted-foreground truncate">
-                    {contact.email}
-                  </div>
-                </div>
-
-                {/* Email count badge */}
-                <div className="text-[10px] text-muted-foreground bg-muted px-1.5 py-0.5 rounded flex-shrink-0">
-                  {contact.emailCount}
-                </div>
-              </button>
-            ))}
+            <ContactOptions
+              listId={listId}
+              contacts={suggestions}
+              selectedIndex={selectedIndex}
+              reveal={movedByKeys}
+              onPick={selectSuggestion}
+              onPoint={(index) => { setSelectedIndex(index); setMovedByKeys(false); }}
+              badge={(contact) => contact.emailCount}
+            />
           </div>
         )}
 
         {/* Loading indicator */}
-        {loading && inputValue.length >= 2 && (
+        {loading && inputValue.length >= MIN_CONTACT_SEARCH && (
           <div className="absolute right-0 top-1/2 -translate-y-1/2">
             <div className="w-3 h-3 border border-primary border-t-transparent rounded-full animate-spin" />
           </div>

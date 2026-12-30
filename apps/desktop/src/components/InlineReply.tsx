@@ -27,7 +27,7 @@ import { assembleOutgoingHtml, convertToEmailHtml } from '../utils/email-html';
 import { buildReplyQuoteHtml } from '../utils/forward-quote';
 import { isPendingMessageId } from '../utils/optimistic-sent';
 import { addressOfEntry, recipientEntries, recipientName } from '../utils/recipient-text';
-import { replyRecipients } from '../utils/reply-recipients';
+import { peopleOnMessage, replyRecipients } from '../utils/reply-recipients';
 import { answeredIdOf, inReplyToOf, type ReplySource } from '../utils/reply-source';
 import { replySubject } from '../utils/reply-subject';
 import { askBeforeSend } from '../utils/send-check';
@@ -117,6 +117,16 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
     accountId: replyAccountId, fromAccount, accounts, activeAccountId, viewAccountId, isUnifiedView, sendingEmail,
   } = useInlineSendingAccount(replyToEmail as { accountId?: string });
 
+  const sendingAccount = accounts.find(account => account.id === (replyAccountId ?? activeAccountId));
+  // A named secondary owner must never borrow the active mailbox's identity.
+  // Keep the username fallback for legacy single-account state without an
+  // explicit mail owner; modern accounts use their primary address + aliases.
+  const ownEmail = sendingAccount?.email || sendingEmail || (!replyAccountId ? imapConfig?.username || '' : '');
+  const ownIdentities = sendingAccount?.identities;
+
+  const [showRecipientFields, setShowRecipientFields] = useState(false);
+  const everybody = useMemo(() => peopleOnMessage(replyToEmail, ownEmail, ownIdentities), [replyToEmail, ownEmail, ownIdentities]);
+
   const {
     to, setTo, pendingTo, setPendingTo,
     cc, setCc, pendingCc, setPendingCc,
@@ -136,6 +146,8 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
     polishSelection,
     handleEditorChange,
     recipients,
+    mentions,
+    addressAnew,
     sendProblem,
     showSendProblem,
     readyToSend,
@@ -148,10 +160,12 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
   } = useCompose({
     // This box shows no subject field, so a draft handed over without one
     // (Undo, an AI proposal) would go out with an empty subject, unseen.
-    initialDraft: draft && { ...draft, subject: draft.subject?.trim() ? draft.subject : replySubject(replyToEmail.subject) }
+    initialDraft: draft && { ...draft, subject: draft.subject?.trim() ? draft.subject : replySubject(replyToEmail.subject) },
+    peopleOnMessage: everybody,
+    // The To row is folded away here: the user has to see who gets the mail now.
+    onMentionAdded: () => setShowRecipientFields(true),
   });
 
-  const sendingAccount = accounts.find(account => account.id === (replyAccountId ?? activeAccountId));
   // This box has no alias picker, but a draft written as an alias (in the popup)
   // goes on as that alias.
   const resolvedFrom = sendAsFrom(sendingAccount?.email, draft?.from, sendingAccount?.identities);
@@ -214,7 +228,6 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
   const [showDropdown, setShowDropdown] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
   const minimizedSendWait = useMinimizedSendWait(pgp.waiting, () => setIsMinimized(false));
-  const [showRecipientFields, setShowRecipientFields] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const closeDropdown = useCallback(() => setShowDropdown(false), []);
   useClickAway(dropdownRef, showDropdown, closeDropdown);
@@ -222,11 +235,9 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
 
   const hasAIProvider = !!getDefaultProvider();
 
-  // A named secondary owner must never borrow the active mailbox's identity.
-  // Keep the username fallback for legacy single-account state without an
-  // explicit mail owner; modern accounts use their primary address + aliases.
-  const ownEmail = sendingAccount?.email || sendingEmail || (!replyAccountId ? imapConfig?.username || '' : '');
-  const ownIdentities = sendingAccount?.identities;
+  // The user's own words, and what a reopened draft quotes below them.
+  const written = useMemo(() => (draftQuotes ? splitQuotedDraft(htmlBody) : { note: htmlBody, quote: '' }), [draftQuotes, htmlBody]);
+
   const recipientTargetKey = JSON.stringify([replyAccountId ?? activeAccountId, replyToEmail.id, mode]);
 
   // A target/mode change initializes recipients once. Account or connection
@@ -240,12 +251,10 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
       draftUsedRef.current = false;
       return;
     }
-    const initial = replyRecipients(replyToEmail, mode, ownEmail, ownIdentities);
-    setTo(initial.to);
-    setCc(initial.cc);
-
+    // Somebody the text mentions still gets the mail, and the user has to see that.
+    if (addressAnew(replyRecipients(replyToEmail, mode, ownEmail, ownIdentities), written.note)) setShowRecipientFields(true);
     setSubject(replySubject(replyToEmail.subject));
-  }, [recipientTargetKey, replyToEmail, mode, ownEmail, ownIdentities, setTo, setCc, setSubject]);
+  }, [recipientTargetKey, replyToEmail, mode, ownEmail, ownIdentities, written, addressAnew, setSubject]);
 
   // Parse recipients for display
   const toEmails = recipientEntries(to);
@@ -261,8 +270,6 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
   // Signature resolves from the SEND-AS account (replyAccountId), not the
   // display-gated fromAccount, so it's right even when the bar is hidden.
   const signatureHtml = useMemo(() => getSignature('reply', replyAccountId), [replyAccountId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const written = useMemo(() => (draftQuotes ? splitQuotedDraft(htmlBody) : { note: htmlBody, quote: '' }), [draftQuotes, htmlBody]);
 
   // Restore a saved draft into the editor (signature stays separate).
   useEffect(() => {
@@ -581,6 +588,7 @@ function InlineReplyComposer({ replyToEmail: answered, mode, onClose, onModeChan
           content={htmlBody}
           onChange={handleEditorChange}
           onPictures={(files) => { void attachPictures(files); }}
+          mentions={mentions}
           cursorAtEnd={!!draft}
           placeholder="Write your reply..."
           className="border-0 rounded-none"

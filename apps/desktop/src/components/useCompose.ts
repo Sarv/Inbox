@@ -8,9 +8,12 @@ import { useEmailStore } from '../store/email-store';
 import type { LocalCalendarAvailability } from '../types/local-calendar';
 import { freeName, pictureAttachment } from '../utils/compose-attachments';
 import { mergeRecipientEmails } from '../utils/compose-recipients';
+import { contactName } from '../utils/contact-suggestions';
 import { editorHtmlToText } from '../utils/editor-text';
+import { mentionedEntries, peopleInFields, type MentionPerson, type Mentions } from '../utils/mention-people';
 import { currentViewport, placeMenu, type MenuPlacement } from '../utils/menu-placement';
 import type { PgpChoice } from '../utils/pgp-compose';
+import { addressOfEntry, formatRecipient, recipientEntries } from '../utils/recipient-text';
 import { findSendProblem, type SendProblem } from '../utils/send-check';
 import { getSignatureHtml } from '../utils/signatures';
 
@@ -63,9 +66,13 @@ export interface UseComposeProps {
     initialDraft?: ComposeDraft;
     /** A forward is worth sending without a word of one's own. */
     isForward?: boolean;
+    /** Everybody on the message this one answers, as recipient entries: an "@" offers them too. */
+    peopleOnMessage?: readonly string[];
+    /** Somebody mentioned in the text was put into To, because they did not get the message yet. */
+    onMentionAdded?: () => void;
 }
 
-export function useCompose({ initialDraft, isForward = false }: UseComposeProps) {
+export function useCompose({ initialDraft, isForward = false, peopleOnMessage = [], onMentionAdded }: UseComposeProps) {
     const { sendEmail } = useEmailStore();
 
     const [to, setTo] = useState(initialDraft?.to || '');
@@ -145,6 +152,51 @@ export function useCompose({ initialDraft, isForward = false }: UseComposeProps)
         cc: mergeRecipientEmails(cc, pendingCc),
         bcc: mergeRecipientEmails(bcc, pendingBcc),
     };
+    const people = peopleInFields([['To', recipients.to], ['Cc', recipients.cc], ['Bcc', recipients.bcc], [undefined, peopleOnMessage]]);
+    /** The entries that are in To because the text mentions them, by address. */
+    const addedByMention = useRef(new Map<string, string>());
+    /** Whom an "@" in the text offers. Whoever is mentioned gets the message: added to To, unless they are in a field already. */
+    const mentions: Mentions = {
+        people,
+        onMention: (person: MentionPerson) => {
+            if (people.some(({ email, field }) => field && email === person.email.toLowerCase())) return;
+            const entry = formatRecipient(contactName(person), person.email);
+            addedByMention.current.set(person.email.toLowerCase(), entry);
+            setTo((chips) => (chips.trim() ? `${chips}, ${entry}` : entry));
+            onMentionAdded?.();
+        },
+        // The wrong person was chosen: they must not get the mail either. Not when the user has changed the entry since.
+        onMentionUndone: (person: MentionPerson) => {
+            const address = person.email.toLowerCase();
+            const entry = addedByMention.current.get(address);
+            addedByMention.current.delete(address);
+            if (entry) setTo((chips) => recipientEntries(chips).filter((each) => each !== entry).join(', '));
+            return people.some(({ email, field }) => field && email === address);
+        },
+    };
+    /**
+     * Address the message anew (Reply changed to Reply All, or back). Whoever `text`
+     * mentions still gets it, and whom a mention had put into To. Answers whether
+     * anybody stays for that reason.
+     */
+    const addressAnew = (initial: { to: string; cc: string }, text: string): boolean => {
+        const given = new Set([...[initial.to, initial.cc].flatMap(recipientEntries), ...recipients.bcc].map(addressOfEntry));
+        const current = mergeRecipientEmails(`${to}, ${cc}`, '');
+        const others = current.filter((entry) => !given.has(addressOfEntry(entry)));
+        const mentioned = mentionedEntries(others, text);
+        const wasAdded = (entry: string) => addedByMention.current.get(addressOfEntry(entry)) === entry;
+        const kept = others.filter((entry) => mentioned.includes(entry) || wasAdded(entry));
+        // Undo takes them out again, but nobody the user has typed in.
+        const onMessage = new Set(peopleOnMessage.map(addressOfEntry));
+        const added = kept.filter((entry) => wasAdded(entry) || onMessage.has(addressOfEntry(entry)));
+        // In Cc for now, and still mentioned when the answer goes to the sender alone again.
+        const inCc = new Set(current.filter(wasAdded).map(addressOfEntry));
+        added.push(...recipientEntries(initial.cc).filter((entry) => inCc.has(addressOfEntry(entry))));
+        addedByMention.current = new Map(added.map((entry) => [addressOfEntry(entry), entry]));
+        setTo([initial.to, ...kept].filter(Boolean).join(', '));
+        setCc(initial.cc);
+        return kept.length > 0;
+    };
     const sendProblem = findSendProblem({
         to: { chips: to, typed: pendingTo },
         cc: { chips: cc, typed: pendingCc },
@@ -221,6 +273,8 @@ export function useCompose({ initialDraft, isForward = false }: UseComposeProps)
         // Handlers
         handleEditorChange,
         recipients,
+        mentions,
+        addressAnew,
         sendProblem,
         showSendProblem: sendProblem !== null && sendProblem.text === toldProblem,
         readyToSend,

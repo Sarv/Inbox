@@ -27,6 +27,8 @@ import {
 import { useEffect, useState, useMemo, useRef, type RefObject } from 'react';
 
 import { MOD_KEY } from '../config/keyboard-shortcuts';
+import { useMentionList } from '../hooks/useMentionList';
+import type { Mentions } from '../utils/mention-people';
 
 import { ComposerImage, hasHeldPictures, pastedPictures, withHeldPictures, withoutPastedEmbeddedPictures } from './composer-image';
 import { QuotedMessage } from './composer-quote';
@@ -52,6 +54,8 @@ interface RichTextEditorProps {
   cursorAtEnd?: boolean;
   /** Pictures pasted as files. The text cannot hold them; left out, they are refused by saying nothing. */
   onPictures?: (files: File[]) => void;
+  /** Whom an "@" in the text can name, and who is told. Left out, an "@" is only a character. */
+  mentions?: Mentions;
 }
 
 /** One button of the format bar. `keys` is its shortcut's letter: TipTap binds them all with the platform's modifier. */
@@ -278,6 +282,7 @@ export function RichTextEditor({
   autoFocus = false,
   cursorAtEnd = false,
   onPictures,
+  mentions,
 }: RichTextEditorProps) {
   const barRef = useRef<HTMLDivElement>(null);
   const takePictures = useRef(onPictures);
@@ -286,6 +291,8 @@ export function RichTextEditor({
   // Force re-render when editor state changes (for toolbar active states)
   const [, forceUpdate] = useState(0);
   const [picturesHeld, setPicturesHeld] = useState(false);
+
+  const { extension: mentionExtension, list: mentionList } = useMentionList(mentions);
 
   // Memoize extensions to prevent duplicate extension warnings
   const extensions = useMemo(() => [
@@ -315,7 +322,8 @@ export function RichTextEditor({
     Placeholder.configure({
       placeholder,
     }),
-  ], [placeholder]);
+    mentionExtension,
+  ], [placeholder, mentionExtension]);
 
   const editor = useEditor({
     extensions,
@@ -397,6 +405,7 @@ export function RichTextEditor({
         editor={editor}
         className="[&_img[data-remote-src]]:min-w-24 [&_img[data-remote-src]]:min-h-8 [&_img[data-remote-src]]:border [&_img[data-remote-src]]:border-dashed [&_img[data-remote-src]]:border-border"
       />
+      {mentionList}
     </div>
   );
 }

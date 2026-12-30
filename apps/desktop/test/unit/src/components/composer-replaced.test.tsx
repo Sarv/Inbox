@@ -27,7 +27,7 @@ vi.mock('../../../../src/hooks/usePgpCompose', () => ({
 // The real rule, listened to: what it is asked is this composer's part.
 vi.mock('../../../../src/utils/reply-recipients', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../../../src/utils/reply-recipients')>();
-  return { replyRecipients: vi.fn(real.replyRecipients) };
+  return { ...real, replyRecipients: vi.fn(real.replyRecipients) };
 });
 vi.mock('../../../../src/utils/attachment-reminder', () => ({ checkAttachmentBeforeSend: vi.fn(async () => true) }));
 vi.mock('../../../../src/components/EmailInput', () => ({
