@@ -1,7 +1,7 @@
 import { linkPieces } from '@sarvinbox/core/plain-text-html';
 import { Fragment, useMemo, type MouseEvent } from 'react';
 
-import { isMailtoLink, openExternalLink } from '../../utils/open-external';
+import { openMessageLink } from '../../utils/open-external';
 
 /**
  * Open an address found in a text message. Always through main's external-link
@@ -10,9 +10,7 @@ import { isMailtoLink, openExternalLink } from '../../utils/open-external';
 function openTextLink(event: MouseEvent, href: string): void {
   event.preventDefault();
   event.stopPropagation();
-  if (openExternalLink(href)) return;
-  // A mail address goes to the system's mail program, as it does from an HTML message.
-  if (isMailtoLink(href)) void window.electronAPI?.app?.openExternal(href);
+  openMessageLink(href);
 }
 
 /**

@@ -54,9 +54,9 @@ describe('messageMenuLeadingItems', () => {
     expect(labels(items)).toEqual(['Copy', 'Open link', 'Copy link']);
   });
 
-  // Regression guard: the app refuses to open mailto: links in the browser
-  // (they are the compose window's job) — an "Open link" there would be an
-  // item that does nothing. The address is what the reader wants.
+  // Regression guard: a mailto: link is no web page, so there is no "Open link"
+  // for the browser. A click on it starts a message; in the menu, the address
+  // is what the reader wants.
   it('offers only the address for a mailto: link', () => {
     const a = actions();
     const items = messageMenuLeadingItems({ href: 'mailto:bob%40acme.example?subject=Hi', selectionText: '' }, a);

@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forwards.
 
 ### Fixed
+- **A click on an email address in the chat view opens your mail program.** It
+  did nothing before.
 - **The list of people under To, Cc and Bcc scrolls with the arrow keys.** The
   highlighted person could be below the edge of the list. A pointer that only
   rests where the list opens no longer highlights anybody.

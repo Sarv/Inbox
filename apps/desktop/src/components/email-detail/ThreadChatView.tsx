@@ -11,7 +11,7 @@ import { writeClipboard } from '../../utils/clipboard';
 import { applyEmailDarkMode, DARK_PAPER } from '../../utils/email-dark-mode';
 import { toForwardSource } from '../../utils/forward-quote';
 import type { MenuAnchor } from '../../utils/menu-placement';
-import { openExternalLink } from '../../utils/open-external';
+import { openMessageLink } from '../../utils/open-external';
 import { messageAccountOf, namedAccountOf, paneAccountOf } from '../../utils/pane-account';
 import { forgetImagesAllowed, isSenderImagesAllowed, rememberSenderImagesAllowed, remoteImageFactsOf, useImageTrustSelector } from '../../utils/remote-images';
 import { hasTag } from '../../utils/tags';
@@ -660,9 +660,10 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
         // (see `onLoadRemoteImages` above).
         onLoadRemoteImages={onLoadRemoteImages}
         // The shared rule (utils/open-external): a web link goes to the
-        // browser; `#` jumps and `mailto:` links, in any case, open nothing.
-        // A module function, so its identity never changes — see there.
-        onOpenLink={openExternalLink}
+        // browser and a `mailto:` link to the mail program, both through
+        // main's external-link gate. A link to a place in the same message
+        // (`#prices`) never gets here: the library takes its address out.
+        onOpenLink={openMessageLink}
         onRetryBody={(message) => {
           const email = emailFor(message);
           if (email) retryBody(email.id);
@@ -688,7 +689,7 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
           label={`Message actions for ${messageAccessibleName(pointEmail)}`}
           leadingItems={messageMenuLeadingItems(pointMenu, {
             copy: copyFromMenu,
-            openLink: openExternalLink,
+            openLink: openMessageLink,
           })}
           {...menuHandlersFor(pointEmail)}
         />
