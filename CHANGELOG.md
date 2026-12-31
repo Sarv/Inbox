@@ -17,8 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forwards.
 
 ### Fixed
-- **A click on an email address in the chat view opens your mail program.** It
-  did nothing before.
 - **The list of people under To, Cc and Bcc scrolls with the arrow keys.** The
   highlighted person could be below the edge of the list. A pointer that only
   rests where the list opens no longer highlights anybody.
@@ -41,7 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A click on an email address in an email opens your mail program.** The email
   went blank instead, and nothing opened. The same happened with a link in a
   picture that has several of them, and with a link to another place in the same
-  email, such as "Back to top", which now goes there.
+  email, such as "Back to top", which now goes there. In the chat view a click on
+  an email address did nothing; it opens your mail program there too.
+- **Words of a table no longer run together.** In receipts, order emails and
+  newsletters, the preview in the list could read "ItemPriceLamp12", a search for
+  "Lamp" did not find the email, and AI and Contacts read it the same way. Rows
+  are now lines and the words of each cell stand apart, so more signatures give
+  their name, title and phone number too. This is for email that arrives from now
+  on: the text of email that is already on your computer stays as it is.
 
 ### Security
 - **Updated parts that read mail, unpack extensions and check for updates.**
