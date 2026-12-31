@@ -26,6 +26,7 @@ describe('cleanEmailHtmlForLLM — words after a comment that a browser ends ear
     ['a CDATA mark after a title that is still open to the older parser only', '<p>Hi</p><svg><title></svg><![CDATA[>shown', '<p>Hi</p>shown'],
     ['a CDATA section in the style sheet of a drawing', '<p>Hi</p><svg><style><![CDATA[ .a > .b </b><!-- ]]></style></svg>shown', '<p>Hi</p>shown'],
     ['one in a style sheet never closed', '<p>Hi</p><svg><style><![CDATA[ .a > .b </b><!-- ]]></svg>shown', '<p>Hi</p>shown'],
+    ['a mark in the style sheet of the page', '<p>Hi</p><style><![CDATA[ .a > .b </style>shown', '<p>Hi</p>shown'],
     ['an image in the mark', '<p>Pay today <![CDATA[ <img > but only if the goods arrived.</p><p>next</p>', '<p>Pay today but only if the goods arrived.</p><p>next</p>'],
     ['an image right after a comment', '<p>Hi<!-- x --><img src="https://shop.example/a.png" width="300"> there</p>', '<p>Hi [image] there</p>'],
     ['an image at the start of a comment', '<p>Pay today <!--<img --> but only if.</p><p>next</p>', '<p>Pay today but only if.</p><p>next</p>'],
@@ -41,6 +42,11 @@ describe('cleanEmailHtmlForLLM — words after a comment that a browser ends ear
     ['a drawing', '<p>Pay today</p><svg><text><![CDATA[ > <style> ]]></text></svg><p>but only if</p>', '<p>Pay today</p> > <style> <p>but only if</p>'],
   ])('keeps them: %s', (_what, html, text) => {
     expect(cleanEmailHtmlForLLM(html)).toBe(text);
+  });
+
+  // Breaks: a `<style` in a comment makes text of the end tag of a title, and the title hides the rest of the mail from the AI.
+  it('keeps the words after a title that ends in a mark', () => {
+    expect(cleanEmailHtmlForLLM('<p>Hi</p><svg><!--<style>--><title><![CDATA[ > x</title></svg><p>shown</p>')).toContain('shown');
   });
 
   // Regression: they stood behind the whole mail, once or twice, where the 1,000 letters that the AI is given were over.

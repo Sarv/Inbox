@@ -213,8 +213,18 @@ export interface CleanEmailHtmlOptions {
 // so trimming the INPUT first bounds the work with no loss of useful signal.
 const MAX_CLEAN_INPUT_CHARS = 200_000; // ~200 KB of HTML
 
-/** CDATA marks, and style sheets whole, so that a mark in one is not found. */
-const LEFT_CDATA = /<style\b[^]*?(?:<\/style|$)|<!\[CDATA\[/gi;
+/** CDATA marks, and style sheets up to their end tag, so that a mark in one is not found. */
+const LEFT_CDATA = /<style\b[^]*?(?=<\/style|$)|<!\[CDATA\[/gi;
+
+/**
+ * A mark that `asBrowserReads` left, so that sanitize-html hides nothing behind it: since 2.18.2
+ * it ends every mark at the first `>`, a real section in a drawing's style sheet as well, and a
+ * `<!--` in that one then took the rest of the mail along. There the section becomes text. End
+ * tags stay tags: the `<style` can stand in a comment, and a title left open hides the rest.
+ */
+const leftMark = (found: string): string => found === '<![CDATA['
+  ? '<![cdata['
+  : found.replace(/<!\[CDATA\[[^]*?(?:\]\]>|$)/g, (section) => section.replace(/<(?!\/)/g, '&lt;'));
 
 /**
  * Clean an email's HTML body for an LLM prompt. See file header for
@@ -229,8 +239,8 @@ export function cleanEmailHtmlForLLM(html: string, options: CleanEmailHtmlOption
   //    collapse <img> tags into markers / drop trackers before sanitize-html
   //    strips the attributes we need to make that call. A CDATA mark that is
   //    left stands in what the older of the two parsers takes for text: in a
-  //    style sheet it is one to sanitize-html as well, anywhere else a comment.
-  s = options.isText ? sectionsAsWords(s) : asBrowserReads(s).replace(LEFT_CDATA, (found) => (found === '<![CDATA[' ? '<![cdata[' : found));
+  //    style sheet it is text here too, anywhere else a comment.
+  s = options.isText ? sectionsAsWords(s) : asBrowserReads(s).replace(LEFT_CDATA, leftMark);
   s = replaceImages(s);
 
   // 2. sanitize-html does the heavy lifting: it strips <style>/<script>/
