@@ -244,9 +244,11 @@ export function cleanEmailHtmlForLLM(html: string, options: CleanEmailHtmlOption
   s = replaceImages(s);
 
   // 2. sanitize-html does the heavy lifting: it strips <style>/<script>/
-  //    <head>/<title>/<noscript> (tag AND text via nonTextTags), drops
+  //    <head>/<title> (tag AND text via nonTextTags), drops
   //    <meta>/<link> and every other non-allowed tag, removes HTML comments
   //    (incl. MSO conditionals), and keeps only href on <a>.
+  //    The reader runs no scripts and so shows what is in a <noscript>, or in
+  //    a head that is none: asBrowserReads has taken those tags away.
   //    Linear in the body: see sanitizeLinear.
   s = sanitizeLinear(s, {
     allowedTags: ALLOWED_TAGS,

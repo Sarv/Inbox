@@ -22,10 +22,11 @@ describe('cleanEmailHtmlForLLM — words after a comment that a browser ends ear
     ['a CDATA mark after a drawing', '<svg><path/></svg><p>one</p><![CDATA[ x > shown', '<p>one</p> shown'],
     // Whether that is a comment or text is not certain, so the mail is read in every way.
     ['a CDATA mark after a drawing that a paragraph ends', '<svg><p>one</p><![CDATA[ x > shown', '<p>one</p> x shown\n<p>one</p>\n<p>one</p> x > shown'],
-    ['two of them that are not the same', '<svg><p/><text><![CDATA[ > <head> ]]><![CDATA[ > one ]]>shown', 'shown\n > <head> > one shown'],
-    ['a CDATA mark after a title that is still open to the older parser only', '<p>Hi</p><svg><title></svg><![CDATA[>shown', '<p>Hi</p>shown'],
+    ['two of them that are not the same', '<svg><p/><text><![CDATA[ > <head> ]]><![CDATA[ > one ]]>shown', ']]> one ]]>shown\nshown\n > <head> > one shown'],
+    // Where a browser may find other tags altogether, all that can be words stands behind it once more.
+    ['a CDATA mark after a title that is still open to the older parser only', '<p>Hi</p><svg><title></svg><![CDATA[>shown', '<p>Hi</p>shown\n<br />Hi<br /> >shown'],
     ['a CDATA section in the style sheet of a drawing', '<p>Hi</p><svg><style><![CDATA[ .a > .b </b><!-- ]]></style></svg>shown', '<p>Hi</p>shown'],
-    ['one in a style sheet never closed', '<p>Hi</p><svg><style><![CDATA[ .a > .b </b><!-- ]]></svg>shown', '<p>Hi</p>shown'],
+    ['one in a style sheet never closed', '<p>Hi</p><svg><style><![CDATA[ .a > .b </b><!-- ]]></svg>shown', '<p>Hi</p>shown\n<br />Hi<br /> .a > .b ]]>shown'],
     ['a mark in the style sheet of the page', '<p>Hi</p><style><![CDATA[ .a > .b </style>shown', '<p>Hi</p>shown'],
     ['an image in the mark', '<p>Pay today <![CDATA[ <img > but only if the goods arrived.</p><p>next</p>', '<p>Pay today but only if the goods arrived.</p><p>next</p>'],
     ['an image right after a comment', '<p>Hi<!-- x --><img src="https://shop.example/a.png" width="300"> there</p>', '<p>Hi [image] there</p>'],
@@ -35,7 +36,7 @@ describe('cleanEmailHtmlForLLM — words after a comment that a browser ends ear
     ['an image in a <?', '<p>Pay today <?x <img > but only if the goods arrived.</p>', '<p>Pay today but only if the goods arrived.</p>'],
     ['an image in a </1', '<p>Pay today </1 <img > but only if the goods arrived.</p>', '<p>Pay today but only if the goods arrived.</p>'],
     ['an image after two comments', '<p>Hi<!-- a --><!-- b --><img src="https://shop.example/a.png" width="300"> there</p>', '<p>Hi [image] there</p>'],
-    ['an image after a frame with a comment never closed', '<iframe src="/v"><!-- video </iframe><img src="https://shop.example/a.png" width="300"><p>Hi</p><!-- y --><p>End</p>', '[image] <p>Hi</p><p>End</p>'],
+    ['an image after a frame with a comment never closed', '<iframe src="/v"><!-- video </iframe><img src="https://shop.example/a.png" width="300"><p>Hi</p><!-- y --><p>End</p>', '[image] <p>Hi</p><p>End</p>\n video <br />Hi<br /> y --><br />End<br />'],
     ['an image after a <!-- that is none', '<style><!-- .a { color: red } </style><p title="<!--">Hi <img src="https://shop.example/a.png" width="300"> there</p><!-- x -->', '<p>Hi [image] there</p>'],
     ['a comment never closed', '<p>Pay today</p><!-- <img src="https://shop.example/a.png" width="300">', '<p>Pay today</p>'],
     ['the data of a drawing program, which is never drawn', '<svg><metadata><![CDATA[<x a="b"> data ]]></metadata></svg><p>Hi</p>', '<p>Hi</p>'],
@@ -126,14 +127,18 @@ describe('cleanEmailHtmlForLLM — active content is stripped', () => {
 });
 
 describe('cleanEmailHtmlForLLM — noise removal', () => {
-  it('removes head/meta/link/title/noscript boilerplate and its text', () => {
+  // Breaks: the AI is not told what stands in a `<noscript>`. The reader runs no scripts, so the user does see it.
+  it('keeps the words of a <noscript>', () => {
+    expect(cleanEmailHtmlForLLM('<noscript>Pay to the new account</noscript><p>body copy</p>')).toBe('Pay to the new account<p>body copy</p>');
+  });
+
+  it('removes head/meta/link/title boilerplate and its text', () => {
     const out = cleanEmailHtmlForLLM(
       '<head><meta charset="utf-8"><link rel="stylesheet" href="a.css"><title>Newsletter #42</title></head>' +
-      '<noscript>enable javascript</noscript><p>body copy</p>',
+      '<p>body copy</p>',
     );
     expect(out).toContain('body copy');
     expect(out).not.toContain('Newsletter #42');
-    expect(out).not.toContain('enable javascript');
     expect(out).not.toContain('a.css');
   });
 

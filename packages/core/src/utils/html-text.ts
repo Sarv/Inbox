@@ -18,10 +18,10 @@
 import { BoundedParser, normalizeHtmlStructure } from '@sarv-in/mailguard/html';
 import { compile, type DomNode, type FormatCallback, type SelectorDefinition } from 'html-to-text';
 
-import { asBrowserReads, browserReadings, sectionsAsWords } from './browser-markup';
+import { asBrowserReads, browserReadings, canBeCutAsText, sectionsAsWords } from './browser-markup';
 import { MAX_HTML_PARSE_BYTES } from './mail-parse';
 
-export { asBrowserReads, browserReadings };
+export { asBrowserReads, browserReadings, canBeCutAsText };
 
 export interface HtmlToPlainTextOptions {
   /**
@@ -187,8 +187,10 @@ function withoutInnerPageFrames(html: string): string {
  * its words, in order, and its lines, without the rest of its structure.
  */
 export function htmlForTextConversion(written: string): string {
+  // An end tag that closes nothing is dropped, and a `<` in front of it would begin a tag with the words behind it.
+  const page = withoutInnerPageFrames(asBrowserReads(written)).replace(/<(?=<)/g, '&lt;');
   // A CDATA section written as text is longer than it was, and so is a mail read in several ways: room for that up to the callers' cap, or the mail's last words would go.
-  const html = noLongerThan(withoutInnerPageFrames(asBrowserReads(written)), Math.max(written.length, MAX_HTML_PARSE_BYTES));
+  const html = noLongerThan(page, Math.max(written.length, MAX_HTML_PARSE_BYTES));
   const normalized = noLongerThan(normalizeHtmlStructure(html), html.length);
   if (normalized.length * MAX_LOAD_PER_CHAR <= MAX_CONVERSION_LOAD) return normalized;
   if (conversionLoad(normalized) <= MAX_CONVERSION_LOAD) return normalized;

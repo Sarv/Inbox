@@ -4,6 +4,7 @@ import { plainTextToHtml } from '@sarvinbox/core/plain-text-html';
 import { dateAndTime } from '../../utils/clock';
 import { withLeadingCsp } from '../../utils/email-frame-csp';
 import { stripActiveContent } from '../../utils/email-strip';
+import { withPlainTags } from '../../utils/plain-tags';
 import { remoteImageFactsOf, shouldAutoLoadRemoteImages } from '../../utils/remote-images';
 
 import { hasNoText, htmlBodyOf, NO_TEXT_NOTICE } from './utils';
@@ -27,7 +28,7 @@ export interface PrintableEmail {
 function printedBody(email: PrintableEmail): string {
   if (hasNoText(email)) return `<p><em>${NO_TEXT_NOTICE}</em></p>`;
   const html = htmlBodyOf(email);
-  return html ? stripActiveContent(html) : plainTextToHtml(email.rawBody || email.cleanBody || '(no content)');
+  return html ? stripActiveContent(withPlainTags(html)) : plainTextToHtml(email.rawBody || email.cleanBody || '(no content)');
 }
 
 /**

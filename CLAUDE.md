@@ -496,7 +496,10 @@ Established shared helpers (extend this list as you add more):
   HTML. In a drawing (SVG, MathML) a CDATA section is real text: it comes out where
   it is shown and is left out where it is not. Where it is not certain what a mark is,
   the mail is read once for each thing it can be, so its text can stand there up to
-  three times: when in doubt, read too much, never hide. Whoever counts (the spam
+  three times: when in doubt, read too much, never hide. Where the parser and a browser
+  do not agree on what is a tag (`<svg><style>`, `<title/>`, `</b x="><style>">`), one
+  more reading follows, without any rules (`flatReading(html)`,
+  `packages/core/src/utils/flat-reading.ts`): everything behind a `>` is words. Whoever counts (the spam
   score, the link check) takes the readings one by one (`browserReadings`) and then the
   worst of them, or everything counts twice.
   `htmlToPlainText`, `stripHtmlTags`, `parseMail` and `cleanEmailHtmlForLLM` do it
@@ -2094,6 +2097,18 @@ Established shared helpers (extend this list as you add more):
   A parsed message as HTML again, in the shape it came in (doctype, `<html>`, `<body>`
   or a fragment) with its style sheets. Use it after changing a message through
   `DOMParser` instead of `body.innerHTML`, which drops the head.
+- `withPlainTags(html)` — `apps/desktop/src/utils/plain-tags.ts`, over
+  `canBeCutAsText(html)` (`packages/core/src/utils/browser-markup.ts`, renderer:
+  `@sarvinbox/core/html-text`). Call it on a message before anything is cut out of
+  its text with a regex (`stripBlockingResources`, `stripActiveContent`): a cut in a
+  value, in a comment or between two tags (`<a<link> href=…>`) makes words and links
+  that no check has seen. A message for which that can happen is taken apart by the
+  browser first; any other comes back as it is.
+- `ALWAYS_HIDDEN` — `apps/desktop/src/utils/email-frame-csp.ts`. The style sheet
+  `withLeadingCsp` puts in front of every message: a sender's own rules cannot show
+  what a page never shows (a title, the text of a style sheet), which the app does not
+  read as words. `StandardDomParser` (`apps/desktop/test/helpers/standard-dom-parser.ts`)
+  is a `DOMParser` for tests that reads a page by the HTML standard.
 - `giveReaderTheKeys(reader?)` — `apps/desktop/src/utils/reader-focus.ts`. Gives the
   open mail the keys that scroll it, unless a field, a button or a dialog has them.
   Call it after anything that shows the open mail without opening it anew.

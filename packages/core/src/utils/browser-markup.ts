@@ -18,9 +18,16 @@
  * as programs write them. Where it is not sure, the mail is read once for each thing its
  * marks can be ({@link browserReadings}): to read words twice is harmless, to miss some is
  * what this module is here to end.
+ *
+ * And there are elements in which tags are text to one of the two and tags to the other
+ * (`<style>` in a drawing, `<style/>`, `<noembed>`), end tags that do not end at the same `>`,
+ * and tags the list view cuts out of the middle of something. After one of those the two can
+ * take any piece of the page for something else. {@link Tags} finds them, and such a mail is
+ * read once more without any rules ({@link flatReading}).
  */
 import { Tokenizer } from 'htmlparser2';
 
+import { flatReading } from './flat-reading';
 import { MAX_HTML_PARSE_BYTES } from './mail-parse';
 
 const CDATA = '<![CDATA[';
@@ -137,6 +144,19 @@ const STYLE_END = /<\/style\b/gi;
 /** An end tag, from its name, that is nothing more than that. */
 const END_TAG = /[^"'<>]*>/y;
 
+/** An end tag, from its name, that ends with its first `>` to a browser too, which reads attributes in it. */
+const ENDS_AT_ONCE = /[^=>]*>|[^"'=>]*(?:=(?:"[^"'=>]{0,1000}"|'[^"'=>]{0,1000}')?[^"'=>]{0,1000}){1,20}>/y;
+/** In a tag, the start of another one that does not end in the same value: the list view cuts such a piece out up to the next `>`. */
+const LEFT_OPEN_IN_TAG = /<[a-z/!](?![^<>"']*>)/i;
+/** The same at the end of a comment. */
+const LEFT_OPEN_IN_COMMENT = /<[a-z/][^<>]*$/i;
+/** An element whose content is never shown, unless it says so itself. */
+const HAS_STYLE = /[\s"'/]style\s*=/i;
+/** Elements that the parser knows by their whole name only: to it, `</template/>` is the end of something else. */
+const ENDS_WITH_SLASH = /^(?:template|noscript|head|option|select|iframe|noembed|noframes)\//i;
+/** Elements in which tags are text to a browser, and tags to the parser. */
+const TEXT_TO_BROWSER: ReadonlySet<string> = new Set(['iframe', 'noembed', 'noframes']);
+
 /** Where a mark can stand: in the page, where it is a comment, or in a drawing, and there in words that are drawn or not. */
 type Place = 'page' | 'not drawn' | 'drawn';
 const PLACES: readonly Place[] = ['page', 'not drawn', 'drawn'];
@@ -164,6 +184,12 @@ class Drawing {
     // An SVG draws words in a `<text>` only. What a drawing program leaves of its own data in the file is not drawn.
     // In a formula, a style can make every word visible.
     return this.open[0] === 'math' || this.texts > 0 ? ['drawn'] : ['not drawn'];
+  }
+
+  /** Whether a tag at `at` stands in a drawing, in which a browser reads tags where the parser reads text. */
+  drawsAt(at: number): 'yes' | 'maybe' | 'no' {
+    if (this.isLost) return at >= this.drawnFrom ? 'maybe' : 'no';
+    return this.open.length > 0 && !this.isInHtml() ? 'yes' : 'no';
   }
 
   /** Text, from `start` to `end`. */
@@ -257,6 +283,135 @@ class Drawing {
   }
 }
 
+/** Whether something the list view cuts out begins in the values of a tag. */
+const cutsInto = (tag: string): boolean => CHANGED_IN_TEXT.test(tag) || LEFT_OPEN_IN_TAG.test(tag);
+
+/**
+ * Whether the parser finds the same tags in a mail as a browser. It is asked about every tag, comment and piece of text
+ * in turn. As long as it knows of none that the two could take for different things, both are at the same place of the
+ * page.
+ */
+class Tags {
+  /** Whether there was one that a browser can take for something else. */
+  areMisread = false;
+  /** Whether the list view, which cuts pieces out of the text of a mail, would cut into the middle of something. */
+  canBeCut = true;
+  /** The element that is open and in which tags are text to the parser, where its content starts, and whether it stands in a drawing. */
+  private text?: { name: string; start: number; isDrawn: ReturnType<Drawing['drawsAt']> };
+  /** Where a browser finds the end of an element in which tags are text to it, or -1. */
+  private hiddenUntil = -1;
+  /** Whether a choice of a list is open, which shows the text of all that is in it, also of a title or a style sheet. */
+  private isInOption = false;
+  /** Where the last piece ended. */
+  private last = 0;
+  /** By what is searched, the next of it. */
+  private readonly nexts = new Map<string, number>();
+
+  constructor(private readonly html: string) {}
+
+  words(start: number, end: number): void {
+    this.reach(start, end);
+    const words = this.html.slice(start, end);
+    if (!CHANGED_IN_TEXT.test(words)) return;
+    this.canBeCut = false;
+    // `</style/>` ends a style sheet to a browser, and a script goes on behind the end of one that is written in it.
+    if (this.text && (new RegExp(`</${this.text.name}/`, 'i').test(words) || (this.text.name === 'script' && words.includes('<!--')))) this.areMisread = true;
+  }
+
+  comment(start: number, end: number): void {
+    this.reach(start, end + 1);
+    const left = this.html.slice(start, end).replace(CHANGED_WHOLE, '');
+    if (CHANGED.test(left) || STYLE.test(left) || ENDS_EARLIER.test(left) || LEFT_OPEN_IN_COMMENT.test(left)) this.canBeCut = false;
+  }
+
+  /** A declaration, a mark, or a section. */
+  other(start: number, end: number): void {
+    this.reach(start, end + 1);
+    const content = this.html.slice(start, end);
+    if (CHANGED.test(content) || STYLE.test(content) || LEFT_OPEN_IN_COMMENT.test(content)) this.canBeCut = false;
+  }
+
+  opened(start: number, end: number, isWhole: boolean, isDrawn: ReturnType<Drawing['drawsAt']>): void {
+    this.reach(start, end);
+    const name = nameOf(nameAt(this.html, start));
+    const tag = this.html.slice(start, end);
+    // What is left in front of a tag that is cut out begins another one with what follows.
+    if (cutsInto(tag) || CHANGED_TAG.test(tag) || (this.html[start - 2] === '<' && CUT_OUT.test(tag))) this.canBeCut = false;
+    const isText = TEXT_TO_PARSER.has(name) || TEXT_TO_BROWSER.has(name);
+    if (name === 'plaintext' || (isText && this.isInOption) || (name === 'template' && isDrawn !== 'no')) this.areMisread = true;
+    if (name === 'option') this.isInOption = true;
+    if (TEXT_TO_PARSER.has(name)) {
+      if (isWhole || HAS_STYLE.test(tag)) this.areMisread = true;
+      else this.text = { name, start: end, isDrawn };
+    } else if (TEXT_TO_BROWSER.has(name) && this.hiddenUntil === -1) this.hiddenUntil = this.next(`</${name}(?=[ \\t\\n\\f\\r/>])`, end);
+  }
+
+  closed(start: number): void {
+    // Where a browser found the end it waited for, the parser has to find it too.
+    if (start - 2 === this.hiddenUntil) this.hiddenUntil = -1;
+    const at = this.html.indexOf('>', start);
+    const end = at === -1 ? this.html.length : at + 1;
+    this.reach(start, end);
+    ENDS_AT_ONCE.lastIndex = start;
+    // To the parser `</ a>` is an end tag, and two characters that nobody can see are a `<` and a `/`.
+    const tag = this.html.slice(start, end);
+    if (!this.html.startsWith('</', start - 2) || !ENDS_AT_ONCE.test(this.html) || ENDS_WITH_SLASH.test(tag)) this.areMisread = true;
+    // The list view shows the end of a script that never began.
+    if (cutsInto(tag) || (this.text?.name !== 'script' && /^script\b/i.test(tag))) this.canBeCut = false;
+    if (/^(?:option|select)\b/i.test(tag)) this.isInOption = false;
+    this.endText(start - 2);
+  }
+
+  /** The end of the page. */
+  finish(): void {
+    if (CHANGED_IN_TEXT.test(this.html.slice(this.last + 1))) this.canBeCut = false;
+    // Of a script without an end the list view cuts out the tag alone, and shows what follows it.
+    if (this.text?.name === 'script' || this.hiddenUntil !== -1) this.areMisread = true;
+    this.endText(this.html.length);
+  }
+
+  private endText(end: number): void {
+    if (!this.text) return;
+    const { name, start, isDrawn } = this.text;
+    this.text = undefined;
+    // Out of a style sheet the list view cuts rules: what is around one can be the end of the sheet.
+    if (name === 'style' && this.html.slice(start, end).includes('</')) this.canBeCut = false;
+    if (isDrawn === 'no') return;
+    // The title of a drawing holds HTML, in which a section is a comment.
+    if (this.hasTags(start, end, ']]>') || ((isDrawn === 'maybe' || name === 'title') && this.hasTags(start, end, '>'))) this.areMisread = true;
+  }
+
+  /** Whether a browser that reads tags there finds one from `start` to `end`, if a CDATA section goes up to `sectionEnd`. */
+  private hasTags(start: number, end: number, sectionEnd: string): boolean {
+    for (let at = this.html.indexOf('<', start); at !== -1 && at < end; at = this.html.indexOf('<', at)) {
+      if (!this.html.startsWith(CDATA, at)) return true;
+      at = this.next(sectionEnd, at);
+      // Nothing is shown behind a section without an end.
+      if (at === -1) return false;
+      if (at >= end) return true;
+    }
+    return false;
+  }
+
+  /** The next piece, which must not lie across the end that a browser waits for. */
+  private reach(start: number, end: number): void {
+    if (this.hiddenUntil !== -1 && (start > this.hiddenUntil || end > this.hiddenUntil + 1)) this.areMisread = true;
+    this.last = Math.max(this.last, end);
+  }
+
+  /** Where `what` is next from `from` on, or -1. Each part of the page is searched once. */
+  private next(what: string, from: number): number {
+    let at = this.nexts.get(what) ?? 0;
+    if (at !== -1 && at < from) {
+      const search = new RegExp(what, 'gi');
+      search.lastIndex = from;
+      at = search.exec(this.html)?.index ?? -1;
+      this.nexts.set(what, at);
+    }
+    return at;
+  }
+}
+
 /** Text as HTML. Only what would be markup is escaped; at worst the text becomes three times as long. */
 const asText = (text: string): string =>
   text.replace(/&(?=[a-z#])|<(?=[a-z/!?])/gi, (found) => (found === '&' ? '&amp;' : '&lt;'));
@@ -307,15 +462,27 @@ const withoutPictures = (html: string): string =>
  * does with a declaration.
  */
 export function browserReadings(html: string): string[] {
-  if (!MARKS.test(html)) return [html];
+  if (!html.includes('<')) return [html];
   const page = read(html, 0);
-  if (page.ways === 1) return [page.html];
+  if (page.ways === 1 && !page.isMisread) return [withoutFalseHead(page.html)];
   // As much again as is read of a mail for its text, so that one of any size needs no more memory than others do, and
   // all readings in that where only pictures make it large.
-  const start = html.length * page.ways > MAX_HTML_PARSE_BYTES ? withoutPictures(html).slice(0, MAX_HTML_PARSE_BYTES) : html;
+  const count = page.ways + (page.isMisread ? 1 : 0);
+  const start = html.length * count > MAX_HTML_PARSE_BYTES ? withoutPictures(html).slice(0, MAX_HTML_PARSE_BYTES) : html;
   return PLACES.slice(0, page.ways)
-    .map((_place, way) => (way === 0 ? page.html : read(start, way).html))
+    .map((_place, way) => withoutFalseHead(way === 0 ? page.html : read(start, way).html))
+    .concat(page.isMisread ? flatReading(start) : [])
     .map((reading) => `<${READING}>${reading.replace(READING_TAG, '<?')}${endOf(reading)}</${READING}>`);
+}
+
+/**
+ * Whether scripts, frames, links and empty lines can be cut out of the text of a mail, and what a browser shows of the
+ * rest is what the app reads. If not, a browser has to take the mail apart first: `withPlainTags` in the desktop app.
+ */
+export function canBeCutAsText(html: string): boolean {
+  if (!html.includes('<')) return true;
+  const { isMisread, canBeCut } = read(html, 0);
+  return canBeCut && !isMisread;
 }
 
 /** {@link browserReadings} in one, for whoever looks for something: to find a word twice does no harm. */
@@ -330,9 +497,10 @@ export const asBrowserReads = (html: string): string => browserReadings(html).jo
  * to the tokenizer as it needs it: if that finishes a comment or a declaration, the
  * mark was one, or ended one. Linear.
  */
-function read(html: string, way: number): { html: string; ways: number } {
+function read(html: string, way: number): { html: string; ways: number; isMisread: boolean; canBeCut: boolean } {
   let ways = 1;
   const drawing = new Drawing(html);
+  const tags = new Tags(html);
   const written: string[] = [];
   let from = 0;
   /** How much the tokenizer was given, and by how much that is more than the source up to there. */
@@ -346,20 +514,33 @@ function read(html: string, way: number): { html: string; ways: number } {
 
   const finish = (start: number, end: number): void => {
     finished = start;
-    if (start <= markAt) drawing.other(start - ahead, end - ahead);
+    if (start > markAt) return;
+    drawing.other(start - ahead, end - ahead);
+    tags.other(start - ahead, end - ahead);
+  };
+  const opened = (end: number, isWhole: boolean): void => {
+    tags.opened(tag, end, isWhole, drawing.drawsAt(tag));
+    drawing.opened(tag, end, isWhole);
   };
   const tokenizer = tokenizerFor({
     oncomment: (start, end) => {
       finished = start;
       drawing.comment(start - ahead, end - ahead);
+      tags.comment(start - ahead, end - ahead);
     },
     ondeclaration: finish,
     onprocessinginstruction: finish,
-    ontext: (start, end) => drawing.text(start - ahead, end - ahead),
+    ontext: (start, end) => {
+      drawing.text(start - ahead, end - ahead);
+      tags.words(start - ahead, end - ahead);
+    },
     onopentagname: (start) => { tag = start - ahead; },
-    onopentagend: (end) => drawing.opened(tag, end - ahead + 1, false),
-    onselfclosingtag: (end) => drawing.opened(tag, end - ahead + 1, true),
-    onclosetag: (start) => drawing.closed(start - ahead),
+    onopentagend: (end) => opened(end - ahead + 1, false),
+    onselfclosingtag: (end) => opened(end - ahead + 1, true),
+    onclosetag: (start) => {
+      tags.closed(start - ahead);
+      drawing.closed(start - ahead);
+    },
   });
   const give = (piece: string): void => {
     finished = -1;
@@ -389,6 +570,7 @@ function read(html: string, way: number): { html: string; ways: number } {
     let places: readonly Place[] = ['page'];
     if (isMarkup && mark.startsWith(CDATA)) {
       drawing.mark(from + CDATA.length, end);
+      tags.other(from + CDATA.length, end - 1);
       places = drawing.placesAt(from);
       ways = Math.max(ways, places.length);
     }
@@ -398,6 +580,7 @@ function read(html: string, way: number): { html: string; ways: number } {
     else if (place !== 'page') {
       const close = html.indexOf(']]>', from);
       const section = html.slice(from + CDATA.length, close === -1 ? undefined : close);
+      tags.other(from + CDATA.length, from + CDATA.length + section.length);
       const words = places.length === 1 ? asText(section) : asTextAndPage(section);
       keep(close === -1 ? html.length : close + 3, place === 'drawn' ? NOTHING + words + NOTHING : NOTHING);
     } else if (mark === '--!>') {
@@ -408,6 +591,69 @@ function read(html: string, way: number): { html: string; ways: number } {
     ahead = given - from;
     marks.lastIndex = from;
   }
+  give(html.slice(from));
+  tokenizer.end();
+  tags.finish();
   keep(html.length);
-  return { html: written.join(''), ways };
+  return { html: written.join(''), ways, isMisread: tags.areMisread, canBeCut: tags.canBeCut };
+}
+
+/** Elements of a head whose content is none of its words. */
+const UNREAD_IN_HEAD: ReadonlySet<string> = new Set(['title', 'style', 'script']);
+
+/** A setting that Office leaves there (`<o:PixelsPerInch>96</o:PixelsPerInch>`): one word, in an element of its own. */
+const isSetting = (name: string, words: string): boolean => name.includes(':') && !/\S\s+\S/.test(words);
+
+/**
+ * `html` without the tags of a head that has words in it, and of a `<noscript>`. A browser ends the head at the first
+ * word, and the reader runs no scripts: both are shown, and left out by whoever reads the text of a page.
+ */
+function withoutFalseHead(html: string): string {
+  if (!/<(?:head|noscript)[\s/>]/i.test(html)) return html;
+  const heads: Array<[from: number, to: number]> = [];
+  const others: Array<[from: number, to: number]> = [];
+  let open = 0;
+  let isUnread = false;
+  let hasWords = false;
+  let tag = 0;
+  let last = '';
+  const cut = (name: string, from: number, end: number): void => {
+    if (name === 'head') heads.push([from, end]);
+    else if (name === 'noscript') others.push([from, end]);
+  };
+  const opened = (end: number): void => {
+    const name = nameOf(nameAt(html, tag));
+    if (name === 'head') open += 1;
+    else if (name === 'body') open = 0;
+    isUnread ||= UNREAD_IN_HEAD.has(name);
+    last = name;
+    cut(name, tag - 1, end + 1);
+  };
+  const tokenizer = tokenizerFor({
+    onopentagname: (start) => { tag = start; },
+    onopentagend: opened,
+    onselfclosingtag: opened,
+    onclosetag: (start) => {
+      const name = nameOf(nameAt(html, start));
+      const end = html.indexOf('>', start);
+      if (name === 'head' && open > 0) open -= 1;
+      if (UNREAD_IN_HEAD.has(name)) isUnread = false;
+      cut(name, html.lastIndexOf('<', start), end === -1 ? html.length : end + 1);
+    },
+    ontext: (start, end) => {
+      if (hasWords || open === 0 || isUnread) return;
+      const words = html.slice(start, end);
+      hasWords = /\S/.test(words) && !isSetting(last, words);
+    },
+  });
+  tokenizer.write(html);
+  tokenizer.end();
+  const cuts = hasWords ? [...heads, ...others].sort(([one], [other]) => one - other) : others;
+  const kept: string[] = [];
+  let from = 0;
+  for (const [start, end] of cuts) {
+    kept.push(html.slice(from, start));
+    from = end;
+  }
+  return [...kept, html.slice(from)].join(NOTHING);
 }

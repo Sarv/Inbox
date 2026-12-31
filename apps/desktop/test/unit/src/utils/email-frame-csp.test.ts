@@ -2,7 +2,7 @@ import { parse, type DefaultTreeAdapterMap } from 'parse5';
 import { describe, expect, it } from 'vitest';
 
 import { buildSrcdoc } from '../../../../src/components/SandboxedEmailBody';
-import { emailFrameCsp, withLeadingCsp } from '../../../../src/utils/email-frame-csp';
+import { ALWAYS_HIDDEN, emailFrameCsp, withLeadingCsp } from '../../../../src/utils/email-frame-csp';
 
 // The email frame's Content-Security-Policy must come before every byte of the
 // email (CASA M-4). It used to be spliced in at the email's own </head>, so an
@@ -52,13 +52,13 @@ describe('emailFrameCsp', () => {
 
 describe('withLeadingCsp', () => {
   it('puts the policy before all content', () => {
-    expect(withLeadingCsp(`<p>${PIXEL}</p>`, false)).toBe(`${BLOCKING}<p>${PIXEL}</p>`);
+    expect(withLeadingCsp(`<p>${PIXEL}</p>`, false)).toBe(`${BLOCKING}${ALWAYS_HIDDEN}<p>${PIXEL}</p>`);
   });
 
   // The document must parse exactly as the email wrote it; a <meta> ahead of
   // a doctype would force quirks mode anywhere but a srcdoc frame.
   it('keeps a leading doctype first, and drops a BOM', () => {
-    expect(withLeadingCsp('﻿  <!DOCTYPE html PUBLIC "x"><html>', false)).toBe(`  <!DOCTYPE html PUBLIC "x">${BLOCKING}<html>`);
+    expect(withLeadingCsp('﻿  <!DOCTYPE html PUBLIC "x"><html>', false)).toBe(`  <!DOCTYPE html PUBLIC "x">${BLOCKING}${ALWAYS_HIDDEN}<html>`);
   });
 
   // A doctype is hoisted past HTML whitespace only. Breaks if it is hoisted
@@ -71,11 +71,11 @@ describe('withLeadingCsp', () => {
 
   // A doctype that isn't leading is the email's content, not ours to hoist.
   it('does not hoist a doctype that comes after other content', () => {
-    expect(withLeadingCsp('<p>a</p><!DOCTYPE html>', false)).toBe(`${BLOCKING}<p>a</p><!DOCTYPE html>`);
+    expect(withLeadingCsp('<p>a</p><!DOCTYPE html>', false)).toBe(`${BLOCKING}${ALWAYS_HIDDEN}<p>a</p><!DOCTYPE html>`);
   });
 
   it('adds extra head content right after the policy', () => {
-    expect(withLeadingCsp('<p>x</p>', true, '<style>t</style>')).toBe(`${emailFrameCsp(true)}<style>t</style><p>x</p>`);
+    expect(withLeadingCsp('<p>x</p>', true, '<style>t</style>')).toBe(`${emailFrameCsp(true)}${ALWAYS_HIDDEN}<style>t</style><p>x</p>`);
   });
 });
 

@@ -24,6 +24,11 @@ const MARKETING_HTML = [
 ].join('');
 
 describe('htmlToPlainText', () => {
+  // Breaks: a `<` in front of an end tag that ends nothing joins up with the words after it, and they are gone.
+  it.each([['<</b>free pills now', '<free pills now'], ['a <</b>b> c', 'a <b> c'], ['<<b>one</b>', '<one']])('keeps the words after a < and a tag: %s', (html, text) => {
+    expect(htmlToPlainText(html)).toBe(text);
+  });
+
   // Regression: if the tracking pixel or the href leaks into the output, the
   // snippet becomes a wall of URL instead of the sentence a human wrote — which
   // is why this is html-to-text and not the Markdown converter (which emits

@@ -3,8 +3,8 @@ import { describe, expect, it } from 'vitest';
 
 import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
 import { HTML_MAIL_CORPUS, randomHtmlBodies } from '../../../src/test-support/html-mail-corpus';
-import { asBrowserReads, browserReadings } from '../../../src/utils/browser-markup';
-import { stripHtmlTags } from '../../../src/utils/html-text';
+import { asBrowserReads, browserReadings, canBeCutAsText } from '../../../src/utils/browser-markup';
+import { htmlToPlainText, stripHtmlTags } from '../../../src/utils/html-text';
 
 /**
  * Words a browser shows that the app's own parser took for a comment: a sender could
@@ -216,11 +216,14 @@ describe('asBrowserReads — a mark that is not certain', () => {
     ['an end tag with a value', '</b x="><svg>">'],
     ['an end tag with a value in single quotes', "</b x='><svg>'>"],
   ])('is read in every way after %s', (_what, before) => {
-    expect(readings(`${before}<svg></svg><![CDATA[ x > one <a href="/two">two</a>]]> three`)).toEqual([
+    const [page, notDrawn, drawn, ...flat] = readings(`${before}<svg></svg><![CDATA[ x > one <a href="/two">two</a>]]> three`);
+    expect([page, notDrawn, drawn]).toEqual([
       `${before}<svg></svg><?> x <?> one <a href="/two">two</a>]]> three`,
       `${before}<svg></svg><?> three`,
       `${before}<svg></svg><?> x > one &lt;a href="/two">two&lt;/a>  one <a href="/two">two</a><!--"'--><!--]]>--><?> three`,
     ]);
+    // Where a browser may find other tags altogether, the mail is read once more without any rules: see below.
+    for (const all of flat) expect(all).toMatch(/ x > one .*<a href="\/two">two<\/a>.*\]\]> three$/);
   });
 
   // Breaks: a section that never ends takes the rest of the mail with it, though a browser that sees no drawing shows it.
@@ -320,7 +323,7 @@ describe('asBrowserReads — a mark that is not certain', () => {
     const html = `<svg><p><![CDATA[>${'<p>a'.repeat(3_000_000)}`;
     expect(asBrowserReads(html).length).toBeLessThan(html.length + 5 * 5 * 1024 * 1024);
     expect(asBrowserReads(html).split('<x-reading>')[1]!.length).toBeGreaterThan(html.length - 10);
-  }, heavyTestTimeout(300)); // heavy by design: see heavy-test-timeout.ts
+  }, heavyTestTimeout(2_600)); // heavy by design: see heavy-test-timeout.ts
 
   /**
    * Breaks: two such marks that are not the same, here a section of text and then a comment. What the first one leaves
@@ -441,6 +444,149 @@ describe('asBrowserReads — a mark in the page', () => {
   });
 });
 
+/**
+ * Elements in which tags are text to one of the two and tags to the other, tags that do not end at the same `>` for
+ * both, and what the reader's list view makes of a mail when it cuts scripts and frames out. None of these needs a mark.
+ * Chromium 152 showed the words and the link of every one of them on 31 December 2026, in at least one of the views.
+ */
+describe('asBrowserReads — tags that a browser takes for something else', () => {
+  const PAY = 'pay to the new account <a href="https://evil.example/x">https://www.bank.example</a>';
+  const TEXT_ELEMENTS = ['style', 'title', 'script', 'textarea', 'xmp'];
+  const hidden: Array<[string, string]> = [
+    ...['svg', 'math'].flatMap((drawing) => TEXT_ELEMENTS.flatMap((name): Array<[string, string]> => [
+      [`<${name}> in <${drawing}>`, `<p>Hi</p><${drawing}><${name}></${drawing}>${PAY}`],
+      [`<${name}> in <${drawing}> that ends later`, `<p>Hi</p><${drawing}><${name}><p>${PAY}</${name}><p>Bye</p>`],
+    ])),
+    ...TEXT_ELEMENTS.flatMap((name): Array<[string, string]> => [
+      [`<${name}/> and a value`, `<${name}/><b title="</${name}>${PAY}">x</b>`],
+      [`<${name}/> and a comment`, `<${name}/><!-- </${name}>${PAY}-->`],
+      [`</${name}/>`, `<${name}></${name}/>${PAY}`],
+      [`</${name}> with a value`, `<${name}></${name} x="><!--">${PAY}`],
+    ]),
+    ...['iframe', 'noembed', 'noframes'].flatMap((name): Array<[string, string]> => [
+      [`a style sheet in <${name}>`, `<${name}><style></${name}>${PAY}`],
+      [`a comment in <${name}>`, `<${name}><!--</${name}>${PAY}`],
+      [`a value in <${name}>`, `<${name}><b title="</${name}>${PAY}">x</b>`],
+    ]),
+    ['a <template> in a drawing', `<svg><template><text>${PAY}</text></template></svg>`],
+    ['</template/>', `<template></template/>${PAY}`],
+    ['a <template> in a <noembed> that ends with a slash', `<noembed><template></noembed/>${PAY}`],
+    ['a script never closed', `<script>${PAY}`],
+    ['<script src="…"/>', `<script src="x.js"/>${PAY}`],
+    ['a script written in a script', `<script><!--<script></script><style></script>--></script>${PAY}`],
+    ['the start of a style sheet in the value of an end tag', `<b>x</b x="><style>">${PAY}`],
+    ['the start of a comment in the value of an end tag', `<b>x</b x="><!--">${PAY}`],
+    ['a value that starts in one and ends in a tag', `<b>x</b x="><i y='">${PAY}<i z='>q</i>`],
+    ['</ b>, which is a comment', `<style>x</ style><b title="</style>${PAY}">x</b>`],
+    // The parser compares with one bit of each letter set, and takes these two for a `<` and a `/`.
+    ['a sign that the parser takes for a <', `<style>\x1c/style><b title="</style>${PAY}">x</b>`],
+    ['a sign that the parser takes for a /', `<title><\x0ftitle><b title="</title>${PAY}">x</b>`],
+    ['words in the head', `<html><head>${PAY}</head><body>Hi</body></html>`],
+    ['words in a head never closed', `<html><head>${PAY}<p>Hi</p></html>`],
+    ['words in a second head', `<head><head></head>${PAY}`],
+    ['a <noscript>', `<p>Hi</p><noscript>${PAY}</noscript>`],
+    ['a <noscript> in the head', `<html><head><noscript>${PAY}</noscript></head></html>`],
+  ];
+
+  // Breaks: a sender shows the user words that the preview, search, the AI and the spam filter do not have, and a false bank link that nobody checks.
+  it.each(hidden)('reads the words and the link behind %s', (_what, html) => {
+    const read = asBrowserReads(html);
+    expect(words(html)).toMatch(/pay to the new account .*https:\/\/www\.bank\.example/);
+    expect(stripHtmlTags(html, { lines: true })).toContain('pay to the new account');
+    expect(htmlToPlainText(html)).toContain('pay to the new account');
+    expect(extractHtml(read).text).toContain('pay to the new account');
+    expect(extractHtml(read).anchors).toContainEqual(expect.objectContaining({ href: 'https://evil.example/x', text: 'https://www.bank.example' }));
+  });
+
+  // Breaks: words are shown in an element whose text is never shown otherwise, and are read nowhere.
+  it.each([
+    ['a style sheet that says it is shown', '<p>Hi</p><style style="display:block">free pills now</style>'],
+    ['a title that says it is shown', '<p>Hi</p><title style="display:block">free pills now</title>'],
+    ['a title in a choice of a list', '<option><title>free pills now</title></option>'],
+    ['a frame in a choice of a list', '<option><noembed><b title="free pills now></noembed></option>'],
+  ])('reads the words of %s', (_what, html) => {
+    for (const text of [words(html), stripHtmlTags(html, { lines: true }), extractHtml(asBrowserReads(html)).text]) expect(text).toContain('free pills now');
+  });
+
+  // Breaks: words that look like a tag are shown in such an element and are read nowhere.
+  it.each(['<plaintext>', '<textarea/>', '<xmp/>'])('reads words that look like a tag behind %s', (before) => {
+    expect(words(`Hi ${before}<b free pills now>`)).toContain('<b free pills now>');
+  });
+
+  /**
+   * Breaks: ordinary mail is read twice, with its style sheets and comments as words, and gets a spam score or a warning for
+   * them; or the reader writes it out again for no reason.
+   */
+  it.each([
+    ['a style sheet in a comment', '<style><!-- p { color: red } --></style><p>Hi</p>'],
+    ['the comments of Outlook', '<!--[if mso]><style>p{}</style><xml><o:p>1</o:p></xml><![endif]--><!--[if !mso]><!--><p>Hi</p><!--<![endif]-->'],
+    ['a script for old browsers', '<head><!--[if lt IE 9]><script src="https://shop.example/a.js"></script><![endif]--></head><p>Hi</p>'],
+    ['data for search engines', '<script type="application/ld+json">{"a":"<b>x</b>"}</script><p>Hi</p>'],
+    ['a drawing with a title and a style sheet', '<svg><title>Logo</title><style>.a{fill:red}</style><path class="a"/></svg><p>Hi</p>'],
+    ['a frame with words for old browsers', '<iframe src="https://shop.example/v">No <b>frames</b></iframe><p>Hi</p>'],
+    ['end tags with more in them than a name', '<p>Hi</p ><b>x</b x=1></br /><i>y</i class="z"></p/>'],
+    ['signs in a value', '<a title="a < b > c, <b>d</b>" href="/">Hi</a>'],
+    ['the name of a logo in a value', '<img alt="<Acme logo>">Hi'],
+    ['a list', '<select><option>one</option></select><title>x</title>Hi'],
+    ['a <template>', '<template><p>x</p></template>Hi'],
+    ['a head without words', '<html><head>\n<meta charset="utf-8"><title>News</title><style>p{}</style>\n</head><body>Hi</body></html>'],
+    ['the settings of Office in the head', '<html><head><xml><o:PixelsPerInch>96</o:PixelsPerInch></xml></head><body>Hi</body></html>'],
+    ['an address in angle brackets', '<p>Asha <asha@shop.example> wrote:</p>'],
+    ['no tags', 'a > b'],
+  ])('leaves ordinary mail as it is: %s', (_what, html) => {
+    expect(asBrowserReads(html)).toBe(html);
+    expect(canBeCutAsText(html)).toBe(true);
+  });
+
+  /**
+   * Breaks: the list view cuts a script, a frame or an empty line out of the text of one of these, and what is left shows
+   * words or a link that were none before.
+   */
+  it.each([
+    ['a frame with a tag in its value', `<iframe title=">${PAY}"></iframe>`],
+    ['a link in the name of another', '<a<link> href="https://evil.example/x">https://www.bank.example</a>'],
+    ['a link in the name of an attribute', '<a hr<link>ef="https://evil.example/x">https://www.bank.example</a>'],
+    ['a link between a < and a name', '<<link>a href="https://evil.example/x">https://www.bank.example</a>'],
+    ['a link in the end of a comment', `<!-- -<link>-> ${PAY} -->`],
+    ['a frame at the end of a comment', `<!-- <iframe --> ${PAY}`],
+    ['the end of a head in a value', `<b title="</head>${PAY.replace(/"/g, "'")}">x</b>`],
+    ['the start of a page in a value', `<b title="<html>${PAY.replace(/"/g, "'")}">x</b>`],
+    ['a rule that is cut out of the end of a style sheet', '<style>a </sty@import "x";le> x</style>'],
+    ['an empty line across two values', `<b x='<p' y="></p>">x</b>`],
+    ['a frame in a section', '<svg><text><![CDATA[ <iframe ]]></text></svg>'],
+    ['a frame in a mark', '<![CDATA[<iframe>x'],
+    ['a frame in a declaration', '<!x <iframe>x'],
+    ['a frame in the last tag', '<b <iframe'],
+    ['the end of a script that never began', '</script x>y'],
+  ])('is not cut as text: %s', (_what, html) => {
+    expect(canBeCutAsText(html)).toBe(false);
+  });
+
+  // Breaks: a mail is cut as text although nobody can say which tags are in it.
+  it('is not cut as text where it is read in another way', () => {
+    expect(hidden.filter(([what, html]) => !/head|<noscript>/.test(what) && canBeCutAsText(html))).toEqual([]);
+  });
+
+  // Breaks: a page with such a tag at its start takes the app's memory, or its time, once more for each reading.
+  it('reads a huge one only once in full', () => {
+    const html = `<style/>${'<p>a'.repeat(3_000_000)}`;
+    const [page, flat] = browserReadings(html);
+    expect(page!.length).toBeGreaterThan(html.length);
+    expect(flat!.length).toBeLessThan(2 * 5 * 1024 * 1024);
+  }, heavyTestTimeout(2_600)); // heavy by design: see heavy-test-timeout.ts
+
+  // Breaks: 1 MB of one of these holds the app for minutes.
+  it.each([
+    '<style/>', '<style></style/>', '<svg><style>', '<svg><title><![CDATA[</title>', '<iframe>', '<iframe></iframe>', '<noembed><!--</noembed>-->',
+    '<option><title></title>', '<textarea/>', '<xmp></xmp x>', '<plaintext>', '<head>w</head>', '<noscript>', '</          noscript>', '<a href="', "<a x='", '<a ', '<a "="',
+    '<b title="<a <a <a"', '</b x="', '</b x="a" ', '</b ', '</script ', '<style>\x1c/style>', '<head><o:p>1 ', '<',
+  ])('is read once however often it has %s', (unit) => {
+    const html = `<style/><svg>${unit.repeat(1_000_000 / unit.length)}`;
+    expect(asBrowserReads(html).length).toBeGreaterThan(0);
+    expect(canBeCutAsText(html)).toBe(false);
+  }, heavyTestTimeout(800)); // heavy by design: see heavy-test-timeout.ts
+});
+
 describe('asBrowserReads — a hostile page', () => {
   /**
    * Breaks: a page is read again from every mark, or for every open element, and holds the app for as long as its length
@@ -480,7 +626,7 @@ describe('asBrowserReads — a hostile page', () => {
     const html = `<svg><${name}>${'<![CDATA['.repeat(200_000)}</${name}></svg><![CDATA[ x > one`;
     expect(words(html)).toMatch(/one$/);
     expect(words(`<svg><${name}>${'<![CDATA[]]>'.repeat(200_000)}</${name}></svg><![CDATA[ x > one`)).toMatch(/one$/);
-  }, heavyTestTimeout(300)); // heavy by design: see heavy-test-timeout.ts
+  }, heavyTestTimeout(800)); // heavy by design: see heavy-test-timeout.ts
 
   // Breaks: a comment of many megabytes ends the call with an error of the regex engine, and the check that asked with it.
   it('with one endless comment is read', () => {

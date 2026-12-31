@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a warning. The app now reads such an email the way it is shown. Email
   that is on your computer already keeps its old preview and search text; the
   link warning is right for it at once.
+- **Words in unusual parts of an email's HTML are no longer hidden from the
+  app.** There were more ways to write an email so that you saw words, or a link
+  to a false bank page, and the app did not: inside a drawing, after a title or
+  a style sheet that ends in an odd way, or in a link written into another tag.
+  The preview, search, the AI, the spam filter and the link warning now get
+  those words and links too. When the app cannot be sure what is shown, it reads
+  too much rather than too little.
 - **Links and pictures in an email stay as the sender wrote them.** A link whose
   address had `target=` or `rel=` in it opened the wrong page. A picture with a
   `>` in its description was missing, with a piece of code in its place. And a

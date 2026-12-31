@@ -23,6 +23,13 @@ export function emailFrameCsp(allowRemoteImages: boolean): string {
 }
 
 /**
+ * What a page never shows stays hidden, whatever the email's own style sheets say of it
+ * (`style{display:block}` shows the text of the next one, which is in none of the words the app reads).
+ * An important rule in the first layer of a document has the last word over all others.
+ */
+export const ALWAYS_HIDDEN = '<style>@layer sarv-hidden{head,title,style,script,template{display:none!important}}</style>';
+
+/**
  * `html` with the email CSP (and optional `extraHead`, e.g. a theme <style>)
  * placed before any of its content.
  *
@@ -41,5 +48,5 @@ export function emailFrameCsp(allowRemoteImages: boolean): string {
 export function withLeadingCsp(html: string, allowRemoteImages: boolean, extraHead = ''): string {
   const body = html.startsWith('﻿') ? html.slice(1) : html;
   const doctype = /^[\t\n\f\r ]*<!doctype[^>]*>/i.exec(body)?.[0] ?? '';
-  return `${doctype}${emailFrameCsp(allowRemoteImages)}${extraHead}${body.slice(doctype.length)}`;
+  return `${doctype}${emailFrameCsp(allowRemoteImages)}${ALWAYS_HIDDEN}${extraHead}${body.slice(doctype.length)}`;
 }
