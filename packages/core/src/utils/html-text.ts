@@ -18,10 +18,10 @@
 import { BoundedParser, normalizeHtmlStructure } from '@sarv-in/mailguard/html';
 import { compile, type DomNode, type FormatCallback, type FormatOptions, type HtmlToTextOptions, type SelectorDefinition } from 'html-to-text';
 
-import { asBrowserReads, browserReadings, sectionsAsWords } from './browser-markup';
+import { asBrowserReads, browserReadings, canBeCutAsText, sectionsAsWords, withSignsApart } from './browser-markup';
 import { MAX_HTML_PARSE_BYTES } from './mail-parse';
 
-export { asBrowserReads, browserReadings };
+export { asBrowserReads, browserReadings, canBeCutAsText };
 
 export interface HtmlToPlainTextOptions {
   /**
@@ -134,19 +134,21 @@ function withoutInnerPageFrames(html: string): string {
     const at = html.indexOf('>', parser.endIndex);
     return at === -1 ? html.length : at + 1;
   };
+  // Behind an end tag with a blank in it (`</p >`), the parser reports the `>` of that one.
+  const startOfTag = (): number => Math.max(parser.startIndex, html.indexOf('<', parser.startIndex));
   const parser: BoundedParser = new BoundedParser({
     onopentag(name) {
       if (name === 'body') open.page += 1;
       else if (NON_TEXT_ELEMENTS_FOR_LINES.has(name)) open.unread += 1;
-      if (name === 'title') titleAt = parser.startIndex;
-      else if (PAGE_ELEMENTS.has(name)) cuts.push([parser.startIndex, parser.endIndex + 1]);
+      if (name === 'title') titleAt = startOfTag();
+      else if (PAGE_ELEMENTS.has(name)) cuts.push([startOfTag(), parser.endIndex + 1]);
     },
     onclosetag(name, isImplied) {
       if (name === 'body') open.page -= 1;
       else if (NON_TEXT_ELEMENTS_FOR_LINES.has(name)) open.unread -= 1;
       if (isImplied) return;
       if (name === 'title') cuts.push([titleAt, endOfTag()]);
-      else if (PAGE_ELEMENTS.has(name)) cuts.push([parser.startIndex, endOfTag()]);
+      else if (PAGE_ELEMENTS.has(name)) cuts.push([startOfTag(), endOfTag()]);
     },
     ontext(text) {
       wordsOutside ||= open.page === 0 && open.unread === 0 && READABLE.test(text);
@@ -168,7 +170,7 @@ function withoutInnerPageFrames(html: string): string {
 /**
  * The HTML to give `html-to-text` for `html`: `normalizeHtmlStructure` of it
  * (`@sarv-in/mailguard/html`), never the HTML as written, with its comments ending
- * where a browser ends them ({@link asBrowserReads}) and without the frame of a
+ * where a browser ends them ({@link browserReadings}) and without the frame of a
  * page quoted inside it ({@link withoutInnerPageFrames}).
  *
  * Normalised because the parser underneath costs the square of a body that
@@ -188,7 +190,11 @@ function withoutInnerPageFrames(html: string): string {
  */
 export function htmlForTextConversion(written: string): string {
   // A CDATA section written as text is longer than it was, and so is a mail read in several ways: room for that up to the callers' cap, or the mail's last words would go.
-  const html = noLongerThan(withoutInnerPageFrames(asBrowserReads(written)), Math.max(written.length, MAX_HTML_PARSE_BYTES));
+  const room = Math.max(written.length, MAX_HTML_PARSE_BYTES);
+  const readings = browserReadings(written);
+  // Where they do not all fit, the last one goes first: it has the words that the others can lack.
+  if (readings.length > 1 && readings.reduce((length, reading) => length + reading.length, 0) > room) readings.reverse();
+  const html = noLongerThan(withSignsApart(withoutInnerPageFrames(readings.join('\n'))), room);
   const normalized = noLongerThan(normalizeHtmlStructure(html), html.length);
   if (normalized.length * MAX_LOAD_PER_CHAR <= MAX_CONVERSION_LOAD) return normalized;
   if (conversionLoad(normalized) <= MAX_CONVERSION_LOAD) return normalized;

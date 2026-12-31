@@ -26,6 +26,7 @@ import { addToStartTags, readLink } from '../utils/email-tags';
 import { createFrameGrowth, FRAME_PAGE_CSS, messageFrameHeight, withFixedWindowHeights } from '../utils/message-frame-height';
 import { oncePerFrame, type FrameWork } from '../utils/once-per-frame';
 import { openExternalLink, opensExternally } from '../utils/open-external';
+import { withPlainTags } from '../utils/plain-tags';
 import { canRememberSenderImages, rememberSenderImagesAllowed, useRemoteImageAutoLoad, type RemoteImageMessage } from '../utils/remote-images';
 // Shared with Chat View rather than kept in a second copy here: the two
 // renderers had the same two-step fit written twice, and the measurement is the
@@ -609,8 +610,9 @@ export function buildSrcdoc(html: string, themeCss: string, normalize: boolean, 
   // normalize pass (typography/class/spacing strip) is opt-in via the
   // `normalize` prop — chat bubbles want it for visual consistency,
   // standard single-email view wants the raw rendering.
-  // Window-relative heights go first, so the strip has the last word on the text.
-  const safe = stripBlockingResources(withFixedWindowHeights(html));
+  // First of all, no cut may turn hidden text into words or links (utils/plain-tags).
+  // Window-relative heights go next, so the strip has the last word on the text.
+  const safe = stripBlockingResources(withFixedWindowHeights(withPlainTags(html)));
   // Full typography/spacing normalize is opt-in (chat bubbles). The raw view
   // still gets two spacing passes, because "render it as the sender sent it"
   // was never meant to include the sender's dead space:

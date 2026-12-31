@@ -35,7 +35,7 @@
 import { decodeHTML } from 'entities';
 import sanitizeHtml from 'sanitize-html';
 
-import { asBrowserReads, commentEnds, sectionsAsWords } from '../utils/browser-markup';
+import { asBrowserReads, sectionsAsWords, startTagsOf } from '../utils/browser-markup';
 import { errorDiagnostic } from '../utils/error-diagnostic';
 import { createLogger } from '../utils/logger';
 import { isTrackerImageSrc } from '../utils/tracker-image';
@@ -85,33 +85,22 @@ function imageMarker(attrs: string): string {
  * reply-draft context and summaries where the LLM doesn't echo an image
  * back, so a simple marker suffices.
  *
- * Exactly what `s.replace(/<img\b([^>]*)\/?>/gi, …)` did — a tag runs from
- * `<img` to the first `>` after it, its attributes being everything between
- * — found by a scan: that regex, with no `>` left, scanned to the end again
- * from every `<img`, and 50 000 of them held the call for seconds. With no
- * `>` after one `<img`, there is none after any later one either.
- *
- * An `<img` in a comment is passed over when the `>` after it is the end of the comment:
- * without that `>` the comment ran on over the words that follow.
+ * Only what the parser takes for such a tag, in one pass: an `<img` in a
+ * comment, in a value (`<a title="<img">`) or in another tag (`</p<img>`) has the
+ * end of that one behind it, and the words that follow went with it.
  */
 export function replaceImages(s: string): string {
-  const start = /<img\b/gi;
-  let comments: ReadonlySet<number> | undefined;
-  let out = '';
+  if (!/<img/i.test(s)) return s;
+  const kept: string[] = [];
   let copied = 0;
-  for (let tag = start.exec(s); tag; tag = start.exec(s)) {
-    const end = s.indexOf('>', tag.index + tag[0].length);
-    if (end === -1) break;
-    comments ??= commentEnds(s);
-    if (comments.has(end)) {
-      start.lastIndex = end + 1;
-      continue;
-    }
-    out += s.slice(copied, tag.index) + imageMarker(s.slice(tag.index + tag[0].length, end));
-    copied = end + 1;
-    start.lastIndex = copied;
+  for (const [from, to] of startTagsOf(s, 'img')) {
+    const marker = imageMarker(s.slice(from + '<img'.length, to - 1));
+    const before = s.slice(copied, from);
+    // Without the picture, a `<` in front of it would begin a tag with the words behind it.
+    kept.push(marker === '' && before.endsWith('<') ? `${before.slice(0, -1)}&lt;` : before, marker);
+    copied = to;
   }
-  return copied === 0 ? s : out + s.slice(copied);
+  return kept.join('') + s.slice(copied);
 }
 
 /**
@@ -244,9 +233,11 @@ export function cleanEmailHtmlForLLM(html: string, options: CleanEmailHtmlOption
   s = replaceImages(s);
 
   // 2. sanitize-html does the heavy lifting: it strips <style>/<script>/
-  //    <head>/<title>/<noscript> (tag AND text via nonTextTags), drops
+  //    <head>/<title> (tag AND text via nonTextTags), drops
   //    <meta>/<link> and every other non-allowed tag, removes HTML comments
   //    (incl. MSO conditionals), and keeps only href on <a>.
+  //    The reader runs no scripts and so shows what is in a <noscript>, or in
+  //    a head that is none: asBrowserReads has taken those tags away.
   //    Linear in the body: see sanitizeLinear.
   s = sanitizeLinear(s, {
     allowedTags: ALLOWED_TAGS,

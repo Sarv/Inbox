@@ -500,7 +500,13 @@ Established shared helpers (extend this list as you add more):
   HTML. In a drawing (SVG, MathML) a CDATA section is real text: it comes out where
   it is shown and is left out where it is not. Where it is not certain what a mark is,
   the mail is read once for each thing it can be, so its text can stand there up to
-  three times: when in doubt, read too much, never hide. Whoever counts (the spam
+  three times: when in doubt, read too much, never hide. Where the parser and a browser
+  do not agree on what is a tag (`<svg><style>`, `<title/>`, `</b x="><style>">`), one
+  more reading follows, without any rules (`flatReading(html)`,
+  `packages/core/src/utils/flat-reading.ts`): everything behind a `>` is words. A rule of
+  that kind must leave ordinary mail alone, or its text stands there twice: Outlook on
+  the web writes `<style type="text/css" style="display:none;">` into every mail, so a
+  `style` attribute there counts only where it can show the sheet. Whoever counts (the spam
   score, the link check) takes the readings one by one (`browserReadings`) and then the
   worst of them, or everything counts twice.
   `htmlToPlainText`, `stripHtmlTags`, `parseMail` and `cleanEmailHtmlForLLM` do it
@@ -509,6 +515,9 @@ Established shared helpers (extend this list as you add more):
   no HTML (a text/plain mail, a stored `cleanBody`) is not read this way: pass
   `isText` to `stripHtmlTags` or `cleanEmailHtmlForLLM`, or a CDATA section somebody
   only writes about takes the rest of the mail along.
+- `startTagsOf(html, name)` — `packages/core/src/utils/browser-markup.ts`. Where each
+  start tag of an element begins and ends in a mail's HTML, none in a comment, a value or
+  another tag, in one pass. Use it instead of a search for `<img`.
 - `addToStartTags(html, name, add)` / `readLink(html, from)` —
   `apps/desktop/src/utils/email-tags.ts`. The one way to add attributes to the tags of a
   mail's HTML before it is shown: without quotes and right behind the tag's name, where
@@ -2108,6 +2117,25 @@ Established shared helpers (extend this list as you add more):
   A parsed message as HTML again, in the shape it came in (doctype, `<html>`, `<body>`
   or a fragment) with its style sheets. Use it after changing a message through
   `DOMParser` instead of `body.innerHTML`, which drops the head.
+- `withPlainTags(html, isPart?)` — `apps/desktop/src/utils/plain-tags.ts`, over
+  `canBeCutAsText(html)` (`packages/core/src/utils/browser-markup.ts`, renderer:
+  `@sarvinbox/core/html-text`). Call it on a message before anything is cut out of
+  its text with a regex (`stripBlockingResources`, `stripActiveContent`): a cut in a
+  value, in a comment or between two tags (`<a<link> href=…>`) makes words and links
+  that no check has seen. A message for which that can happen is taken apart by the
+  browser first and written out again in one pass; any other comes back as it is.
+  Never take elements out of such a page, or rename them in it: beside or inside
+  100,000 others that a sender wrote, a browser needs minutes for it. Nor write a page
+  out without a limit: behind one unclosed `<b title="…">` a browser opens it once more
+  in each paragraph, and 95 KB became 560 MB. Pass `isPart` where the message is put
+  into a page of ours (print): without a doctype a browser reads tables by other rules.
+- `ALWAYS_HIDDEN` — `apps/desktop/src/utils/email-frame-csp.ts`. The style sheet
+  `withLeadingCsp` puts in front of every message: a sender's own rules cannot show
+  what a page never shows (a title, the text of a style sheet or a `<noframes>`), which
+  the app does not read as words. Two things are above it: an important rule in the
+  element's own `style`, and the style sheet of a `<template shadowrootmode>`. For those
+  the readings and `withPlainTags` see to it. `StandardDomParser` (`apps/desktop/test/helpers/standard-dom-parser.ts`)
+  is a `DOMParser` for tests that reads a page by the HTML standard.
 - `giveReaderTheKeys(reader?)` — `apps/desktop/src/utils/reader-focus.ts`. Gives the
   open mail the keys that scroll it, unless a field, a button or a dialog has them.
   Call it after anything that shows the open mail without opening it anew.

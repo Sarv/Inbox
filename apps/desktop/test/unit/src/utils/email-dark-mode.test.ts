@@ -2,6 +2,7 @@
 import { converter, parse as parseColor, wcagContrast } from 'culori';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import {
   applyEmailDarkMode,
   darkenColorToken,
@@ -12,6 +13,7 @@ import {
   darkenSurfaceColor,
   darkenTextColor,
   darkenValue,
+  serializeDocument,
   splitCommentWrapper,
   textColorOn,
   textReadsOn,
@@ -644,6 +646,14 @@ describe('applyEmailDarkMode: markup that is not well behaved', () => {
     const out = invert('<body><script>var color = "#000000";</script><p>hi</p></body>');
     expect(out).toContain('var color = "#000000"');
   });
+
+  // Breaks: a mail of 500 KB with 55,000 doctypes that nothing ends holds the window for nine seconds.
+  it('looks once for a doctype, however many have no end', () => {
+    const original = `<html><p>x</p>${'<!doctype'.repeat(100_000)}`;
+    const page = new DOMParser().parseFromString('<p>x</p>', 'text/html');
+    expect(serializeDocument(page, original).startsWith('<!DOCTYPE html>')).toBe(true);
+    expect(serializeDocument(page, '<!doctype html public "x"><html><p>x</p>').startsWith('<!doctype html public "x">')).toBe(true);
+  }, heavyTestTimeout(20)); // heavy by design: see heavy-test-timeout.ts
 
   // Regression: a document with <html> but no doctype must not gain one — the
   // frame would then render in standards mode a message that was laid out in
