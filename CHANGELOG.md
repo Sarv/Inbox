@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a warning. The app now reads such an email the way it is shown. Email
   that is on your computer already keeps its old preview and search text; the
   link warning is right for it at once.
+- **Links and pictures in an email stay as the sender wrote them.** A link whose
+  address had `target=` or `rel=` in it opened the wrong page. A picture with a
+  `>` in its description was missing, with a piece of code in its place. And a
+  link that the sender had hidden in the description of a picture could show in
+  the email, without a warning if it was a false one.
+- **A click on an email address in an email opens your mail program.** The email
+  went blank instead, and nothing opened. The same happened with a link in a
+  picture that has several of them, and with a link to another place in the same
+  email, such as "Back to top", which now goes there.
 
 ## [1.6.0] - 2026-12-25
 

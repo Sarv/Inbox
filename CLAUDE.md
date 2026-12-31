@@ -505,6 +505,20 @@ Established shared helpers (extend this list as you add more):
   no HTML (a text/plain mail, a stored `cleanBody`) is not read this way: pass
   `isText` to `stripHtmlTags` or `cleanEmailHtmlForLLM`, or a CDATA section somebody
   only writes about takes the rest of the mail along.
+- `addToStartTags(html, name, add)` / `readLink(html, from)` —
+  `apps/desktop/src/utils/email-tags.ts`. The one way to add attributes to the tags of a
+  mail's HTML before it is shown: without quotes and right behind the tag's name, where
+  they end no value and no comment that the "tag" may stand in, and come before the
+  sender's own. `readLink` reads a link's address as a browser does (a `>` in a quoted
+  value does not end the tag, `href=` in another value is none), in linear time. Never
+  write quotes into a mail's HTML with a regex: it once showed a hidden bank link that no
+  check had seen.
+- `followJump(target)` / `frameLinkToOpen(target)` —
+  `apps/desktop/src/components/SandboxedEmailBody.tsx`. What a click in a framed mail
+  does. A frame may never navigate itself: in a release the page's `frame-src` stops it
+  before main's guards are asked, and the mail is gone (a development run has no such
+  policy and does not show it). So every address, `mailto:` and image maps included, gets
+  `target=_blank`, and `#place` is scrolled to by `followJump`.
 - `parseMail(source)` — `packages/core/src/utils/parse-mail.ts`. The ONE parse of
   a message's source, `simpleParser`'s result field for field with its HTML-to-text
   conversion run on `normalizeHtmlStructure` so a hostile body costs linear time:

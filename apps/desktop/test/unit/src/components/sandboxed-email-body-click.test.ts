@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { frameLinkToOpen } from '../../../../src/components/SandboxedEmailBody';
+import { followJump, frameLinkToOpen } from '../../../../src/components/SandboxedEmailBody';
 
 /**
  * Which link clicks inside the standard view's framed body the app opens
@@ -51,8 +51,13 @@ describe('frameLinkToOpen', () => {
   );
 
   // An in-page jump scrolls the body; it is not the browser's.
-  it('leaves an in-page jump alone', () => {
-    expect(frameLinkToOpen(inBody('<a href="#section-2">Jump</a>', 'a'))).toBeNull();
+  it.each(['#section-2', ' #section-2'])('leaves an in-page jump alone: "%s"', (href) => {
+    expect(frameLinkToOpen(inBody(`<a href="${href}">Jump</a>`, 'a'))).toBeNull();
+  });
+
+  // Regression: a click on a button in an image map left the reader empty, and opened nothing.
+  it('opens a link in an image map', () => {
+    expect(frameLinkToOpen(inBody('<map name="m"><area href="https://example.test/sale"></map>', 'area'))).toBe('https://example.test/sale');
   });
 
   // Not a link at all, or an anchor with nothing to open.
@@ -60,5 +65,44 @@ describe('frameLinkToOpen', () => {
     expect(frameLinkToOpen(inBody('<p>Just text</p>', 'p'))).toBeNull();
     expect(frameLinkToOpen(inBody('<a>not a url</a>', 'a'))).toBeNull();
     expect(frameLinkToOpen(null)).toBeNull();
+  });
+});
+
+/**
+ * Regression: a link to a place in the same message ("Back to top", a list of contents) did not go there. The frame loaded
+ * the app's own page in place of the message, which left the reader empty.
+ */
+describe('followJump', () => {
+  /** What is brought into sight by a click on the link of `html`: its text, '' for nothing, or null if the click is none of this. */
+  const jump = (html: string): string | null => {
+    const link = inBody(html, 'a b, a, area');
+    const shown = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+    try {
+      if (!followJump(link)) return null;
+      return shown.mock.contexts.map((place) => ((place as Element) === document.body ? 'the top' : (place as Element).textContent)).join();
+    } finally {
+      shown.mockRestore();
+    }
+  };
+
+  it.each([
+    ['an id', '<a href="#prices">Go</a><p>no</p><p id="prices">Prices</p>', 'Prices'],
+    ['a name, as older mail has it', '<a href="#prices">Go</a><a name="prices">Prices</a>', 'Prices'],
+    ['an id that is written encoded', '<a href="#f%C3%BCr%20Sie">Go</a><p id="für Sie">Für Sie</p>', 'Für Sie'],
+    ['an id that has the code in it', '<a href="#a%20b">Go</a><p id="a%20b">Code</p>', 'Code'],
+    ['an id with a stray %', '<a href="#100%">Go</a><p id="100%">All</p>', 'All'],
+    ['the top', '<a href="#"><b>Go</b></a>', 'the top'],
+    ['the top by its name', '<a href="#top">Go</a>', 'the top'],
+    ['the top, with an empty address', '<a href="">Go</a>', 'the top'],
+    ['a place from an image map', '<map name="m"><area href="#prices"></map><p id="prices">Prices</p>', 'Prices'],
+    // The click is still over: as a navigation it would replace the message.
+    ['no place that is there', '<a href="#gone">Go</a>', ''],
+  ])('goes to %s', (_what, html, place) => {
+    expect(jump(html)).toBe(place);
+  });
+
+  it.each(['<a href="https://example.test/#prices">Go</a>', '<a href="mailto:a@acme.example">Go</a>', '<a>Go</a>'])('leaves %s alone', (html) => {
+    expect(jump(html)).toBeNull();
+    expect(followJump(null)).toBe(false);
   });
 });
