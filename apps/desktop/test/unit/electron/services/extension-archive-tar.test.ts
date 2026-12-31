@@ -17,10 +17,14 @@ import { describe, expect, it } from 'vitest';
  * those advisories' CVEs in `pnpm.auditConfig.ignoreCves` (SECURITY.md,
  * "Dependency advisories"), and that list hides them on every path, the app's
  * own included. This test is the check the ignore list took away.
+ *
+ * The advisories of 29 and 30 December 2026 ended with 8.2.1. The gate stops the
+ * two high ones by itself; tar 7 has nearly all the others too, so the report
+ * always lists them, and would look the same with an old tar in the app.
  */
 
-/** The first tar with every advisory of 1-2 December 2026 fixed. */
-const FIRST_FIXED_TAR = '8.0.2';
+/** The first tar with every advisory of December 2026 fixed. */
+const FIRST_FIXED_TAR = '8.2.1';
 
 /** The version of tar that a module at `fromFile` (relative to this test) loads. */
 function tarVersionSeenFrom(fromFile: string): string {

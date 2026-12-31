@@ -125,7 +125,7 @@ A handful cannot be fixed that way. Those are listed in
 pnpm 8 offers — and every entry must be justified here. An undocumented entry is
 a bug: the point of the gate is that nothing high-severity is silently carried.
 
-Reviewed 2026-12-22: `pnpm audit --audit-level=high` exits 0, and
+Reviewed 2026-12-30: `pnpm audit --audit-level=high` exits 0, and
 `pnpm audit --prod` finds nothing high in the packages the app ships. The ignore
 list holds 22 CVEs. One is in `plist`:
 
@@ -170,7 +170,7 @@ tar 8, a rewrite with a new API.
 
 - **The app's own tar is fixed.** The desktop app unpacks extension archives with
   tar (`extension-marketplace.ts`, and `scripts/prefetch-default-extensions.mjs`
-  when the build seeds the default extensions), and now requires tar 8.1.0.
+  when the build seeds the default extensions), and now requires tar 8.2.3.
 - **What still has tar 7 is build tooling.** `electron-builder` (through
   `app-builder-lib`, `^7.5.7` in its latest release, 26.18) and `node-gyp` 12
   require tar 7 and call its stream API, so forcing tar 8 on them would break
@@ -186,12 +186,58 @@ tar 8, a rewrite with a new API.
   would no longer catch the app going back to tar 7. A unit test takes that job:
   `apps/desktop/test/unit/electron/services/extension-archive-tar.test.ts` fails
   if the tar that the installer or the seed script loads, or the desktop
-  package's declared range, is older than 8.0.2.
+  package's declared range, is older than 8.2.1, the first with every tar
+  advisory of December 2026 fixed.
 - **Remove these entries** when `electron-builder` and `@electron/rebuild` move
   to tar 8.
   The non-blocking full report in CI shows them until then.
 
-Fixed by upgrading, all in tooling the desktop app does not ship. On
+Fixed by upgrading on 2026-12-30, in packages the app ships. None of the high
+ones could be reached in 1.6.0 and earlier:
+
+- `domutils` < 4.1.0:
+  [GHSA-42h4-gpjh-8xhf](https://github.com/advisories/GHSA-42h4-gpjh-8xhf) and
+  [GHSA-67qx-9g9r-35qr](https://github.com/advisories/GHSA-67qx-9g9r-35qr)
+  (high, excessive CPU use in `removeSubsets()` and `getFeed()`), and four
+  moderate ones about deeply nested documents in its search and text functions.
+  `htmlparser2` 10, which reads mail for `html-to-text` and
+  `@sarv-in/mailguard`, brings domutils 3 along and only hands its functions on;
+  nothing in the app or in those packages calls them. No 3.x has the fix, so an
+  override puts every copy on domutils 4, which `htmlparser2` 12 (under
+  `sanitize-html`) already used. **Drop the override** when `html-to-text` and
+  mailguard move to an `htmlparser2` that requires domutils 4 itself.
+- `tar` 8:
+  [GHSA-qxp6-2fh7-hvwj](https://github.com/advisories/GHSA-qxp6-2fh7-hvwj)
+  (high, < 8.1.5, a gzip input that breaks off partway throws outside the call
+  and ends the process) and
+  [GHSA-q6pp-gp3x-fc7h](https://github.com/advisories/GHSA-q6pp-gp3x-fc7h)
+  (high, < 8.1.4, `arrayBuffer()` of an entry returns memory around it), and
+  lower ones up to 8.2.1. The installer and the seed script unpack a complete
+  file whose SHA-256 the registry pins, never a stream, and read no entry's
+  bytes themselves. They unpack no links either, which
+  [GHSA-4fq2-59rh-c7cw](https://github.com/advisories/GHSA-4fq2-59rh-c7cw)
+  (moderate) needs. Unpacking 600 damaged archives from a file with 8.1.0 threw
+  outside the call in none; from a stream that failed, in all 600.
+- `sanitize-html` < 2.18.2:
+  [GHSA-8g6g-w2rq-xcmc](https://github.com/advisories/GHSA-8g6g-w2rq-xcmc)
+  (moderate, a `javascript:` address set through an SVG animation). The app
+  shapes mail for the AI with it, allows no SVG there, and never shows the
+  result. It is held on 2.18.x: 2.19 stops reading a message at 1,000 nested
+  elements, which would cut mail short without a word.
+- `semver`:
+  [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)
+  (moderate, a slow regular expression in range parsing), by `semver@5`,
+  `semver@6` and `semver@7` overrides. In the app only `electron-updater` uses
+  it, to compare versions, and reads no ranges with it.
+
+The same day, in tooling the app does not ship: `postcss-selector-parser` 6.1.6
+and 7.1.8 for
+[GHSA-67xj-gfww-g738](https://github.com/advisories/GHSA-67xj-gfww-g738), and
+`glob` 13.0.7 for
+[CVE-2026-118773](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4), which had
+no 13.x fix before (both moderate).
+
+Fixed by upgrading earlier, all in tooling the desktop app does not ship. On
 2026-12-22:
 [GHSA-wp8c-jm64-5g84](https://github.com/advisories/GHSA-wp8c-jm64-5g84)
 (high, `parse5` < 8.1.1, two low surrogates in a row throw), used only by the
@@ -242,15 +288,12 @@ the affected code; the dependency and its override now require 5.12.0 or later.
 Moderate, no fixed version these tools accept (below the gate, so not in
 `ignoreCves`; listed so the full report holds no surprises):
 
-- [CVE-2026-118773](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4),
-  `glob` 9.0.0 to 14.0.1 (an aborted walk can keep reading the filesystem
-  after its `AbortSignal` fires). Fixed only in 14.0.2. 13.0.6 comes from
-  `@electron/asar` and `@sentry/vite-plugin`, both desktop devDependencies used
-  while packaging. They walk the project's own build output and never cancel a
-  walk to bound untrusted input. The same 13.0.6 also has
-  [CVE-2026-137196](https://github.com/advisories/GHSA-qxr8-q827-836c)
-  (13.0.5 to 14.0.5, `ignore` patterns skip the brace-expansion limit; fixed
-  only in 14.0.6). Its patterns come from the same build configuration.
+- [CVE-2026-137196](https://github.com/advisories/GHSA-qxr8-q827-836c),
+  `glob` 13.0.5 to 14.0.5 (`ignore` patterns skip the brace-expansion limit).
+  Fixed only in 14.0.6. 13.0.7 comes from `@electron/asar` and
+  `@sentry/vite-plugin`, both desktop devDependencies used while packaging.
+  They walk the project's own build output, with patterns from the build
+  configuration.
 - [CVE-2026-118764](https://github.com/advisories/GHSA-g3hv-75wg-m249),
   `minimatch` 7.0.0 to 11.0.0 (denial of service through globparts
   amplification). Fixed only in 11.0.1. 9.0.9 comes from `@typescript-eslint`
@@ -262,10 +305,23 @@ Moderate, no fixed version these tools accept (below the gate, so not in
   [CVE-2026-140006](https://github.com/advisories/GHSA-c859-jr93-m5j4)
   (7.4.0 to 11.0.7, `minimatch.escape()` output can match more or less than the
   text; fixed only in 11.0.8). These tools escape no text from mail or the user.
-- [CVE-2026-140237](https://github.com/advisories/GHSA-p96f-8xj2-g85p),
-  `tar` 7 (a PAX size applied again to a later entry; fixed only in 8.0.0).
-  Only the build tools' tar 7.5.24 has it, for the reasons given for the high
-  tar advisories above.
+- `tar` 7, fixed only in 8.0.0 to 8.2.1. Only the build tools' tar 7.5.24 has
+  them, for the reasons given for the high tar advisories above:
+  [CVE-2026-140237](https://github.com/advisories/GHSA-p96f-8xj2-g85p) (a PAX
+  size applied again to a later entry) and, published on 29 and 30 December 2026,
+  [CVE-2026-161993](https://github.com/advisories/GHSA-fv35-hr65-fh5c),
+  [CVE-2026-162093](https://github.com/advisories/GHSA-5vw7-xqq4-x9hg) (both
+  quadratic CPU use),
+  [CVE-2026-162097](https://github.com/advisories/GHSA-8282-h5g3-523j),
+  [CVE-2026-162099](https://github.com/advisories/GHSA-844h-fxvq-x544),
+  [CVE-2026-162100](https://github.com/advisories/GHSA-p4w4-63wp-74wq),
+  [CVE-2026-162101](https://github.com/advisories/GHSA-5mp5-f8vr-fwgg) and
+  [CVE-2026-162102](https://github.com/advisories/GHSA-qm2x-gh7j-rqqf) (archives
+  that another tar reads differently). Four more of these are rated low:
+  [CVE-2026-161970](https://github.com/advisories/GHSA-q375-c72j-q2hj),
+  [CVE-2026-162021](https://github.com/advisories/GHSA-2h56-6pjq-xv8m),
+  [CVE-2026-162094](https://github.com/advisories/GHSA-9pfw-68pj-348w) and
+  [CVE-2026-162095](https://github.com/advisories/GHSA-hjrx-998g-jwmr).
 
 Forcing any of them onto its new major line would be an incompatible
 major-version override on those tools. None of these packages is in the shipped

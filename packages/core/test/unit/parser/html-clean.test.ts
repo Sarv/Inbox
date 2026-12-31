@@ -173,6 +173,15 @@ describe('cleanEmailHtmlForLLM — structure and text the LLM needs', () => {
   // literal text "&#65;", and that is what the reader sees; decoding it twice
   // hands the LLM an "A" that is not on the screen. (This test used to expect
   // "AB" — that was the double-decoding pinned as a feature.)
+  // Breaks: a sender hides words from the AI (a summary, a drafted reply, the
+  // categories) that the reader shows: everything up to `]]>` was left out, where
+  // a browser ends such a comment at the first `>`. sanitize-html before 2.18.2.
+  it('keeps the words after a CDATA mark that the reader shows', () => {
+    expect(cleanEmailHtmlForLLM('<p>Pay today <![CDATA[ x > but only if the goods arrived. ]]> Thanks</p>')).toBe(
+      '<p>Pay today but only if the goods arrived. ]]> Thanks</p>'
+    );
+  });
+
   it('decodes a double-encoded entity once, to the text the reader sees', () => {
     expect(cleanEmailHtmlForLLM('<p>&amp;#65;&amp;#x42;</p>')).toBe('<p>&#65;&#x42;</p>');
     expect(cleanEmailHtmlForLLM('<p>&amp;#1114112; &amp;#x110000;</p>')).toBe('<p>&#1114112; &#x110000;</p>');
