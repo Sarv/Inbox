@@ -85,7 +85,7 @@ function writeMailboxOf109(): void {
   mail(7, 'f-spam', '|Junk|spam|');
   run("INSERT INTO pending_operations (type, folder_path, uid, data, created_at) VALUES ('move', 'INBOX', 1, ?, 1770000000)", JSON.stringify({ destPath: 'Work/Clients' }));
   run('INSERT INTO filter_rules (id, name, actions) VALUES (?, ?, ?)', 'r-1', 'Clients', JSON.stringify([{ type: 'moveToFolder', value: 'Work/Clients' }]));
-  run(`INSERT INTO ${SHARED_SCHEMA}.contacts (id, email, name, first_seen, last_seen, phones_mined_through, phones_mined) VALUES ('c-1', 'priya@partner.test', 'Priya', ?, ?, ?, '{"+919414500123":3}')`, T0, T0, T0);
+  run(`INSERT INTO ${SHARED_SCHEMA}.contacts (id, email, name, first_seen, last_seen, updated_at, phones_mined_through, phones_mined) VALUES ('c-1', 'priya@partner.test', 'Priya', ?, ?, ?, ?, '{"+919414500123":3}')`, T0, T0, T0, T0);
   expect(versionOf(db)).toBe(FROM);
 }
 
@@ -117,8 +117,13 @@ describe('a mailbox of version 109', () => {
     // What is new starts empty: nothing of the old mail is guessed at.
     expect([...after].filter(([table]) => !before.mail.has(table))).toEqual([['departed_mail_state', []], ['trashed_spam', []]]);
     // Of the contacts only the note "their mail was read for numbers" goes, never a number.
+    // That is a write, so the table's trigger sets `updated_at` to the clock. The row was
+    // written with T0 there, so what the clock says never decides this test: these two
+    // columns may differ, and every other one must be as it was.
     const contacts = contentsOf(db, SHARED_SCHEMA);
-    contacts.set('contacts', contacts.get('contacts')!.map((row) => JSON.stringify({ ...JSON.parse(row), phones_mined_through: T0 })));
+    const updated = contacts.get('contacts')!.map((row) => JSON.parse(row) as Record<string, unknown>);
+    expect(updated).toEqual([expect.objectContaining({ phones_mined_through: null, updated_at: expect.any(Number) })]);
+    contacts.set('contacts', updated.map((row) => JSON.stringify({ ...row, phones_mined_through: T0, updated_at: T0 })));
     expect([...contacts]).toEqual([...before.contacts]);
     expect(db.pragma('integrity_check')).toEqual([{ integrity_check: 'ok' }]);
     expect(db.pragma('foreign_key_check')).toEqual([]);
