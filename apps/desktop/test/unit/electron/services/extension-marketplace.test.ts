@@ -1,4 +1,4 @@
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, existsSync, linkSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -945,6 +945,41 @@ describe('installFromRegistry', () => {
       /checksum mismatch/i
     );
     expect(h.installCalls).toEqual([]);
+  });
+
+  // Breaks: a published archive that is damaged inside, under a checksum that
+  // matches it, installs the half that could be read, takes the working copy
+  // away first, or ends the app: tar 8.0.0 to 8.1.4 could throw outside the call
+  // that unpacks (GHSA-qxp6-2fh7-hvwj). vitest fails the run on such an error.
+  it.each([
+    ['breaks off partway', (whole: Buffer) => whole.subarray(0, whole.length >> 1)],
+    ['is damaged in the middle', (whole: Buffer) => {
+      const damaged = Buffer.from(whole);
+      for (let at = whole.length >> 1; at < (whole.length >> 1) + 60; at++) damaged[at] ^= 0xff;
+      return damaged;
+    }],
+    ['is damaged in its last bytes', (whole: Buffer) => {
+      const damaged = Buffer.from(whole);
+      damaged[whole.length - 6] ^= 0xff;
+      return damaged;
+    }],
+  ])('refuses an archive that %s, and leaves the installed copy alone', async (_what, damage) => {
+    const archive = damage(archiveFor(MANIFEST, { 'dist/data.js': randomBytes(200_000).toString('hex') }));
+    h.installed = [{ id: 'otp-code', version: '0.9.0', enabled: true }];
+    h.responses.set(REGISTRY_URL, { body: registryFor(archive) });
+    h.responses.set(ASSET_URL, { body: archive });
+    const { installFromRegistry } = await loadService();
+    const leftovers = () => readdirSync(tmpdir()).filter((name) => name.startsWith('sarvinbox-ext-otp-code-')).length;
+    const before = leftovers();
+
+    await expect(installFromRegistry('otp-code', ['email:read', 'ui:notify'])).rejects.toMatchObject({
+      code: expect.stringMatching(/^Z_/),
+    });
+    // What tar reports late arrives after the call has answered.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(h.installCalls).toEqual([]);
+    expect(h.uninstalled).toEqual([]);
+    expect(leftovers()).toBe(before);
   });
 
   it('refuses a download larger than the registry declared', async () => {

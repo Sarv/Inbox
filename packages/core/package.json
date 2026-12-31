@@ -79,7 +79,7 @@
     "p-retry": "^8.0.1",
     "reflect-metadata": "^0.2.2",
     "sanitize-filename": "^1.6.4",
-    "sanitize-html": "^2.18.1",
+    "sanitize-html": "~2.18.2",
     "strtok3": "^10.8.0",
     "tldts": "^7.4.15",
     "turndown": "^7.2.4",

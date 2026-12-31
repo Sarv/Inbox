@@ -82,7 +82,7 @@
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "sanitize-filename": "^1.6.4",
-    "tar": "^8.1.0",
+    "tar": "^8.2.3",
     "tldts": "^7.4.15",
     "turndown": "^7.2.4",
     "uniqolor": "^1.1.1",
