@@ -485,22 +485,22 @@ describe('ThreadChatView — the right-click menu\'s Copy and link items', () =>
 });
 
 describe('ThreadChatView — link clicks, the path "Open link" shares', () => {
-  // The rule "Open link" and a plain link click share with the standard view
-  // (utils/open-external). Regression: the chat's lower-case check sent a
-  // sender's MAILTO: link to the browser path that mailto: never takes — the
-  // chat opens no mailto: link, in either case.
-  it.each(['MAILTO:bob@acme.example', 'mailto:bob@acme.example', '#section-2'])(
-    'opens nothing for %s',
+  // The rule "Open link" and a plain link click share with a text message
+  // (utils/open-external). Regression: the chat was given an opener that
+  // refuses mailto:, so a click on a mail address did nothing.
+  it.each(['https://example.test/plan', 'mailto:bob@acme.example', 'MAILTO:bob@acme.example'])(
+    'opens %s through the app',
     (url) => {
       mount(<ThreadChatView ctx={context([OPENER, ANSWER])} />);
       act(() => view$.onOpenLink!(url));
-      expect(openExternal).not.toHaveBeenCalled();
+      expect(openExternal.mock.calls).toEqual([[url]]);
     },
   );
 
-  it('opens a web link through the app', () => {
+  // Breaks: a jump inside the message is sent to the browser as an address.
+  it('opens nothing for a jump inside the message', () => {
     mount(<ThreadChatView ctx={context([OPENER, ANSWER])} />);
-    act(() => view$.onOpenLink!('https://example.test/plan'));
-    expect(openExternal.mock.calls).toEqual([['https://example.test/plan']]);
+    act(() => view$.onOpenLink!('#section-2'));
+    expect(openExternal).not.toHaveBeenCalled();
   });
 });

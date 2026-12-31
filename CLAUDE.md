@@ -416,6 +416,10 @@ Established shared helpers (extend this list as you add more):
   app-links, IPC `app:openTranslation`) opens through `openAppBuiltUrl(url)`
   without the warning; the renderer sends only the values, never a URL, and the
   paths test pins its one caller.
+- `openMessageLink(url)` / `openExternalLink(url)` — `apps/desktop/src/utils/open-external.ts`.
+  How the window opens a link, through main's gate above. The first is for a link the
+  user clicked in a message (web and `mailto:`): use it in anything new that shows a
+  message. The second is for web links only and refuses `mailto:`.
 - `isLinkWrapper(url)` / `unwrappedDestination(url)` / `LINK_WRAPPERS` —
   `packages/core/src/utils/link-wrappers.ts`. The known forwarders (Safe Links,
   google.com/url, Translate, shorteners, bulk-mail click trackers) whose first hop
