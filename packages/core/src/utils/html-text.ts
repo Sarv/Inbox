@@ -16,7 +16,7 @@
  * removed, for callers that read lines or only ask "is there any text?".
  */
 import { BoundedParser, normalizeHtmlStructure } from '@sarv-in/mailguard/html';
-import { compile, type DomNode, type FormatCallback, type SelectorDefinition } from 'html-to-text';
+import { compile, type DomNode, type FormatCallback, type FormatOptions, type HtmlToTextOptions, type SelectorDefinition } from 'html-to-text';
 
 import { MAX_HTML_PARSE_BYTES } from './mail-parse';
 
@@ -218,13 +218,19 @@ function isHighSurrogate(code: number): boolean {
  */
 const converters = new Map<string, (html: string) => string>();
 
-function converterFor(key: string, selectors: SelectorDefinition[]): (html: string) => string {
+function converterFor(key: string, options: () => HtmlToTextOptions): (html: string) => string {
   const cached = converters.get(key);
   if (cached) return cached;
-  const converter = compile({ wordwrap: false, formatters: { lineOfCell, lineOfItem, paragraphOfMail }, selectors: [{ selector: 'img', format: 'skip' }, ...selectors] });
+  const converter = compile({ formatters: { lineOfCell, lineOfItem, paragraphOfMail, lineOfRow, cellInRow }, ...options() });
   converters.set(key, converter);
   return converter;
 }
+
+/** For text that people and prompts read: lines as long as they are, and no pictures. */
+const withoutPictures = (selectors: SelectorDefinition[]): HtmlToTextOptions => ({
+  wordwrap: false,
+  selectors: [{ selector: 'img', format: 'skip' }, ...selectors],
+});
 
 function convertToText(html: string, converter: (html: string) => string): string {
   if (typeof html !== 'string' || html.trim() === '') return '';
@@ -247,18 +253,33 @@ function convertToText(html: string, converter: (html: string) => string): strin
  * so a hostile body costs linear time and bounded memory.
  */
 export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = {}): string {
+  // Signatures are read from the text with links, line by line: "Arun Kumar" and "Sales Manager",
+  // a paragraph each in cells side by side, are a name and a title only on lines of their own.
   return options.keepLinkHrefs === true
-    ? convertToText(html, converterFor('links', []))
-    : convertToText(html, converterFor('words', [{ selector: 'a', options: { ignoreHref: true } }]));
+    ? convertToText(html, converterFor('links', () => withoutPictures(tableSelectors({ links: true }))))
+    : convertToText(html, converterFor('words', () => withoutPictures([{ selector: 'a', options: { ignoreHref: true } }, ...tableSelectors({ paragraphsInRow: true })])));
+}
+
+/**
+ * The text of an HTML part as mailparser writes it into `text` (html-to-text with
+ * no options: lines of 80 characters, the addresses of links and pictures in
+ * brackets), but for its tables, which read by rows and cells
+ * ({@link tableSelectors}). For `parseMail` only, which checks the part's size.
+ */
+export function textOfHtmlPart(html: string): string {
+  return converterFor('part', () => ({ selectors: tableSelectors({ links: true, pictures: true, paragraphsInRow: true }) }))(htmlForTextConversion(html));
 }
 
 /** The converter's own node also knows its neighbours, which its types leave out. */
 type SiblingNode = DomNode & { prev?: SiblingNode | null; next?: SiblingNode | null; parent?: SiblingNode };
 
+/** A tag, or text with something in it: not the space between tags, nor a comment. */
+const isContent = (node: SiblingNode): boolean => node.type === 'tag' || (node.type === 'text' && READABLE.test(node.data ?? ''));
+
 /** What stands beside `elem`, without the space between tags. */
 function neighbour(elem: SiblingNode, side: 'prev' | 'next'): SiblingNode | null {
   let beside = elem[side] ?? null;
-  while (beside && beside.type !== 'tag' && !(beside.type === 'text' && READABLE.test(beside.data ?? ''))) beside = beside[side] ?? null;
+  while (beside && !isContent(beside)) beside = beside[side] ?? null;
   return beside;
 }
 
@@ -325,6 +346,124 @@ const lineOfItem: FormatCallback = (elem, walk, builder) => {
   builder.closeBlock({ trailingLineBreaks: 1 });
 };
 
+/** What {@link tableSelectors} has to know of the text a converter writes. */
+interface TableText extends FormatOptions {
+  /** It has the addresses of pictures, so a cell with only a picture says something. */
+  pictures?: boolean;
+  /** It has the addresses of links. */
+  links?: boolean;
+  /** A paragraph that is all there is in its cell stands on the line of the row ({@link lineInCell}). */
+  paragraphsInRow?: boolean;
+}
+
+const CELLS: ReadonlySet<string> = new Set(['td', 'th']);
+const TABLE_PARTS: ReadonlySet<string> = new Set(['table', 'tr', ...CELLS]);
+
+/** The answers of {@link saysSomething} for the parts of tables, so that nested ones are read once and not once per level. */
+const said = new WeakMap<DomNode, boolean>();
+
+/**
+ * Is there anything to read in `elem`? Most mail is laid out with tables, whose
+ * rows and cells are often only distance or a picture.
+ */
+function saysSomething(elem: DomNode, written: TableText): boolean {
+  const known = said.get(elem);
+  if (known !== undefined) return known;
+  const says = (elem.children ?? []).some((child: SiblingNode) =>
+    child.type === 'tag' ? writesItself(child, written) || saysSomething(child, written) : isContent(child));
+  if (TABLE_PARTS.has(elem.name ?? '')) said.set(elem, says);
+  return says;
+}
+
+function writesItself({ name, attribs }: DomNode, written: TableText): boolean {
+  if (name === 'img') return written.pictures === true && Boolean(attribs?.src || attribs?.alt);
+  if (name === 'a') return written.links === true && Boolean(attribs?.href);
+  return name === 'hr';
+}
+
+/** The tables that have a row in the text already. */
+const begun = new WeakSet<DomNode>();
+
+/** Is `row` the first of its table in the text? Only a table's own rows are asked about, in a `tbody` or not. */
+function beginsTable(row: SiblingNode): boolean {
+  const table = row.parent?.name === 'table' ? row.parent : row.parent?.parent;
+  if (table?.name !== 'table' || begun.has(table)) return false;
+  begun.add(table);
+  return true;
+}
+
+/**
+ * A table row: a line of its own, and none for a row with nothing to read. The first
+ * one keeps the empty line above its table, which html-to-text would take from it.
+ */
+const lineOfRow: FormatCallback = (elem, walk, builder, written: TableText) => {
+  if (!saysSomething(elem, written)) {
+    builder.addInline(' ');
+    return;
+  }
+  builder.openBlock({ leadingLineBreaks: beginsTable(elem) ? 2 : 1 });
+  walk(elem.children, builder);
+  builder.closeBlock({ trailingLineBreaks: 1 });
+};
+
+/** Does another cell of the row say something? */
+function sharesRow(cell: SiblingNode, written: TableText): boolean {
+  return (['prev', 'next'] as const).some((side) => {
+    let beside = cell[side];
+    while (beside && !(CELLS.has(beside.name ?? '') && saysSomething(beside, written))) beside = beside[side];
+    return Boolean(beside);
+  });
+}
+
+/** Whether everything in `elem` stands on one line. */
+const isOneLine = (elem: DomNode): boolean => (elem.children ?? []).every((child) =>
+  child.type !== 'tag' || !(child.name === 'br' || child.name === 'hr' || LINE_CLOSING_ELEMENTS.has(child.name ?? '')) && isOneLine(child));
+
+/**
+ * What to write of a cell: the cell, or the paragraph or div that is all there is in
+ * it, when that is one line. Outlook, Word and our own editor put one into every cell,
+ * and as a paragraph each of them would stand on a line of its own, an empty one between.
+ */
+function lineInCell(cell: SiblingNode): SiblingNode {
+  let inner = cell;
+  for (;;) {
+    const first = inner.children?.[0] as SiblingNode | undefined;
+    const only: SiblingNode | null | undefined = first && !isContent(first) ? neighbour(first, 'next') : first;
+    if (!only || (only.name !== 'p' && only.name !== 'div') || neighbour(only, 'next')) break;
+    inner = only;
+  }
+  return inner !== cell && isOneLine(inner) ? inner : cell;
+}
+
+/**
+ * A table cell, a space apart from what stands beside it. The space is HTML's own
+ * kind: any number of them is one, and there is none where a line starts or ends. So a
+ * table written without space between its tags reads as the same table written with
+ * it, and the empty cells of a layout leave no gap.
+ */
+const cellInRow: FormatCallback = (elem, walk, builder, written: TableText) => {
+  builder.addInline(' ');
+  if (!saysSomething(elem, written)) return;
+  walk((written.paragraphsInRow && sharesRow(elem, written) ? lineInCell(elem) : elem).children, builder);
+  builder.addInline(' ');
+};
+
+/**
+ * Tables in mail we receive: rows are lines, and cells a space apart. Without it
+ * html-to-text writes a cell as if it were no element at all, and a mail without space
+ * between its tags reads "ItemPriceLamp12", which no search finds and where an amount
+ * runs into the number before it.
+ *
+ * Not the tab of {@link MAIL_TEXT_SELECTORS}, which keeps the columns of a table the
+ * user wrote, empty ones too: in a newsletter every picture and every bit of distance
+ * is a cell. Nor the library's own table format, which lays out as many columns as a
+ * `colspan` asks for.
+ */
+const tableSelectors = (written: TableText): SelectorDefinition[] => [
+  { selector: 'tr', format: 'lineOfRow', options: written },
+  ...[...CELLS].map((selector) => ({ selector, format: 'cellInRow', options: written })),
+];
+
 /**
  * As the reader of a plain-text mail wants it: addresses kept once, lists
  * compact, headings as written. A table row is a line and its cells stand apart
@@ -357,7 +496,7 @@ const MAIL_TEXT_SELECTORS: SelectorDefinition[] = [
  */
 export function mailTextPart(html: string): string {
   if (typeof html !== 'string') return '';
-  return convertToText(html.replace(/\ssrc=(?:"data:[^"]*"|'data:[^']*')/gi, ''), converterFor('mail', MAIL_TEXT_SELECTORS));
+  return convertToText(html.replace(/\ssrc=(?:"data:[^"]*"|'data:[^']*')/gi, ''), converterFor('mail', () => withoutPictures(MAIL_TEXT_SELECTORS)));
 }
 
 /**

@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still being typed in that field, the person you had just removed came back a
   moment later. The same happened to the people in Cc when you changed from
   Reply All to Reply.
+- **Words of a table no longer run together.** In receipts, order emails and
+  newsletters, the preview in the list could read "ItemPriceLamp12", a search for
+  "Lamp" did not find the email, and AI and Contacts read it the same way. Rows
+  are now lines and the words of each cell stand apart, so more signatures give
+  their name, title and phone number too. This is for email that arrives from now
+  on: the text of email that is already on your computer stays as it is.
 
 ## [1.6.0] - 2026-12-25
 

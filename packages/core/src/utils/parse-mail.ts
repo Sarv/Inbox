@@ -16,8 +16,8 @@
  * body.
  *
  * HOW. The parse runs with `skipHtmlToText`, so mailparser itself never reads
- * HTML. Where it would have converted an HTML part, mailparser's own
- * conversion runs again on `htmlForTextConversion` of that part (html-text.ts):
+ * HTML. Where it would have converted an HTML part, `textOfHtmlPart` does
+ * (html-text.ts), with mailparser's own settings, on `htmlForTextConversion` of it:
  * `normalizeHtmlStructure` (`@sarv-in/mailguard/html`) drops end tags that
  * close nothing and flattens nesting past 512 levels, every other byte as
  * written, and a body whose nesting would still make html-to-text's own
@@ -36,9 +36,15 @@
  * an HTML-only message's `parsed.html` is the part that was converted. Beside
  * a text part, mailparser joins every part into one `text` and one `html`, so
  * a conversion afterwards cannot put the text back where it belonged. The
- * conversion has to happen where mailparser does it, per part, so this module
+ * text has to be there where mailparser wants it, per part, so this module
  * drives `MailParser` (mailparser's documented streaming class) the way
  * `simpleParser` does, and replaces its `getTextContent` for the one message.
+ *
+ * TABLES are the other difference that is meant, in `text` and `textAsHtml`:
+ * `simpleParser` writes the cells of a table, and its rows, with nothing between
+ * them but the space the sender happened to leave between the tags ("ItemPriceLamp12"
+ * for a minified receipt). Here rows are lines and cells a space apart
+ * (`tableSelectors`, html-text.ts); the words and their order are the same.
  *
  * Coupled to mailparser 3.9.36's `lib/mail-parser.js` (`getTextContent`, the
  * part tree and `linkifyWork`) and `lib/simple-parser.js`, whose steps
@@ -54,7 +60,7 @@ import { MailParser, type Attachment, type MailParserOptions, type ParsedMail } 
 
 import { cidsReferencedIn, isFilePart, listedPartName } from './attachment-parts';
 import { hasNothingToRead } from './empty-body';
-import { htmlForTextConversion } from './html-text';
+import { textOfHtmlPart } from './html-text';
 import { SIMPLE_PARSER_OPTIONS } from './mail-parse';
 
 /** A part as mailparser's tree holds it: the fields read here. */
@@ -81,6 +87,8 @@ interface MailParserInternals {
   tree: MailPart | false;
   /** Whether the message has a text/plain (or delivery-status) part. */
   hasText: boolean;
+  /** Whether it has an HTML part, and so `html` to put together. */
+  hasHtml: boolean;
   /** Linkify work spent on this message's text parts, against a per-message budget. */
   linkifyWork: number;
   html: string | false;
@@ -119,61 +127,59 @@ function walkParts(tree: MailPart | false, visit: (part: MailPart, inAlternative
 }
 
 /**
- * Whether mailparser converts any HTML part of this message to text: its own
- * test, from `getTextContent`. Only decides whether the second pass below is
- * needed. Were mailparser to convert a part this misses, that part's text
- * would be missing (`skipHtmlToText`), not read the slow way.
+ * The HTML parts of this message that mailparser converts to text: its own test,
+ * from `getTextContent`. Were mailparser to convert a part this misses, that part's
+ * text would be missing (`skipHtmlToText`), not read the slow way.
  */
-function convertsHtml(tree: MailPart | false, hasText: boolean): boolean {
-  let converts = false;
+function convertedParts(tree: MailPart | false, hasText: boolean): MailPart[] {
+  const parts: MailPart[] = [];
   walkParts(tree, (part, inAlternative) => {
     if (part.contentType !== 'text/html' || !part.textContent) return;
-    if ((!inAlternative && hasText) || (part.root === true && !hasText)) converts = true;
+    if ((!inAlternative && hasText) || (part.root === true && !hasText)) parts.push(part);
   });
-  return converts;
+  return parts;
 }
 
 /**
- * The HTML a part is converted from: `htmlForTextConversion` of the part
- * (normalised, and flattened when its nesting would make the converter's own
- * formatting multiply it), unless mailparser refuses the part as too long
- * without reading it (kept, so it refuses it exactly as before). A part of
- * nothing but end tags that close nothing normalises to '', which mailparser
- * would skip as an empty part; it is kept as written, where every one of
- * those tags meets an empty stack and costs one step.
+ * Put `part`'s text in place of its HTML, as the text part mailparser then takes it
+ * for. Two are left to mailparser: a part it refuses as too long without reading it,
+ * and one with no text at all, which has to stay a part (mailparser skips an empty
+ * one, and the message would have no `text`): one space of HTML converts to ''.
  */
-function convertibleHtml(written: string, maxLength: number | undefined): string {
-  if (typeof maxLength === 'number' && written.length > maxLength) return written;
-  return htmlForTextConversion(written) || written;
+function convert(part: MailPart, maxLength: number | undefined): void {
+  const html = part.textContent as string;
+  if (typeof maxLength === 'number' && html.length > maxLength) return;
+  const text = textOfHtmlPart(html);
+  if (text) part.contentType = 'text/plain';
+  part.textContent = text || ' ';
 }
 
 /**
  * `getTextContent` for one parser: mailparser's own, twice when the message
  * has HTML to convert. First as written with nothing converted, for the HTML
- * and as the whole answer when nothing is converted; then with every HTML part
- * normalised and conversion on, for `text` and `textAsHtml` only.
+ * and as the whole answer when nothing is converted; then with the text of
+ * every such part in its place, for `text` and `textAsHtml` only. No HTML is put
+ * together that second time, so no link is looked for in text nobody gets, and
+ * the budget for links is there for `textAsHtml` alone: in a mail with dozens of
+ * addresses of thousands of characters it has them all, where `simpleParser` stopped.
  */
 function linearTextContent(parser: MailParserInternals, own: () => TextContent): TextContent {
-  const linkifyWork = parser.linkifyWork;
+  const { linkifyWork, hasHtml } = parser;
   const asWritten = own();
-  if (!convertsHtml(parser.tree, parser.hasText)) return asWritten;
+  const parts = convertedParts(parser.tree, parser.hasText).map((part) => ({ part, written: { ...part } }));
+  if (parts.length === 0) return asWritten;
 
-  const parts: Array<{ part: MailPart; written: string }> = [];
-  walkParts(parser.tree, (part) => {
-    if (part.contentType === 'text/html' && part.textContent) parts.push({ part, written: part.textContent });
-  });
   let converted: TextContent;
   try {
-    for (const entry of parts) {
-      entry.part.textContent = convertibleHtml(entry.written, parser.options.maxHtmlLengthToParse);
-    }
-    // The second pass spends the linkify budget as the only pass would have.
+    for (const { part } of parts) convert(part, parser.options.maxHtmlLengthToParse);
     parser.linkifyWork = linkifyWork;
+    parser.hasHtml = false;
     parser.options.skipHtmlToText = false;
     converted = own();
   } finally {
     parser.options.skipHtmlToText = true;
-    for (const { part, written } of parts) part.textContent = written;
+    parser.hasHtml = hasHtml;
+    for (const { part, written } of parts) Object.assign(part, written);
   }
   // The HTML as written, for the result and for `updateImageLinks`, which reads
   // it from the parser. There is some: a part converted is an HTML part.

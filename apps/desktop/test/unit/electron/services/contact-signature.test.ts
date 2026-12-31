@@ -27,6 +27,13 @@ describe('signatureText', () => {
     expect(signatureText({ raw_body: '' })).toBeNull();
   });
 
+  // Breaks: a signature laid out as a table, as Outlook and signature tools write it, is one
+  // word from the name to the phone number.
+  it('reads a table by its rows and cells', () => {
+    const html = '<table><tr><td>Karl Kurz</td></tr><tr><td>Sales Manager</td></tr><tr><td>M:</td><td>+49 170 1234567</td></tr></table>';
+    expect(signatureText({ raw_body: html, content_type: 'html' })).toBe('Karl Kurz\nSales Manager\nM: +49 170 1234567');
+  });
+
   it.each([
     // Breaks: a reply that quotes "Karl <karl@…>" counts as HTML when nothing says what it is.
     ['an address in angle brackets', `On Monday Karl Kurz <karl@kurzwerk.test> wrote:\n> Hi\n${SIGNED}`, false],

@@ -1,4 +1,4 @@
-import { getLogLevel, setLogLevel, setLogSink, type EmailRecord, type SearchQuery } from '@sarvinbox/core';
+import { getLogLevel, htmlToPlainText, setLogLevel, setLogSink, type EmailRecord, type SearchQuery } from '@sarvinbox/core';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -656,6 +656,17 @@ describe('SearchRepository', () => {
       expect(ids(repo.search({ query: 'invoice', limit: 1, offset: 1 }))).toEqual(['e1']);
       expect(repo.search({ query: 'invoice', limit: 1, offset: 5 })).toEqual([]);
       expect(ids(repo.search({ query: '', limit: 2, offset: 1 }))).toEqual(['e5', 'e3']);
+    });
+  });
+
+  // ── a mail that is a table ─────────────────────────────────────────────────
+  describe('a word in a table', () => {
+    // Breaks: an order mail without space between its tags is stored as "ItemPriceLamp12",
+    // and searching for what was ordered says there is no such mail.
+    it('is found in any row, and so is an amount', () => {
+      const order = '<table><tr><th>Article</th><th>Amount</th></tr><tr><td>Lantern &amp; shade</td><td>1</td><td>7312.50</td></tr></table>';
+      addEmail(db, { id: 'order', subject: 'Your order', body: htmlToPlainText(order), tags: '|INBOX|', date: 9100 });
+      for (const query of ['lantern', 'amount', 'article', 'shade', '7312.50']) expect(ids(repo.search({ query }))).toEqual(['order']);
     });
   });
 

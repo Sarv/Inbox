@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { convert } from 'html-to-text';
+import { describe, expect, it, vi } from 'vitest';
 
 import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
+import { HTML_MAIL_CORPUS, randomHtmlBodies } from '../../../src/test-support/html-mail-corpus';
+import { hasTable, spacedCells, tableTextProblem } from '../../../src/test-support/table-words';
 import { htmlMiningWindow, htmlToPlainText, repairedCleanBody, startsAsHtmlPage, stripHtmlTags, textOfTextPart } from '../../../src/utils/html-text';
 import { MAX_HTML_PARSE_BYTES } from '../../../src/utils/mail-parse';
 
@@ -87,6 +90,168 @@ describe('htmlToPlainText', () => {
   // the local repair below feeds it raw_body, which is sometimes not HTML.
   it('passes plain text through', () => {
     expect(htmlToPlainText('just a sentence.')).toBe('just a sentence.');
+  });
+});
+
+// Mail is built of tables, and newsletters, receipts and order mails have no space
+// between their tags. The converter wrote cells as if they were no elements at all.
+describe('htmlToPlainText — tables', () => {
+  const EXAMPLE = '<table><tr><th>Item</th><th>Price</th></tr><tr><td>Lamp &amp; shade</td><td>12</td></tr></table>';
+  /** The HTML with a line break between its tags, as mail that is not minified has it. */
+  const pretty = (html: string): string => html.replace(/></g, '>\n<');
+
+  // Breaks: "ItemPriceLamp & shade12" is the preview, a search for "Lamp" does not find
+  // the mail, and the AI and the signature reader get joined words.
+  it('writes a row as a line and its cells apart, th and td alike', () => {
+    expect(htmlToPlainText(EXAMPLE)).toBe('Item Price\nLamp & shade 12');
+    expect(htmlToPlainText(EXAMPLE, { keepLinkHrefs: true })).toBe('Item Price\nLamp & shade 12');
+  });
+
+  // Breaks: an amount is glued to the number before it, which is another amount.
+  it('keeps an amount apart from the number beside it', () => {
+    expect(htmlToPlainText('<table><tr><td>Total</td><td>1</td><td>250.00</td></tr></table>')).toBe('Total 1 250.00');
+  });
+
+  // Breaks: an empty cell leaves a gap or a blank column, or joins the cells beside it.
+  it.each([
+    ['nothing', ''], ['a hard space', '&nbsp;'], ['a line break', '<br>'], ['invisible characters', '&zwnj;&#8203;'],
+    ['a paragraph with nothing in it', '<p class="MsoNormal"><o:p>&nbsp;</o:p></p>'], ['a picture', '<img src="https://x.example/dot.gif" alt="">'],
+    ['a table of distance', '<table><tr><td height="8">&nbsp;</td></tr></table>'],
+  ])('leaves no gap for a cell with %s', (_name, cell) => {
+    expect(htmlToPlainText(`<table><tr><td>${cell}</td><td>Lamp</td><td>${cell}</td><td>12</td><td>${cell}</td></tr><tr><td>Chair</td></tr></table>`)).toBe('Lamp 12\nChair');
+  });
+
+  // Breaks: the paragraphs of a letter in a layout cell run into one, or into the next cell.
+  it('keeps the paragraphs of a cell', () => {
+    expect(htmlToPlainText('<table><tr><td>Lamp</td><td><p>Nice</p><p>Bright</p></td><td>12</td></tr></table>')).toBe('Lamp\n\nNice\n\nBright\n\n12');
+    // One paragraph in each row of a one-column layout is a paragraph too, not a line of a list.
+    expect(htmlToPlainText('<table><tr><td><p>Dear Neha,</p></td></tr><tr><td></td><td><p>it is on its way.</p></td></tr></table>')).toBe('Dear Neha,\n\nit is on its way.');
+    expect(htmlToPlainText('<table><tr><td><p>Dear Neha,</p><p>it is on its way.</p></td></tr><tr><td><p>Thank you</p></td></tr></table>')).toBe('Dear Neha,\n\nit is on its way.\n\nThank you');
+  });
+
+  // Breaks: a price list from Outlook, Word or our own editor, which put a paragraph into
+  // every cell, reads as one long column.
+  it.each([
+    ['a paragraph', (words: string) => `<p class="MsoNormal">${words}<o:p></o:p></p>`],
+    ['a div', (words: string) => `<div>${words}</div>`],
+    ['a paragraph in a div, with a comment and a picture', (words: string) => `<!-- x --><div>\n<p><b>${words}</b><img src="x.png"></p></div>`],
+  ])('writes a row on one line when every cell is %s', (_name, cell) => {
+    const row = (...cells: string[]): string => `<tr>${cells.map((words) => `<td>${cell(words)}</td>`).join('')}</tr>`;
+    expect(htmlToPlainText(`<table>${row('Q1', '12,400', '')}${row('Q2', '', '13,000')}</table>`)).toBe('Q1 12,400\nQ2 13,000');
+  });
+
+  // Breaks: a cell of several lines loses them, because its one paragraph is taken for a line.
+  it.each([
+    ['<p>12 High Street<br>Pune</p>', '12 High Street\nPune'],
+    ['<div><p>12 High Street</p><p>Pune</p></div>', '12 High Street\n\nPune'],
+    ['<div><b>12 High Street<h3>Pune</h3></b></div>', '12 High Street\n\n\nPUNE'],
+    ['<p>12 High Street</p>Pune', '12 High Street\n\nPune'],
+  ])('keeps the lines of the cell %s', (cell, lines) => {
+    expect(htmlToPlainText(`<table><tr><td>Shop</td><td>${cell}</td></tr></table>`)).toMatch(new RegExp(`^Shop\\n+${lines}$`));
+  });
+
+  // Breaks: a signature with name and title side by side, a paragraph each, reads as one
+  // line, and the contact is called by neither.
+  it('keeps such paragraphs on lines of their own in the text signatures are read from', () => {
+    const html = '<table><tr><td><p>Arun Kumar</p></td><td><p>Sales Manager</p></td></tr></table>';
+    expect(htmlToPlainText(html, { keepLinkHrefs: true })).toBe('Arun Kumar\n\nSales Manager');
+    expect(htmlToPlainText(html)).toBe('Arun Kumar Sales Manager');
+  });
+
+  // Breaks: a newsletter or receipt, tables in tables with rows of distance, pictures and
+  // lines, gets a pile of empty lines or blank columns, and the preview shows less of it.
+  it('reads a receipt of nested layout tables without empty lines for its layout', () => {
+    const gap = '<tr><td height="20" style="font-size:0">&nbsp;</td></tr>';
+    const item = (name: string, price: string): string => `<tr><td>${name}</td><td width="20">&nbsp;</td><td align="right">${price}</td></tr><tr><td colspan="3" height="1" bgcolor="#ccc"></td></tr>`;
+    const receipt = `<html><body><table width="100%"><tr><td align="center"><table width="600">${gap}`
+      + `<tr><td><a href="https://shop.example/"><img src="https://shop.example/logo.png" alt=""></a></td></tr>${gap}<tr><td>Thank you, Neha</td></tr>${gap}`
+      + `<tr><td><table width="100%">${item('Lamp', '12.00')}${item('Chair', '120.00')}${item('<b>Total</b>', '<b>132.00</b>')}</table></td></tr>${gap}`
+      + `<tr><td><table><tr><td bgcolor="#000"><a href="https://shop.example/o/7731">View order</a></td></tr></table></td></tr>${gap}<tr><td>Shop Ltd</td></tr><tr><td>1 High Street</td></tr></table></td></tr></table></body></html>`;
+    const text = 'Thank you, Neha\n\nLamp 12.00\nChair 120.00\nTotal 132.00\n\nView order\n\nShop Ltd\n1 High Street';
+    expect(htmlToPlainText(receipt)).toBe(text);
+    expect(htmlToPlainText(pretty(receipt))).toBe(text);
+  });
+
+  // Breaks: a cell with only a link or a line loses it, where that text has one: a
+  // profile in a signature often shows only through an icon's address.
+  it('takes an address or a drawn line for something to read, where they are written', () => {
+    const html = '<table><tr><td>Web</td><td><a href="https://acme.example"><img src="i.png"></a></td></tr><tr><td><a name="top"></a></td></tr><tr><td><hr></td></tr><tr><td>end</td></tr></table>';
+    expect(htmlToPlainText(html, { keepLinkHrefs: true })).toMatch(/^Web https:\/\/acme\.example\n+-{40}\n+end$/);
+    expect(htmlToPlainText(html)).toMatch(/^Web\n+-{40}\n+end$/);
+  });
+
+  // Breaks: the empty line above or under a table goes, or one comes between its head and
+  // its body, and the text of nearly every mail changes.
+  it('keeps the empty lines around a table and none in it', () => {
+    const table = '<table><thead><tr><th>Item</th><th>Price</th></tr></thead><tbody><tr><td>Lamp</td><td>12</td></tr></tbody></table>';
+    for (const [before, after] of [['<p>Hi</p>', '<p>Asha</p>'], ['<div>Hi</div>', '<div>Asha</div>'], ['Hi', 'Asha']]) {
+      expect(htmlToPlainText(`${before}${table}${after}`)).toBe('Hi\n\nItem Price\nLamp 12\n\nAsha');
+    }
+    expect(htmlToPlainText('Hi<table><tr><td>one cell</td></tr></table>Asha')).toBe('Hi\n\none cell\n\nAsha');
+  });
+
+  // Breaks: rows and cells whose end tags the sender left out, or that stand outside a
+  // row or a table, are joined again.
+  it.each([
+    ['<table><tr><td>a<td>b<tr><td>c<td>d</table>', 'a b\nc d'],
+    ['<table><td>a<td>b</table>', 'a b'],
+    ['<div><tr><td>a</td></tr><tr><td>b</td></tr></div>', 'a\nb'],
+    ['<table>a<tr><td></td></tr>b</table>', 'a b'],
+    ['<table><tr>a<td>b</td>c</tr></table>', 'a b c'],
+  ])('reads %s', (html, text) => {
+    expect(htmlToPlainText(html)).toBe(text);
+  });
+
+  // Breaks: the same mail reads differently minified and not, or a word is lost, moved or
+  // joined in some shape of table nobody thought of.
+  it('adds gaps and nothing else, in every body of the corpus', () => {
+    const settings = { wordwrap: false as const, selectors: [{ selector: 'img', format: 'skip' }, { selector: 'a', options: { ignoreHref: true } }] };
+    // Whole pages with words outside their body, which the converter alone would drop, are not in it.
+    const bodies = [...HTML_MAIL_CORPUS, ...randomHtmlBodies(300)].filter(hasTable);
+    expect(bodies.length).toBeGreaterThan(200);
+    for (const html of bodies) expect(tableTextProblem(htmlToPlainText(html), convert(html, settings), convert(spacedCells(html), settings))).toBeNull();
+    for (const html of [EXAMPLE, ...bodies.slice(0, 4)]) expect(htmlToPlainText(spacedCells(html))).toBe(htmlToPlainText(html));
+  }, heavyTestTimeout(700));
+
+  // Breaks: one mail stops the app while it is read: a row of endless cells where each looks
+  // for its neighbour, or tables in tables whose contents are read again on every level.
+  it.each([
+    ['one row of cells', (n: number) => `<table><tr>${'<td><p>x</p>'.repeat(n)}`],
+    ['cells with nothing between two that say something', (n: number) => `<table><tr><td><p>x</p>${'<td>'.repeat(n)}<td><p>y</p>`],
+    ['rows of distance', (n: number) => `<table>${'<tr><td>&nbsp;'.repeat(n)}<tr><td>x`],
+    ['a table body for each row', (n: number) => `<table>${'<tbody><tr><td>x</td></tr></tbody>'.repeat(n)}`],
+    ['tables a hundred deep, with nothing to read on each level', (n: number) => `${`<table><tr><td>${'<b></b>'.repeat(n / 100)}`.repeat(100)}x`],
+  ])('is read in linear work: %s', (_shape, body) => {
+    /** How often a node of the mail is looked at to decide what a row or cell says. The converter's own lists do not count. */
+    const looks = (html: string): number => {
+      let count = 0;
+      const look = (node: unknown): void => { if (typeof node === 'object' && node !== null && 'parent' in node) count += 1; };
+      const { some, every } = Array.prototype;
+      const { get } = WeakMap.prototype;
+      const spies = [
+        vi.spyOn(Array.prototype, 'some').mockImplementation(function (this: unknown[], test) {
+          return some.call(this, (...args) => { look(args[0]); return test(...args); });
+        }),
+        vi.spyOn(Array.prototype, 'every').mockImplementation(function (this: unknown[], test: (...args: [unknown, number, unknown[]]) => unknown) {
+          return every.call(this, (...args) => { look(args[0]); return test(...args); });
+        } as typeof every),
+        vi.spyOn(WeakMap.prototype, 'get').mockImplementation(function (this: WeakMap<object, unknown>, key) {
+          look(key);
+          return get.call(this, key);
+        }),
+      ];
+      try {
+        htmlToPlainText(html);
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+      return count;
+    };
+    const [once, twice] = [looks(body(2000)), looks(body(4000))];
+    expect(once).toBeGreaterThan(2000);
+    expect(twice).toBeLessThanOrEqual(2.2 * once);
+    // A few looks for each node, however deep it stands.
+    expect(twice).toBeLessThan(15 * 4000);
   });
 });
 

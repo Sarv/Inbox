@@ -496,6 +496,16 @@ Established shared helpers (extend this list as you add more):
   `@sarv-in/mailguard/html`), or `test/unit/utils/mail-parse-guard.test.ts` fails.
   A "cid:…" in the WORDS of a message with pictures comes back as `cid&#58;…`, so
   nothing takes it for a picture; the words read the same.
+  The text of a table is not `simpleParser`'s either (next entry).
+- `htmlToPlainText(html, { keepLinkHrefs })` / `textOfHtmlPart(html)` (for `parseMail`
+  alone) — `packages/core/src/utils/html-text.ts`. The text of HTML we receive. Both write
+  a table by one rule, `tableSelectors`: rows are lines, cells stand a space apart, and
+  rows and cells with nothing to read leave no gap, whether or not the sender left space
+  between the tags. Use it for any new converter; html-to-text alone gives
+  "ItemPriceLamp12", and its table format lays out as many columns as a `colspan` asks for.
+  Mail we SEND has its own rule (a tab between cells, `mailTextPart`). In a test,
+  `tableTextProblem` (`packages/core/src/test-support/table-words.ts`) says whether a
+  table's text lost, moved or joined a word.
 - `LinearStackTokenizer` — `packages/core/src/parser/linear-parser-stack.ts`. Pass
   it as `parser: { Tokenizer: LinearStackTokenizer }` to sanitize-html: its own
   htmlparser2 (12, which reads differently from the 10 `normalizeHtmlStructure`

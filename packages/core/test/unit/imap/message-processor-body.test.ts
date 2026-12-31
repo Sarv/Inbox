@@ -666,6 +666,27 @@ describe('fetchBody', () => {
   });
 });
 
+describe('parseBody — the text of a mail that is a table', () => {
+  const receipt = '<table><tr><th>Item</th><th>Price</th></tr><tr><td>Lamp &amp; shade</td><td>12</td></tr></table>';
+  const mp = new MessageProcessor({ headersOnly: false });
+
+  // Breaks: the stored text of a receipt or newsletter reads "ItemPriceLamp & shade12": the
+  // list shows that, search does not find "Lamp", and the AI reads it so. A mail that is one
+  // HTML part and one with parts around it are converted in two different places.
+  it.each([
+    ['one HTML part', ['Content-Type: text/html; charset=utf-8', '', receipt, '']],
+    ['HTML with a picture beside it', [
+      'Content-Type: multipart/related; boundary=B', '', '--B', 'Content-Type: text/html; charset=utf-8', '', receipt,
+      '--B', 'Content-Type: image/png', 'Content-ID: <logo>', 'Content-Transfer-Encoding: base64', '', Buffer.from('PNGDATA').toString('base64'), '--B--', '',
+    ]],
+  ])('keeps its rows and cells apart: %s', async (_shape, lines) => {
+    const parsed = await mp.parseBody(crlf(lines));
+    expect(parsed.cleanBody).toBe('Item Price\nLamp & shade 12');
+    // What the reader shows is the page as it came.
+    expect(parsed.rawBody.trim()).toBe(receipt);
+  });
+});
+
 describe('parseBody — attachments and invites', () => {
   const mp = new MessageProcessor({ headersOnly: false });
 

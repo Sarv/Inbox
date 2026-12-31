@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { extractDeterministicProfile } from '../../../src/contact-enrichment/deterministic-profile';
 import { mineContactSignals } from '../../../src/contact-enrichment/phone-classifier';
-import { setExtractorSignatureSplitter } from '../../../src/contact-enrichment/signal-extractor';
+import { extractSignals, setExtractorSignatureSplitter } from '../../../src/contact-enrichment/signal-extractor';
 import { installNodeSignatureSplitter } from '../../../src/contact-enrichment/signature-splitter-node';
 import { setSignatureSplitter } from '../../../src/contact-enrichment/zones';
 import { htmlMiningWindow, htmlToPlainText } from '../../../src/utils/html-text';
@@ -143,5 +144,36 @@ describe('mining an answer that quotes somebody the mail is not addressed to', (
     expect(mineAs(`${answered}<p>Fine with me.</p>${amitSignature}`)).toEqual([AMIT_MOBILE]);
     const own = `<div>On Mon, 2 Mar 2026 at 10:04, Amit Shukla &lt;${AMIT}&gt; wrote:</div><p>Did you see this?</p>${amitSignature}`;
     expect(mineAs(`<p>Any news?</p><p>Regards,<br>Amit</p>${own}`)).toEqual([AMIT_MOBILE]);
+  });
+});
+
+// Outlook, Gmail and every signature tool write signatures as tables, often without space between the tags.
+describe('reading a signature that is a table', () => {
+  const FROM = 'arun.kumar@acme.example';
+  const read = (signature: string) => {
+    const text = htmlToPlainText(`<p>Hello Neha, the offer is attached.</p><p>Regards,</p>${signature}`, { keepLinkHrefs: true });
+    const { fullName, title, organization } = extractDeterministicProfile(extractSignals(text, FROM), FROM);
+    return { fullName, title, organization, phones: [...mineContactSignals([text], FROM).phones.keys()] };
+  };
+  const ROWS: string[][] = [['Arun Kumar'], ['Sales Manager'], ['Acme Technologies Ltd'], ['M:', '+91 98765 43210']];
+  const table = (cell: (words: string) => string): string =>
+    `<table>${ROWS.map((row) => `<tr>${row.map((words) => `<td>${cell(words)}</td>`).join('')}</tr>`).join('')}</table>`;
+  const WHOLE = { fullName: 'Arun Kumar', title: 'Sales Manager', organization: 'Acme Technologies Ltd', phones: ['+919876543210'] };
+
+  // Breaks: "Arun KumarSales ManagerAcme Technologies LtdM:+91 98765 43210" has no name, no
+  // title and no company in it, and Contacts stays empty for everybody who signs so.
+  it.each([
+    ['words in its cells', table((words) => words)],
+    ['a paragraph in each cell', table((words) => `<p class="MsoNormal">${words}<o:p></o:p></p>`)],
+    ['a logo and a line beside it', `<table><tr><td><img src="https://x.example/l.png"></td><td>|</td><td>${table((words) => words)}</td></tr></table>`],
+    ['name and title side by side', `<table><tr><td><p>Arun Kumar</p></td><td><p>Sales Manager</p></td></tr><tr><td><p>Acme Technologies Ltd</p></td><td><p>M: +91 98765 43210</p></td></tr></table>`],
+  ])('finds the name, title, company and number with %s', (_name, signature) => {
+    expect(read(signature)).toEqual(WHOLE);
+  });
+
+  // Breaks: a mobile and the landline in the row below read as one long number, and neither is found.
+  it('keeps two numbers in two rows apart', () => {
+    const signature = '<table><tr><td>Arun Kumar</td><td>|</td><td>98765 43210</td></tr><tr><td>022 4000 1234</td></tr></table>';
+    expect(read(signature).phones).toContain('+919876543210');
   });
 });
