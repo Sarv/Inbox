@@ -29,9 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **AI sorting and the AI's own reply drafts no longer miss words that you see.** A
   sender could put a mark in an email after which some of its words were shown to
   you but not given to the AI.
-- **Updated parts that read mail and unpack extensions.** Security notices were
-  published for them in the last days of December. None of the serious ones could
-  be used against Sarv Inbox.
+- **Updated parts that read mail, unpack extensions and check for updates.**
+  Security notices were published for them in the last days of December. None of
+  the serious ones could be used against Sarv Inbox.
 
 ## [1.6.0] - 2026-12-25
 

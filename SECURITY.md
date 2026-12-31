@@ -125,7 +125,7 @@ A handful cannot be fixed that way. Those are listed in
 pnpm 8 offers — and every entry must be justified here. An undocumented entry is
 a bug: the point of the gate is that nothing high-severity is silently carried.
 
-Reviewed 2026-12-30: `pnpm audit --audit-level=high` exits 0, and
+Reviewed 2026-12-31: `pnpm audit --audit-level=high` exits 0, and
 `pnpm audit --prod` finds nothing high in the packages the app ships. The ignore
 list holds 22 CVEs. One is in `plist`:
 
@@ -192,6 +192,24 @@ tar 8, a rewrite with a new API.
   to tar 8.
   The non-blocking full report in CI shows them until then.
 
+Fixed by upgrading on 2026-12-31, published in the night before:
+
+- `js-yaml` 3 and 4:
+  [GHSA-2xrw-5p2q-h55j](https://github.com/advisories/GHSA-2xrw-5p2q-h55j)
+  (high, a crafted document of about a megabyte uses up the memory), by
+  `js-yaml@3` ^3.15.3 and `js-yaml@4` ^4.3.3 overrides. In the app only
+  `electron-updater` uses it, for the update settings inside the app and the
+  version files of Sarv Inbox's own GitHub releases, never for anything from
+  mail. The other copies belong to build and test tools.
+- `ws` 7 and 8, none of them in the desktop app (React Native, Metro and
+  `happy-dom`, which runs the renderer tests):
+  [GHSA-w7p6-25gg-jppr](https://github.com/advisories/GHSA-w7p6-25gg-jppr),
+  [GHSA-rx28-c24h-x234](https://github.com/advisories/GHSA-rx28-c24h-x234),
+  [GHSA-8862-65x6-997w](https://github.com/advisories/GHSA-8862-65x6-997w) and
+  [GHSA-25qv-j4h4-x525](https://github.com/advisories/GHSA-25qv-j4h4-x525)
+  (high, the other end of a connection can stop the process or use up its
+  memory), by `ws@7` ^7.5.16 and `ws@8` ^8.23.4 overrides.
+
 Fixed by upgrading on 2026-12-30, in packages the app ships. None of the high
 ones could be reached in 1.6.0 and earlier:
 
@@ -256,7 +274,7 @@ renderer build, is fixed by `vite@8` ~8.3.8 (the patch release, not 8.4). On
 on Windows), used by React Native's debugger, ESLint and `electron-builder`, is
 fixed by `cross-spawn@7` ^7.1.2.
 [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
-(high, `ws`, unbounded automatic pong replies) is fixed by `ws@7` ^7.5.14 for
+(high, `ws`, unbounded automatic pong replies) was fixed by `ws@7` ^7.5.14 for
 React Native and Metro, and by `ws@8` ^8.23.1 for `happy-dom`, which runs the
 renderer tests.
 [GHSA-6jpm-p5cq-9q44](https://github.com/advisories/GHSA-6jpm-p5cq-9q44)
