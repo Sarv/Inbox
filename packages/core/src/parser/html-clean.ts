@@ -35,6 +35,7 @@
 import { decodeHTML } from 'entities';
 import sanitizeHtml from 'sanitize-html';
 
+import { asBrowserReads, commentEnds, sectionsAsWords } from '../utils/browser-markup';
 import { errorDiagnostic } from '../utils/error-diagnostic';
 import { createLogger } from '../utils/logger';
 import { isTrackerImageSrc } from '../utils/tracker-image';
@@ -89,14 +90,23 @@ function imageMarker(attrs: string): string {
  * — found by a scan: that regex, with no `>` left, scanned to the end again
  * from every `<img`, and 50 000 of them held the call for seconds. With no
  * `>` after one `<img`, there is none after any later one either.
+ *
+ * An `<img` in a comment is passed over when the `>` after it is the end of the comment:
+ * without that `>` the comment ran on over the words that follow.
  */
 export function replaceImages(s: string): string {
   const start = /<img\b/gi;
+  let comments: ReadonlySet<number> | undefined;
   let out = '';
   let copied = 0;
   for (let tag = start.exec(s); tag; tag = start.exec(s)) {
     const end = s.indexOf('>', tag.index + tag[0].length);
     if (end === -1) break;
+    comments ??= commentEnds(s);
+    if (comments.has(end)) {
+      start.lastIndex = end + 1;
+      continue;
+    }
     out += s.slice(copied, tag.index) + imageMarker(s.slice(tag.index + tag[0].length, end));
     copied = end + 1;
     start.lastIndex = copied;
@@ -192,6 +202,8 @@ export interface CleanEmailHtmlOptions {
    * Default: false (keep href, lets the LLM see suspicious URLs).
    */
   dropLinkHrefs?: boolean;
+  /** The body is text, not HTML: a `<![CDATA[` in it is words, with all up to its end. */
+  isText?: boolean;
 }
 
 // Hard cap on the raw HTML we feed the cleaner. sanitize-html tokenizes the
@@ -200,6 +212,19 @@ export interface CleanEmailHtmlOptions {
 // truncated to `maxLength` anyway, and the LLM only ever sees a small slice —
 // so trimming the INPUT first bounds the work with no loss of useful signal.
 const MAX_CLEAN_INPUT_CHARS = 200_000; // ~200 KB of HTML
+
+/** CDATA marks, and style sheets up to their end tag, so that a mark in one is not found. */
+const LEFT_CDATA = /<style\b[^]*?(?=<\/style|$)|<!\[CDATA\[/gi;
+
+/**
+ * A mark that `asBrowserReads` left, so that sanitize-html hides nothing behind it: since 2.18.2
+ * it ends every mark at the first `>`, a real section in a drawing's style sheet as well, and a
+ * `<!--` in that one then took the rest of the mail along. There the section becomes text. End
+ * tags stay tags: the `<style` can stand in a comment, and a title left open hides the rest.
+ */
+const leftMark = (found: string): string => found === '<![CDATA['
+  ? '<![cdata['
+  : found.replace(/<!\[CDATA\[[^]*?(?:\]\]>|$)/g, (section) => section.replace(/<(?!\/)/g, '&lt;'));
 
 /**
  * Clean an email's HTML body for an LLM prompt. See file header for
@@ -210,8 +235,12 @@ export function cleanEmailHtmlForLLM(html: string, options: CleanEmailHtmlOption
   if (!s) return '';
   if (s.length > MAX_CLEAN_INPUT_CHARS) s = s.slice(0, MAX_CLEAN_INPUT_CHARS);
 
-  // 1. Pre-pass: collapse <img> tags into markers / drop trackers before
-  //    sanitize-html strips the attributes we need to make that call.
+  // 1. Pre-pass: end comments where the reader's browser ends them, then
+  //    collapse <img> tags into markers / drop trackers before sanitize-html
+  //    strips the attributes we need to make that call. A CDATA mark that is
+  //    left stands in what the older of the two parsers takes for text: in a
+  //    style sheet it is text here too, anywhere else a comment.
+  s = options.isText ? sectionsAsWords(s) : asBrowserReads(s).replace(LEFT_CDATA, leftMark);
   s = replaceImages(s);
 
   // 2. sanitize-html does the heavy lifting: it strips <style>/<script>/

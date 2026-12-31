@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { composeAiTurns } from '../../../../src/components/email-detail/ai-view-compose';
-import { polishEntriesOf, threadTurns } from '../../../../src/components/email-detail/chat-message-adapter';
+import { polishEntriesFromText, polishEntriesOf, threadTurns } from '../../../../src/components/email-detail/chat-message-adapter';
 import { buildPolishThreadContext, htmlToPlainTextForPrompt, type PolishEntry } from '../../../../src/services/ai-service';
 import { email, ME } from '../components/email-detail/email-fixture';
 import {
@@ -115,6 +115,14 @@ describe('buildPolishThreadContext — from the chat turns', () => {
     expect(transcript).toContain('[Me (you)]');
     expect(transcript).not.toContain('Ghost');
     expect(buildPolishThreadContext({ entries: [], currentUserEmail: ME })).toBe('');
+  });
+});
+
+describe('buildPolishThreadContext — from the stored text', () => {
+  // Regression: the text of a message was read as HTML once more, and the AI did not see what stands behind a CDATA mark in it.
+  it('holds the words of a message as they are', () => {
+    const entries = polishEntriesFromText([email({ id: 'e1', cleanBody: 'Use <![CDATA[ in the feed.\nIs that right?' })]);
+    expect(buildPolishThreadContext({ entries, currentUserEmail: ME })).toContain('Use <![CDATA[ in the feed.\nIs that right?');
   });
 });
 

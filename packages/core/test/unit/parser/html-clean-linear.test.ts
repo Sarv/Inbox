@@ -33,6 +33,7 @@ const sanitizeHtml = (await import('sanitize-html')).default as unknown as (html
 const { HTML_MAIL_CORPUS, randomHtmlBodies } = await import('../../../src/test-support/html-mail-corpus');
 const { measureParserStackWork } = await import('../../../src/test-support/parser-stack-work');
 const { cleanEmailHtmlForLLM, collapseBlankLines, replaceImages, unwrapSpanAndSmall } = await import('../../../src/parser/html-clean');
+const { asBrowserReads } = await import('../../../src/utils/browser-markup');
 const { isMailgunOpenPixel } = await import('../../../src/utils/tracker-image');
 
 // ── The cleaner as it was before the fix, verbatim: the reference ──────────
@@ -59,7 +60,9 @@ function cleanAsBefore(html: string, options: { maxLength?: number; dropLinkHref
   let s = html || '';
   if (!s) return '';
   if (s.length > 200_000) s = s.slice(0, 200_000);
-  s = oldReplaceImages(s);
+  // CHANGED on purpose: a CDATA section that a drawing does not show is left out in front of sanitize-html. Of all
+  // the bodies here it is in two, `<svg><![CDATA[raw…`; the others come out of this as they went in.
+  s = oldReplaceImages(asBrowserReads(s));
   s = sanitizeHtml(s, {
     allowedTags: ['p', 'br', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'blockquote', 'pre', 'code', 'b', 'strong', 'i', 'em', 'u', 's', 'strike', 'mark', 'sub', 'sup', 'small', 'hr', 'a'],
     allowedAttributes: { a: options.dropLinkHrefs ? [] : ['href'] },
@@ -308,6 +311,8 @@ describe('the text passes are linear on hostile text', () => {
     const tags = '<img'.repeat(100_000);
     expect(replaceImages(tags)).toBe(tags);
     expect(replaceImages(`<img src="https://cdn.example.com/a.png">${tags}`)).toBe(` [image] ${tags}`);
+    const comments = '<!-- '.repeat(400_000);
+    expect(replaceImages(`<img src="https://cdn.example.com/a.png">${comments}`)).toBe(` [image] ${comments}`);
   });
 
   it('tests a src of `mailgun` repeated in one pass', () => {

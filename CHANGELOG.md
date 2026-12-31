@@ -24,11 +24,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still being typed in that field, the person you had just removed came back a
   moment later. The same happened to the people in Cc when you changed from
   Reply All to Reply.
+- **Three unusual marks in an email's HTML no longer hide words from the app.**
+  You could read the words after such a mark in the email, but they could be
+  missing from the preview in the list, from search, from the AI and from the
+  spam filter. A link to a false bank page behind such a mark came through
+  without a warning. The app now reads such an email the way it is shown. Email
+  that is on your computer already keeps its old preview and search text; the
+  link warning is right for it at once.
+- **Links and pictures in an email stay as the sender wrote them.** A link whose
+  address had `target=` or `rel=` in it opened the wrong page. A picture with a
+  `>` in its description was missing, with a piece of code in its place. And a
+  link that the sender had hidden in the description of a picture could show in
+  the email, without a warning if it was a false one.
+- **A click on an email address in an email opens your mail program.** The email
+  went blank instead, and nothing opened. The same happened with a link in a
+  picture that has several of them, and with a link to another place in the same
+  email, such as "Back to top", which now goes there.
 
 ### Security
-- **AI sorting and the AI's own reply drafts no longer miss words that you see.** A
-  sender could put a mark in an email after which some of its words were shown to
-  you but not given to the AI.
 - **Updated parts that read mail, unpack extensions and check for updates.**
   Security notices were published for them in the last days of December. None of
   the serious ones could be used against Sarv Inbox.

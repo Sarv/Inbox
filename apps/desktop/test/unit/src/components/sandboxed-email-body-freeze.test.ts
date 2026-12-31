@@ -25,6 +25,14 @@ const HOSTILE: Record<string, (n: number) => string> = {
   'unclosed <a ': (n) => '<a '.repeat(n / 3),
   'unclosed <img': (n) => '<img'.repeat(n / 4),
   'unclosed <img src': (n) => '<img src="'.repeat(n / 10),
+  "unclosed <a href='": (n) => "<a href='".repeat(n / 9),
+  'unclosed <a href="': (n) => '<a href="'.repeat(n / 9),
+  'names in one <img': (n) => `<img ${'a '.repeat(n / 2)}`,
+  'values in one <a': (n) => `<a ${'a="b"'.repeat(n / 5)}`,
+  'spaces in one <a': (n) => `<a x${' '.repeat(n)}`,
+  'spaces behind an address': (n) => `<a>https://x.example/${'-'.repeat(n / 2)}y${' '.repeat(n / 2)}`,
+  'slashes in one <img': (n) => `<img${'/'.repeat(n)}`,
+  '<a> with a `target`': (n) => '<a href=x target=y>'.repeat(n / 19),
   'unclosed <link': (n) => '<link'.repeat(n / 5),
   'unclosed <link rel': (n) => '<link rel=x'.repeat(n / 11),
   'unclosed <font': (n) => '<font'.repeat(n / 5),
@@ -120,13 +128,13 @@ describe('ordinary mail is transformed exactly as before', () => {
   });
 
   it('repairs bare links and makes links open externally', () => {
-    expect(fixBareLinks('<a>https://x.example/p</a>')).toBe('<a href="https://x.example/p">https://x.example/p</a>');
-    expect(forceLinksExternal('<a href="https://e.com">e</a>')).toBe('<a rel="noopener noreferrer" target="_blank" href="https://e.com">e</a>');
-    expect(forceLinksExternal('<a href="mailto:a@b.c">m</a>')).toBe('<a href="mailto:a@b.c">m</a>');
+    expect(fixBareLinks('<a>https://x.example/p</a>')).toBe('<a href=https://x.example/p>https://x.example/p</a>');
+    expect(forceLinksExternal('<a href="https://e.com">e</a>')).toBe('<a rel=noreferrer target=_blank href="https://e.com">e</a>');
+    expect(forceLinksExternal('<a href="#a">m</a>')).toBe('<a href="#a">m</a>');
   });
 
-  it('lazy-loads images, keeping explicit attributes', () => {
-    expect(makeImagesNonBlocking('<img src="a.png" loading=eager>')).toBe('<img src="a.png" loading=eager decoding="async" referrerpolicy="no-referrer">');
+  it('lazy-loads images', () => {
+    expect(makeImagesNonBlocking('<img src="a.png">')).toBe('<img loading=lazy decoding=async referrerpolicy=no-referrer src="a.png">');
   });
 
   it('peels trailing dead space', () => {
@@ -139,13 +147,11 @@ describe('ordinary mail is transformed exactly as before', () => {
     expect(convertToEmailHtml('<ul class="x"><li data-a="1">a</li></ul>')).toContain('<ul style="margin: 0 0 10px; padding-left: 24px; list-style-type: disc;">');
   });
 
-  // KNOWN, DELIBERATE divergence: a tag whose attribute contains a raw '<'
-  // (invalid HTML — it should be &lt;) is no longer matched, because tag scans
-  // now stop at the next '<' to stay linear. Only cosmetic rewrites are skipped
-  // for such a tag; scripts still can't run (sandboxed frame) and remote
-  // resources are still blocked by the frame's CSP.
-  it('leaves a tag with a raw "<" in an attribute untouched (documented limitation)', () => {
-    expect(makeImagesNonBlocking('<img alt="a<b" src="x.png">')).toBe('<img alt="a<b" src="x.png">');
+  // A tag whose attribute contains a raw '<' (invalid HTML — it should be &lt;)
+  // is not read to its end, because tag scans stop at the next '<' to stay
+  // linear. What is added stands in front, so a picture gets it all the same.
+  it('reaches a picture with a raw "<" in an attribute', () => {
+    expect(makeImagesNonBlocking('<img alt="a<b" src="x.png">')).toBe('<img loading=lazy decoding=async referrerpolicy=no-referrer alt="a<b" src="x.png">');
     expect(estimateInitialHeight('<img alt="a<b" src="x.png">')).toBeGreaterThan(0);
   });
 });

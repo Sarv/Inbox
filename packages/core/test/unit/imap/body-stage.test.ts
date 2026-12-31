@@ -39,6 +39,44 @@ describe('bodyStage', () => {
     expect(result.score).toBe(2);
   });
 
+  // Regression: a mark in front of them (`<![CDATA[ x >`, `<!-- --!>`, `<!>`) hid a false bank
+  // link and the words of a lottery scam from the filter, and showed both to the reader.
+  it.each(['<![CDATA[ x >', '<!-- x --!>', '<!>'])('scores what stands after %s', (mark) => {
+    const shown = '<a href="https://evil.example/x">https://yourbank.example</a><p>You have won the lottery, claim your prize money.</p>';
+    const input = { subject: 'Hello', contentType: 'html', cleanBody: '' } as const;
+    const plain = bodyStage({ ...input, rawBody: `<p>Hi</p>${shown}` });
+    expect(plain.reasons.map((r) => r.id)).toContain('link-display-mismatch');
+    expect(bodyStage({ ...input, rawBody: `<p>Hi</p>${mark}${shown}` })).toEqual(plain);
+  });
+
+  /**
+   * Breaks: a mail that is read in several ways is counted several times. The line of hidden text that every newsletter
+   * starts with is then more than the filter lets pass, and the user is told of 180 hidden letters where there are 60.
+   */
+  it('counts hidden text once in a mail that can be read in several ways', () => {
+    const mail = (doubt: string): string =>
+      `<div style="display:none">${'Our news for you. '.repeat(4)}</div>${doubt}<h1>Blog</h1><div><![CDATA[<p>We opened a new shop.</p>]]></div>`;
+    const input = { subject: 'Hello', contentType: 'html', cleanBody: '' } as const;
+    expect(bodyStage({ ...input, rawBody: mail('') })).toMatchObject({ score: 0, reasons: [] });
+    expect(bodyStage({ ...input, rawBody: mail('<svg><p></p></svg>') })).toMatchObject({ score: 0, reasons: [] });
+  });
+
+  // Breaks: of the ways a mail can be read, the filter takes the first one and not the worst. Only in the last is the bank the text of the link.
+  it('scores the worst way to read a mail', () => {
+    const input = { subject: 'Hello', contentType: 'html', cleanBody: '' } as const;
+    const link = (section: string): string => `<p>Hi</p><a href="https://evil.example/x"><svg><p/><text><![CDATA[${section}]]></text></svg></a>`;
+    for (const section of ['https://yourbank.example', '<b>https://yourbank.example', 'https://yourbank.example <!--']) {
+      expect(bodyStage({ ...input, rawBody: link(section) }).reasons.map((r) => r.id)).toEqual(['link-display-mismatch']);
+    }
+    expect(bodyStage({ ...input, rawBody: link('Our shop') }).score).toBe(0);
+  });
+
+  // Breaks: the data that a drawing program leaves in a logo costs honest mail points.
+  it('scores nothing in a logo that is not drawn', () => {
+    const logo = '<svg><metadata><![CDATA[<x:xmpmeta xmlns:x="adobe:ns:meta/">www.adobe.com</x:xmpmeta>]]></metadata><path d="M0 0"/></svg>';
+    expect(bodyStage({ subject: 'Hello', contentType: 'html', cleanBody: '', rawBody: `<a href="https://www.example.org/">${logo}</a><p>Hi Asha, see you at three.</p>` }).score).toBe(0);
+  });
+
   // Regression: `rawBody` holds HTML only when content_type says so — for a
   // text/plain message it is the prose itself. Handed to the HTML extractor,
   // anything a person typed in angle brackets would be parsed as markup and

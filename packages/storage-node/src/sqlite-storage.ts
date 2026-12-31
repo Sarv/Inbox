@@ -2569,13 +2569,13 @@ export class SQLiteStorage implements IEmailStorage {
   getEmailsPendingLinkReputation(limit: number): Array<{
     id: string; uid: number; folderId: string; folderPath: string; tags: string;
     fromAddress: string; spamScore: number; spamReasons: string | null;
-    spamUserVerdict: 'spam' | 'ham' | null; rawBody: string | null;
+    spamUserVerdict: 'spam' | 'ham' | null; rawBody: string | null; contentType: 'text' | 'html' | 'multipart';
   }> {
     this.ensureInitialized();
     return this.db!.prepare(
       `SELECT e.id, e.uid, e.folder_id AS folderId, f.path AS folderPath, e.tags,
               e.from_address AS fromAddress, e.spam_score AS spamScore, e.spam_reasons AS spamReasons,
-              e.spam_user_verdict AS spamUserVerdict, ${rawBodyExpression('e')} AS rawBody
+              e.spam_user_verdict AS spamUserVerdict, ${rawBodyExpression('e')} AS rawBody, e.content_type AS contentType
        FROM emails e INDEXED BY ${LINK_REPUTATION_PENDING_INDEX} JOIN folders f ON f.id = e.folder_id
        WHERE ${withServerUid(linkReputationPending('e.'), 'e.')}
        ORDER BY e.date DESC LIMIT ?`,

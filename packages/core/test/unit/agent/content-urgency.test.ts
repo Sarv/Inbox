@@ -17,6 +17,12 @@ import type { EmailRecord } from '../../../src/types/models';
 // below the ~180 ms the old regexes need even on the CAPPED 20 K text, so it
 // catches a regex revert on its own, not only a cap revert.
 
+// Regression: a mail that quotes a CDATA section with an open <style> in it lost all that follows, the deadline too.
+it('finds the deadline after a CDATA section that somebody writes about', () => {
+  const body = 'The template has <![CDATA[<div><style>p{}</div>]]> in it. The deadline is Friday. Can you approve it?';
+  expect(computeContentUrgency('Template', body, 'Asha')).toMatchObject({ hasDeadline: true, hasDirectQuestion: true });
+});
+
 /** Wall-clock ms of `fn`. */
 function timed(fn: () => void): number {
   const start = performance.now();

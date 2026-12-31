@@ -44,6 +44,7 @@ import {
 } from '@sarv-in/mailguard';
 import {
   accountLogLabel,
+  asBrowserReads,
   SPAM_THRESHOLD,
   conversationFoldersOf,
   createLogger,
@@ -191,7 +192,7 @@ export interface ReputationStorage extends LateFilingStorage {
   getEmailsPendingLinkReputation(limit: number): Array<{
     id: string; uid: number; folderId: string; folderPath: string; tags: string;
     fromAddress: string; spamScore: number; spamReasons: string | null;
-    spamUserVerdict: 'spam' | 'ham' | null; rawBody: string | null;
+    spamUserVerdict: 'spam' | 'ham' | null; rawBody: string | null; contentType: 'text' | 'html' | 'multipart';
   }>;
   countEmailsPendingLinkReputation(): number;
   applyLinkReputationBatch(rows: Array<{ id: string; spamScore: number; spamReasons: string }>, checkedAtSec: number): number;
@@ -410,7 +411,9 @@ export async function runReputationPass(deps: ReputationPassDeps): Promise<Reput
       const linkDomainsOf = new Map<string, string[]>();
       for (const row of rows) {
         await breathe();
-        linkDomainsOf.set(row.id, linkDomains(row.rawBody, { exclude: [registrableDomain(senderDomainOf(row.fromAddress))] }));
+        // Only a page is shown as a browser reads it. A text mail is shown as it is written.
+        const body = row.rawBody && row.contentType !== 'text' ? asBrowserReads(row.rawBody) : row.rawBody;
+        linkDomainsOf.set(row.id, linkDomains(body, { exclude: [registrableDomain(senderDomainOf(row.fromAddress))] }));
       }
       const asked = [...new Set([...linkDomainsOf.values()].flat())];
       let result: ReputationResult = { provider: links?.providerName ?? 'none', ips: new Map(), domains: new Map() };

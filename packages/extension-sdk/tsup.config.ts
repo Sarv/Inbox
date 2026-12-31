@@ -10,7 +10,7 @@ import { defineConfig } from 'tsup';
  * self-contained: `EmailRecord`, `ExtensionContext` and the tag helpers are
  * written into `dist/` with no dangling import left behind.
  *
- * The two real dependencies stay external so npm installs them normally; they
+ * The real dependencies stay external so npm installs them normally; they
  * are only reachable through the `/text` entry point.
  */
 export default defineConfig({
@@ -18,7 +18,7 @@ export default defineConfig({
   format: ['cjs', 'esm'],
   dts: { resolve: true },
   noExternal: [/^@sarvinbox\/core/],
-  external: ['html-to-text', '@sarv-in/mailguard'],
+  external: ['html-to-text', 'htmlparser2', '@sarv-in/mailguard'],
   splitting: false,
   sourcemap: true,
   clean: true,

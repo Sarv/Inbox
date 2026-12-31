@@ -20,10 +20,11 @@ export function isMailtoLink(url: string): boolean {
 /**
  * Whether the app hands a link from a message to the browser.
  *
- * Not an in-document jump (`#…`), which has nowhere to go once the body is
- * framed, and not `mailto:`, which is never a web page. Where a `mailto:` goes
- * instead is each view's call: the standard view leaves it to the frame's
- * default action; the chat view does nothing with it.
+ * Not an in-document jump (`#…`), which the standard view follows itself
+ * (`followJump`), and not `mailto:`, which is never a web page. Where a
+ * `mailto:` goes instead is each view's call: the standard view asks for a
+ * window, which main hands to the mail program; the chat view does nothing
+ * with it.
  */
 export function opensExternally(url: string): boolean {
   return !!url && !url.startsWith('#') && !isMailtoLink(url);

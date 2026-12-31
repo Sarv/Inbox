@@ -17,6 +17,7 @@ import pRetry, { AbortError } from 'p-retry';
 
 import { AI_REQUEST_TIMEOUT_CODE } from '../utils/ai-error';
 import { aiApiKeyHeaders, buildAIAuthHeaders, buildAIChatRequestOptions, effectiveAIBaseUrl } from '../utils/ai-provider-auth';
+import { asBrowserReads } from '../utils/browser-markup';
 import { isGeneratedCategorySlug } from '../utils/category-slug';
 import { MAX_MESSAGE_BYTES } from '../utils/json-size';
 import { logger } from '../utils/logger';
@@ -342,9 +343,9 @@ export function buildSecurityContext(email: SecuritySourceRow): EmailSecurityCon
   const overruled = email.spamUserVerdict === 'ham';
   const verdict = overruled ? null : spamVerdict(email.spamScore);
   const reasons = overruled ? [] : parseSpamReasons(email.spamReasons);
-  const html = email.contentType === 'html' ? (email.rawBody ?? null) : null;
+  const html = email.contentType === 'html' && email.rawBody ? asBrowserReads(email.rawBody) : null;
   const deceptiveLinks = linkMismatches(html);
-  const domains = linkDomains(email.rawBody ?? null, {
+  const domains = linkDomains(html ?? email.rawBody ?? null, {
     exclude: [domainOfAddress(email.fromAddress)],
     max: LINK_DOMAINS_SHOWN,
   });

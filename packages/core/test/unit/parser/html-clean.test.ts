@@ -12,6 +12,58 @@ import { OUTLOOK_REPLY_HTML } from './fixtures/outlook-reply';
 //   2. SIGNAL — the structural cues the LLM needs survive, and the noise
 //      (styles, trackers, base64 images, MSO markup) does not.
 
+// Breaks: a sender shows the user words that the AI never gets. (sanitize-html's own parser
+// knows `--!>`, `<!>` and a drawing: for those, the rewrite in front of it must spoil nothing.)
+describe('cleanEmailHtmlForLLM — words after a comment that a browser ends earlier', () => {
+  it.each([
+    ['a CDATA mark', '<p>Pay today <![CDATA[ x > but only if the goods arrived. ]]> Thanks</p>', '<p>Pay today but only if the goods arrived. ]]> Thanks</p>'],
+    ['--!>', '<p>Pay today <!-- x --!>but only if the goods arrived.</p>', '<p>Pay today but only if the goods arrived.</p>'],
+    ['<!>', '<p>Pay today <!>but only if the goods arrived.</p>', '<p>Pay today but only if the goods arrived.</p>'],
+    ['a CDATA mark after a drawing', '<svg><path/></svg><p>one</p><![CDATA[ x > shown', '<p>one</p> shown'],
+    // Whether that is a comment or text is not certain, so the mail is read in every way.
+    ['a CDATA mark after a drawing that a paragraph ends', '<svg><p>one</p><![CDATA[ x > shown', '<p>one</p> x shown\n<p>one</p>\n<p>one</p> x > shown'],
+    ['two of them that are not the same', '<svg><p/><text><![CDATA[ > <head> ]]><![CDATA[ > one ]]>shown', 'shown\n > <head> > one shown'],
+    ['a CDATA mark after a title that is still open to the older parser only', '<p>Hi</p><svg><title></svg><![CDATA[>shown', '<p>Hi</p>shown'],
+    ['a CDATA section in the style sheet of a drawing', '<p>Hi</p><svg><style><![CDATA[ .a > .b </b><!-- ]]></style></svg>shown', '<p>Hi</p>shown'],
+    ['one in a style sheet never closed', '<p>Hi</p><svg><style><![CDATA[ .a > .b </b><!-- ]]></svg>shown', '<p>Hi</p>shown'],
+    ['a mark in the style sheet of the page', '<p>Hi</p><style><![CDATA[ .a > .b </style>shown', '<p>Hi</p>shown'],
+    ['an image in the mark', '<p>Pay today <![CDATA[ <img > but only if the goods arrived.</p><p>next</p>', '<p>Pay today but only if the goods arrived.</p><p>next</p>'],
+    ['an image right after a comment', '<p>Hi<!-- x --><img src="https://shop.example/a.png" width="300"> there</p>', '<p>Hi [image] there</p>'],
+    ['an image at the start of a comment', '<p>Pay today <!--<img --> but only if.</p><p>next</p>', '<p>Pay today but only if.</p><p>next</p>'],
+    ['an image in a comment', '<p>Pay today <!-- <img --> but only if the goods arrived.</p><p>next</p>', '<p>Pay today but only if the goods arrived.</p><p>next</p>'],
+    ['an image in a declaration', '<p>Pay today <!x <img > but only if the goods arrived.</p>', '<p>Pay today but only if the goods arrived.</p>'],
+    ['an image in a <?', '<p>Pay today <?x <img > but only if the goods arrived.</p>', '<p>Pay today but only if the goods arrived.</p>'],
+    ['an image in a </1', '<p>Pay today </1 <img > but only if the goods arrived.</p>', '<p>Pay today but only if the goods arrived.</p>'],
+    ['an image after two comments', '<p>Hi<!-- a --><!-- b --><img src="https://shop.example/a.png" width="300"> there</p>', '<p>Hi [image] there</p>'],
+    ['an image after a frame with a comment never closed', '<iframe src="/v"><!-- video </iframe><img src="https://shop.example/a.png" width="300"><p>Hi</p><!-- y --><p>End</p>', '[image] <p>Hi</p><p>End</p>'],
+    ['an image after a <!-- that is none', '<style><!-- .a { color: red } </style><p title="<!--">Hi <img src="https://shop.example/a.png" width="300"> there</p><!-- x -->', '<p>Hi [image] there</p>'],
+    ['a comment never closed', '<p>Pay today</p><!-- <img src="https://shop.example/a.png" width="300">', '<p>Pay today</p>'],
+    ['the data of a drawing program, which is never drawn', '<svg><metadata><![CDATA[<x a="b"> data ]]></metadata></svg><p>Hi</p>', '<p>Hi</p>'],
+    ['a drawing', '<p>Pay today</p><svg><text><![CDATA[ > <style> ]]></text></svg><p>but only if</p>', '<p>Pay today</p> > <style> <p>but only if</p>'],
+  ])('keeps them: %s', (_what, html, text) => {
+    expect(cleanEmailHtmlForLLM(html)).toBe(text);
+  });
+
+  // Breaks: a `<style` in a comment makes text of the end tag of a title, and the title hides the rest of the mail from the AI.
+  it('keeps the words after a title that ends in a mark', () => {
+    expect(cleanEmailHtmlForLLM('<p>Hi</p><svg><!--<style>--><title><![CDATA[ > x</title></svg><p>shown</p>')).toContain('shown');
+  });
+
+  // Regression: they stood behind the whole mail, once or twice, where the 1,000 letters that the AI is given were over.
+  it('gives the AI the words of a drawing in their place when it is not certain that it is one', () => {
+    const mail = `<svg><p/><text><![CDATA[Pay 5,000 by Friday]]></text></svg>${'<p>Ordinary words.</p>'.repeat(100)}`;
+    expect(cleanEmailHtmlForLLM(mail, { maxLength: 1000 })).toContain('Pay 5,000 by Friday');
+  });
+
+  // Breaks: a text mail that quotes a CDATA section with an open <style> in it loses all that follows on the way to the AI.
+  it('reads no text mail as a browser reads a page', () => {
+    const mail = 'It has <![CDATA[<div><style>p{}</div>]]> in it. Can you approve it?';
+    expect(cleanEmailHtmlForLLM(mail, { isText: true })).toBe(mail);
+    expect(cleanEmailHtmlForLLM('Use <![CDATA[ in the feed. Can you approve it?', { isText: true })).toBe('Use <![CDATA[ in the feed. Can you approve it?');
+    expect(cleanEmailHtmlForLLM(mail)).toBe('It has');
+  });
+});
+
 describe('cleanEmailHtmlForLLM — active content is stripped', () => {
   it('drops <script> blocks together with their code', () => {
     const out = cleanEmailHtmlForLLM('<p>before</p><script>alert("xss");window.x=1</script><p>after</p>');

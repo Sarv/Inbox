@@ -32,6 +32,12 @@ describe('ReplyStyleAnalyzer — reply body cleaning', () => {
     expect(profile.greetingPatterns).toEqual(['Hi Sam,']);
   });
 
+  // Breaks: the sample ends at a CDATA section the user wrote about.
+  it('keeps what follows a CDATA section in the words of a reply', async () => {
+    const profile = await new ReplyStyleAnalyzer().analyzeStyle([sent({ cleanBody: 'Hi Sam,\nit has <![CDATA[<b><style>]]> in it. See you Tuesday.' })]);
+    expect(profile.sampleReplies[0].body).toContain('See you Tuesday.');
+  });
+
   // Breaks: one sent mail quoting a crafted body of unclosed `<` stalls the
   // style analysis for seconds — the regex strip is back.
   it('cleans a body of 200 K unclosed "<" at once', async () => {

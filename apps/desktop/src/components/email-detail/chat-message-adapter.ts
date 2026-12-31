@@ -188,6 +188,7 @@ export function polishEntriesFromText(emails: readonly EmailRecord[]): PolishEnt
     address: email.fromAddress || '',
     date: email.date,
     body: truncateMiddle(email.cleanBody ?? '', POLISH_TEXT_CHARS),
+    isText: true,
   }));
 }
 

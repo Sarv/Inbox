@@ -64,7 +64,7 @@ export function computeContentUrgency(
   body: string,
   userName: string,
 ): ContentUrgencySignal {
-  const text = stripHtmlTags(`${subject}\n${body}`.slice(0, MAX_URGENCY_TEXT_CHARS));
+  const text = stripHtmlTags(`${subject}\n${body}`.slice(0, MAX_URGENCY_TEXT_CHARS), { isText: true });
   const textLower = text.toLowerCase();
 
   const hasDeadline = DEADLINE_PATTERNS.some(p => p.test(text));

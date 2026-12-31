@@ -40,6 +40,7 @@ import {
   type SpamReason,
 } from '@sarv-in/mailguard';
 
+import { browserReadings } from '../utils/browser-markup';
 import { parseAddresses } from '../utils/email-address';
 
 /** A parsed body in the shape this app stores it. */
@@ -95,16 +96,19 @@ export function recipientDomainsOf(...lists: ReadonlyArray<string | null | undef
  * the header stage keeps, so a caller can run it wherever a body turns up.
  */
 export function bodyStage(input: BodyStageInput): SpamAssessment {
-  const html = input.contentType === 'html' ? input.rawBody : null;
+  const readings = input.contentType === 'html' && input.rawBody ? browserReadings(input.rawBody) : [null];
   // Both parts are offered: the library prefers the HTML's own words and falls
   // back to the text, which is what rescues an HTML body that extracts to
   // nothing (a single tracking pixel, a mail that is one image).
-  const content = assessContentSignals({
+  const assessments = readings.map((html) => assessContentSignals({
     subject: input.subject,
     text: input.cleanBody,
     html,
     recipientDomains: input.recipientDomains,
-  });
+  }));
+  // A mail that can be read in several ways is what the worst of them is. Never all in one: what the filter counts
+  // (hidden text, capitals) would be counted once for each.
+  const content = assessments.reduce((worst, next) => (next.score > worst.score ? next : worst));
   return mergeAssessments(content, input.attachments);
 }
 

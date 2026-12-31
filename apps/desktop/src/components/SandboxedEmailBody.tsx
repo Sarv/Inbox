@@ -22,6 +22,7 @@ import { DARK_PAPER, applyEmailDarkMode } from '../utils/email-dark-mode';
 import { withLeadingCsp } from '../utils/email-frame-csp';
 import { collapseExcessBlankSpace, htmlLooksDesigned, trimTrailingWindowed } from '../utils/email-html';
 import { replaceUpToLastClose, stripBlockingResources, sweepActiveTags } from '../utils/email-strip';
+import { addToStartTags, readLink } from '../utils/email-tags';
 import { createFrameGrowth, FRAME_PAGE_CSS, messageFrameHeight, withFixedWindowHeights } from '../utils/message-frame-height';
 import { oncePerFrame, type FrameWork } from '../utils/once-per-frame';
 import { openExternalLink, opensExternally } from '../utils/open-external';
@@ -647,6 +648,9 @@ export function buildSrcdoc(html: string, themeCss: string, normalize: boolean, 
   return withLeadingCsp(`<!DOCTYPE html><html><head>${themeStyle}</head><body>${cleaned}</body></html>`, allowRemoteImages);
 }
 
+/** The link, or the piece of an image map, that a click inside the framed body landed on. */
+const linkAt = (target: EventTarget | null): Element | null => (target as Element | null)?.closest('a, area') ?? null;
+
 /**
  * The link a click inside the framed body landed on, when the app opens it —
  * or null, to leave the click to the frame's own default action.
@@ -656,23 +660,55 @@ export function buildSrcdoc(html: string, themeCss: string, normalize: boolean, 
  * copy of it that checked `mailto:` in lower case only, so a sender's
  * `MAILTO:` link was taken for a web link and sent down the browser path that
  * `mailto:` never takes. Both spellings now go the same way: left to the
- * frame's default action, which the main process's navigation policy routes
- * to the system mail handler.
+ * default action, which is a window-open request (forceLinksExternal) that the
+ * main process hands to the system mail handler.
  *
  * An anchor with no `href` whose text is a URL counts as that URL —
  * plaintext-converted mail often wraps a bare address that way.
  */
 export function frameLinkToOpen(target: EventTarget | null): string | null {
-  let el = target as Element | null;
-  while (el && el.tagName !== 'A') el = el.parentElement;
-  if (!el) return null;
-  let href = el.getAttribute('href');
+  const link = linkAt(target);
+  if (!link) return null;
+  let href = link.getAttribute('href')?.trim();
   if (!href) {
-    const text = (el.textContent || '').trim();
+    const text = (link.textContent || '').trim();
     if (/^https?:\/\//.test(text)) href = text;
   }
   return href && opensExternally(href) ? href : null;
 }
+
+/**
+ * Whether a click landed on a link to a place in the same message (`#prices`),
+ * which is then brought into sight.
+ *
+ * The frame cannot do that itself: a framed message has no address of its own,
+ * so `#prices` is a place on the APP's page, and that page took the place of the
+ * message.
+ */
+export function followJump(target: EventTarget | null): boolean {
+  const link = linkAt(target);
+  const href = link?.getAttribute('href')?.trim();
+  if (!link || href === undefined || (href !== '' && !href.startsWith('#'))) return false;
+  const page = link.ownerDocument;
+  const name = href.slice(1);
+  const place = [name, decoded(name)].map((one) => page.getElementById(one) ?? page.getElementsByName(one)[0]).find(Boolean);
+  (place ?? (/^(?:top)?$/i.test(name) ? page.body : null))?.scrollIntoView();
+  return true;
+}
+
+function decoded(name: string): string {
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+/**
+ * An address that is all of a link's text. One with quotes or spaces in it is left to the click listener, and so is one
+ * whose end would close the comment (`-->`, `--!>`) or the section (`]]>`) that the link may stand in.
+ */
+const BARE_ADDRESS = /(https?:\/\/[^\s<>"'`]*[^\s<>"'`\-!\]])[ \t\n\f\r]*<\/a>/iy;
 
 /**
  * Add href to <a> tags that wrap a URL in their text but have no href —
@@ -681,7 +717,13 @@ export function frameLinkToOpen(target: EventTarget | null): string | null {
  */
 /** Exported for tests (pure HTML transform). */
 export function fixBareLinks(html: string): string {
-  return html.replace(/<a(?![^<>]*href)([^<>]*)>(https?:\/\/[^<]+)<\/a>/gi, '<a href="$2"$1>$2</a>');
+  return addToStartTags(html, 'a', (from) => {
+    const { href, end } = readLink(html, from);
+    if (href !== undefined || end === -1) return '';
+    BARE_ADDRESS.lastIndex = end;
+    const address = BARE_ADDRESS.exec(html)?.[1];
+    return address ? `href=${address}` : '';
+  });
 }
 
 /**
@@ -704,53 +746,27 @@ export function fixBareLinks(html: string): string {
  * JavaScript in this component has to run at all, and `allow-popups` is already
  * in the sandbox so the request is permitted to reach that handler.
  *
- * `rel="noopener noreferrer"` because the target must never get a handle back
- * to this frame, and a mail's link should not leak the referrer.
+ * `rel=noreferrer` because the target must never get a handle back to this frame
+ * (it includes `noopener`), and a mail's link should not leak the referrer. The
+ * sender's own `rel` or `target` comes second, and does not count.
+ *
+ * `mailto:` too, and the links of an image map. In a release the page's own
+ * content security policy lets a frame go to no such address, before any guard
+ * in main is asked: the message was gone and nothing opened. A window-open
+ * request goes to main's external-link gate, which hands a `mailto:` to the
+ * system mail handler.
  *
  * `href` is deliberately KEPT. Stripping it would neutralise navigation too,
  * but browsers style and expose `a[href]` specially: the link would lose its
  * affordance, its hover URL, and "Copy link address".
  */
 export function forceLinksExternal(html: string): string {
-  // Match the WHOLE open tag, not the run up to `href=`. An earlier version
-  // captured only as far as `href=`, so the guard below was inspecting a string
-  // that stopped before the href VALUE — it could never see `#` or `mailto:`
-  // and never fired. In-page anchors were being turned into popup requests that
-  // setWindowOpenHandler then denied, which silently broke jump links inside an
-  // email; a `target` appearing after `href` was also missed, emitting a second
-  // one. Matching the full tag is what makes the rules below actually apply.
-  return html.replace(/<a\s([^<>]*?)(\/?)>/gi, (tag, attrs: string, selfClose: string) => {
-    const href = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attrs);
-    const url = (href?.[1] ?? href?.[2] ?? href?.[3] ?? '').trim();
-    // No href: nothing to navigate, leave the markup untouched.
-    if (!url) return tag;
-    // `#anchor` scrolls within the body and `mailto:` belongs to the OS handler
-    // (the click listener and setWindowOpenHandler both route it). Neither
-    // should become a popup — forcing _blank on `#` breaks jump links outright,
-    // because a window-open of a fragment is denied and simply does nothing.
-    if (/^(#|mailto:)/i.test(url)) return tag;
-
-    let next = attrs;
-    // Replace an existing target rather than adding a second one; duplicate
-    // attributes are invalid and leave the outcome to parser tie-breaking.
-    next = /\btarget\s*=/i.test(next)
-      ? next.replace(/\btarget\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, 'target="_blank"')
-      : `target="_blank" ${next}`;
-    // Merge into an existing rel rather than skipping it. `noopener` must not
-    // be optional just because the mail already carried a `rel="nofollow"`:
-    // today the popup is denied outright by setWindowOpenHandler so there is no
-    // window to leak an opener to, but that is a property of the backstop, and
-    // this attribute should not depend on the backstop staying that way.
-    const rel = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(next);
-    if (!rel) {
-      next = `rel="noopener noreferrer" ${next}`;
-    } else {
-      const have = new Set((rel[1] ?? rel[2] ?? rel[3] ?? '').toLowerCase().split(/\s+/).filter(Boolean));
-      for (const token of ['noopener', 'noreferrer']) have.add(token);
-      next = next.replace(rel[0], `rel="${[...have].join(' ')}"`);
-    }
-    return `<a ${next.trim()}${selfClose}>`;
-  });
+  return ['a', 'area'].reduce((page, name) => addToStartTags(page, name, (from) => {
+    const { href, end } = readLink(page, from);
+    // Without an address there is nothing to open, unless the rest of the tag could not be read. And `#prices` is a place
+    // in the message (followJump): asked to open that in a window, main does nothing.
+    return (href === undefined ? end !== -1 : /^\s*(?:#|$)/.test(href)) ? '' : 'rel=noreferrer target=_blank';
+  }), html);
 }
 
 /**
@@ -759,10 +775,10 @@ export function forceLinksExternal(html: string): string {
  * email with 30+ tracking pixels + content images blocks the entire
  * render until they all finish (or time out).
  *
- * Adds (only if missing):
- *   - loading="lazy"        → image fetches when scrolled into view, not on parse
- *   - decoding="async"      → off-main-thread decode so it doesn't jank the iframe
- *   - referrerpolicy="no-referrer" → don't leak the user's referer to image hosts
+ * Adds, whatever the sender wrote:
+ *   - loading=lazy                → image fetches when scrolled into view, not on parse
+ *   - decoding=async              → off-main-thread decode so it doesn't jank the iframe
+ *   - referrerpolicy=no-referrer  → don't leak the user's referer to image hosts
  *
  * The lazy attr in particular changes everything: iframe `load` no
  * longer waits on offscreen images, so DOMContentLoaded happens
@@ -770,13 +786,7 @@ export function forceLinksExternal(html: string): string {
  */
 /** Exported for tests (pure HTML transform). */
 export function makeImagesNonBlocking(html: string): string {
-  return html.replace(/<img\b([^<>]*)>/gi, (_, attrs: string) => {
-    let a = attrs;
-    if (!/\bloading\s*=/i.test(a)) a += ' loading="lazy"';
-    if (!/\bdecoding\s*=/i.test(a)) a += ' decoding="async"';
-    if (!/\breferrerpolicy\s*=/i.test(a)) a += ' referrerpolicy="no-referrer"';
-    return `<img${a}>`;
-  });
+  return addToStartTags(html, 'img', () => 'loading=lazy decoding=async referrerpolicy=no-referrer');
 }
 
 /**
@@ -1011,10 +1021,10 @@ export function SandboxedEmailBody({ html, className = '', styledTables = false,
       // for correctness and consistency with the other listeners).
       onBodyClick = (e) => {
         const href = frameLinkToOpen(e.target);
-        if (!href) return;
+        if (!href && !followJump(e.target)) return;
         e.preventDefault();
         e.stopPropagation();
-        openExternalLink(href);
+        if (href) openExternalLink(href);
       };
       clickHost = idoc.body;
       clickHost.addEventListener('click', onBodyClick);

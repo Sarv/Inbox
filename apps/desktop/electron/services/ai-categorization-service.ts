@@ -159,8 +159,8 @@ const MAX_BODY_LENGTH = 1000;
  * took the raw-body path below. It was removed with the cache (AI-view
  * redesign) — the categorizer's effective input did not change.
  */
-export function categorizationBodyOf(email: Pick<EmailRecord, 'rawBody' | 'cleanBody'>): string {
-  if (email.rawBody) return cleanEmailHtmlForLLM(email.rawBody, { maxLength: MAX_BODY_LENGTH });
+export function categorizationBodyOf(email: Pick<EmailRecord, 'rawBody' | 'cleanBody' | 'contentType'>): string {
+  if (email.rawBody) return cleanEmailHtmlForLLM(email.rawBody, { maxLength: MAX_BODY_LENGTH, isText: email.contentType === 'text' });
   return email.cleanBody || '';
 }
 const INTER_BATCH_DELAY_MS = 1500;

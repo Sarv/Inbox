@@ -101,6 +101,105 @@ describe('assessEmailSecurity — the level', () => {
     expect(a.checks.find((c) => c.id === 'sender')?.status).toBe('fail');
   });
 
+  // Regression: with such a mark in front of it, the reader saw the false link and no warning.
+  it.each(['<![CDATA[ x >', '<!-- x --!>', '<!>'])('sees a deceptive link after %s', (mark) => {
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: `<p>hi</p>${mark}<a href="https://evil.example/x">https://paypal.com</a>`,
+    });
+    expect(a.level).toBe('caution');
+  });
+
+  // Breaks: a false link written as a logo gives no warning, or an honest logo gives one.
+  it.each([
+    ['https://evil.example/', 'www.paypal.com', 'caution'],
+    ['https://www.example.org/', 'Acme', 'verified'],
+  ])('reads a logo with text in a CDATA section: %s', (href, text, level) => {
+    const logo = `<svg><style><![CDATA[ .a > b { fill: red } ]]></style><foreignObject><p></p></foreignObject><text><![CDATA[${text}]]></text></svg>`;
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: `<a href="${href}">${logo}</a><p>See www.paypal.com</p><a href="https://www.example.org/unsubscribe">Unsubscribe</a>`,
+    });
+    expect(a.level).toBe(level);
+  });
+
+  // Breaks: the data that a drawing program leaves in a logo is taken for the words of its link, and honest mail gets a warning.
+  it('reads nothing in a logo that is not drawn', () => {
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: '<a href="https://www.example.org/"><svg><metadata><![CDATA[<x:xmpmeta xmlns:x="adobe:ns:meta/">www.adobe.com</x:xmpmeta>]]></metadata><path d="M0 0"/></svg></a>',
+    });
+    expect(a.level).toBe('verified');
+  });
+
+  // Breaks: in a feed mail with a drawing, the address of a linked picture is taken for the words of its link, and honest news gets a warning.
+  it('finds nothing false in a linked picture behind a mark', () => {
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: '<svg><title>Planet</title><path d="M0 0"/></svg><a href="https://www.example.org/1"><![CDATA[<img src="https://pictures.example.net/p.png"> News]]></a>',
+    });
+    expect(a.level).toBe('verified');
+  });
+
+  // Regression: one link with a quoted font name in such a mail was enough for that warning.
+  it('finds nothing false in a digest of linked pictures and titles', () => {
+    const item = (site: string, title: string) => `<p><a href="https://${site}/1"><![CDATA[${title}]]></a></p>`;
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: `<a href="https://example.org/" style="font-family:'Open Sans',Arial">Digest</a><svg><path d="M0 0h9v9H0z"/></svg>${item('alphatimes.net', '<img src="https://i0.wp.com/a.jpg"> Ten tips')}${item('gammaworld.io', 'Booking.com adds trains')}`,
+    });
+    expect(a.untrustedLinks).toEqual([]);
+    expect(a.level).toBe('authenticated');
+  });
+
+  // Regression: the end tag in the title of the drawing was missed. The mail was "verified" and its link in no text of the app.
+  it.each(['</svg>', '</td>'])('sees a deceptive link behind a drawing that ends in its title with %s', (end) => {
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: `<table><tr><td><svg><title><![CDATA[ > ${end} ]]></title><![CDATA[ x > <a href="https://evil.example/x">https://www.paypal.com</a> ]]></svg></td></tr></table>`,
+    });
+    expect(a.level).toBe('caution');
+  });
+
+  // Regression: `</br />` above a logo with the data of a drawing program was enough for a false-link warning.
+  it('finds nothing false in a logo below an end tag with a slash', () => {
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: '<p>Dear Ravi,</br />thanks</p><a href="https://www.example.org/"><svg><metadata><![CDATA[<x:xmpmeta xmlns:x="adobe:ns:meta/">https://www.adobe.com</x:xmpmeta>]]></metadata><path d="M0 0"/></svg></a>',
+    });
+    expect(a.level).toBe('verified');
+  });
+
+  // Regression: a mail that can be read in several ways had each link two or three times, and "6 links leave example.org" for three.
+  it('counts each link once however a mail can be read', () => {
+    const detail = (doubt: string) => assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: `${doubt}<a href="https://alphatimes.net/1">Ten tips</a><p><![CDATA[<b>Grind it fresh.</b>]]></p>`,
+    }).checks.find((check) => check.id === 'links')?.detail;
+    expect(detail('')).toContain('1 link leaves');
+    expect(detail('<svg><p></p></svg>')).toBe(detail(''));
+  });
+
+  // Breaks: a mail with a link to another site is "verified", because the link is there in one way of reading it only.
+  it('is not verified when a link in any way of reading it leaves the sender', () => {
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS,
+      html: '<a href="https://example.org/">Home</a><svg><p/><![CDATA[ > <style> ]]></svg><a href="https://alphatimes.net/1">Ten tips</a>',
+    });
+    expect(a.level).toBe('authenticated');
+  });
+
+  // Breaks: of the ways a mail can be read only the first is checked. The bank is the text of the link in the last.
+  it('warns of a false link in any way a mail can be read', () => {
+    const a = assessEmailSecurity({
+      fromName: 'Ravi', fromAddress: 'ravi@example.org', authStatus: PASS, spamScore: 6, spamReasons: '[]',
+      html: '<a href="https://evil.example/x"><svg><p/><text><![CDATA[<b>https://www.paypal.com]]></text></svg></a>',
+    });
+    // The spam score is a warning in each way: the one with the false link has to be told of.
+    expect(a.level).toBe('caution');
+    expect(a.untrustedLinks).toHaveLength(1);
+  });
+
   // Auth pass must NOT launder a deceptive link: a compromised legitimate
   // account passes SPF/DKIM/DMARC perfectly and phishes anyway.
   it('does not let a passing auth hide a deceptive link', () => {
@@ -219,6 +318,13 @@ describe('firstFlaggedEmailId — where the one thread banner goes', () => {
 
   it('picks the earliest flagged when several are flagged', () => {
     expect(firstFlaggedEmailId([spoof('late', 9), clean('a', 1), spoof('early', 2)])).toBe('early');
+  });
+
+  // Breaks: a question about HTML in a text mail, which has no links, draws the thread's warning of a false one.
+  it('finds no false link in a text mail', () => {
+    const mail = { ...clean('a', 1), rawBody: 'Is this right? <a href="https://evil.example/">https://paypal.com</a>' };
+    expect(firstFlaggedEmailId([{ ...mail, contentType: 'html' }])).toBe('a');
+    expect(firstFlaggedEmailId([{ ...mail, contentType: 'text' }])).toBeNull();
   });
 
   it('is null when nothing in the thread warrants a banner', () => {

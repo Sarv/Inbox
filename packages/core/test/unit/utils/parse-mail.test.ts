@@ -144,6 +144,25 @@ describe('parseMail — an answer above a quoted whole page', () => {
   });
 });
 
+describe('parseMail — words after a comment that a browser ends earlier', () => {
+  const html = '<p>Pay today <![CDATA[ x > but only if the goods arrived. ]]> Thanks</p>';
+
+  // Breaks: the preview, search and the Inbox Agent say "Pay today Thanks" of a mail that shows more.
+  it('are in the text, and the HTML stays as the sender wrote it', async () => {
+    const source = htmlOnlyMessage(html);
+    expect((await reference(source)).text).toBe('Pay today Thanks');
+    const parsed = await parseMail(source);
+    expect(parsed.text).toBe('Pay today but only if the goods arrived. ]]> Thanks');
+    expect(parsed.html).toBe(`${html}\n`);
+  });
+
+  // Breaks: a mail whose first words are such a mark is stored as a mail with nothing in it.
+  it('are read in a mail that is one CDATA section, or a drawing with one', async () => {
+    expect((await parseMail(htmlOnlyMessage('<![CDATA[<p>Hello Asha</p>]]>'))).text).toContain('Hello Asha');
+    expect((await parseMail(htmlOnlyMessage('<svg><text><![CDATA[raw]]></text><desc><b>html</b></desc></svg>'))).text).toBe('rawhtml');
+  });
+});
+
 // The one place `html` is not simpleParser's, on purpose: it puts a picture in place of
 // every "cid:<id>" in the HTML, the words a person reads included.
 describe('parseMail — a Content-ID in the words of a message', () => {

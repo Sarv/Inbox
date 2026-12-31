@@ -102,14 +102,14 @@ function formatShortDate(unixSeconds: number): string {
  * HTML → readable plain text (a tokenizer, no DOM — see section comment).
  * Block-level closers and <br> become newlines so paragraph structure
  * survives; all other tags are stripped to spaces; whitespace is collapsed.
- * Plain-text/markdown input passes through unharmed.
+ * Plain-text/markdown input passes through unharmed; say `isText` where it is known to be that.
  */
-export function htmlToPlainTextForPrompt(html: string): string {
+export function htmlToPlainTextForPrompt(html: string, isText = false): string {
   if (!html) return '';
   // One linear pass of an HTML tokenizer: script/style/head/title dropped, <br>
   // and block edges to newlines, other tags to spaces, entities decoded once. A
   // chain of tag regexes here was quadratic on a run of unclosed `<p` or `<`.
-  const text = stripHtmlTags(String(html), { lines: true });
+  const text = stripHtmlTags(String(html), { lines: true, isText });
   return text
     .replace(/\r\n?/g, '\n')
     .replace(/[ \t\u00a0]+/g, ' ') // collapse runs of horizontal whitespace
@@ -151,6 +151,8 @@ export interface PolishEntry {
   date: number;
   /** The message body — HTML or plain text; reduced to plain text here. */
   body: string;
+  /** Whether that is the stored text of the message and no HTML. */
+  isText?: boolean;
 }
 
 /**
@@ -185,7 +187,7 @@ export function buildPolishThreadContext(args: {
     .sort((a, b) => (a.date || 0) - (b.date || 0))
     .map(entry => {
       const plain = truncateMiddle(
-        htmlToPlainTextForPrompt(entry.body),
+        htmlToPlainTextForPrompt(entry.body, entry.isText),
         POLISH_THREAD_PER_MESSAGE_CHAR_CAP,
       );
       if (!plain) return null; // skip empty bodies — they add nothing
