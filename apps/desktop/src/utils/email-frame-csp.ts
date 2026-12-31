@@ -24,10 +24,15 @@ export function emailFrameCsp(allowRemoteImages: boolean): string {
 
 /**
  * What a page never shows stays hidden, whatever the email's own style sheets say of it
- * (`style{display:block}` shows the text of the next one, which is in none of the words the app reads).
- * An important rule in the first layer of a document has the last word over all others.
+ * (`style{display:block}` shows the text of the next one, which is in none of the words the app reads, and in a
+ * `<noframes>` tags are words, too).
+ * An important rule in the first layer of a document has the last word over all others. The layer has no name: one with
+ * a name can be opened again by the email, which would then add its own rules to it.
+ *
+ * Two things are out of its reach: an important rule in the element's own `style`, and the style sheet of a
+ * `<template shadowrootmode>`. `withPlainTags` takes both out of a message, and the app reads such words.
  */
-export const ALWAYS_HIDDEN = '<style>@layer sarv-hidden{head,title,style,script,template{display:none!important}}</style>';
+export const ALWAYS_HIDDEN = '<style>@layer{head,title,style,script,template,noembed,noframes{display:none!important}}</style>';
 
 /**
  * `html` with the email CSP (and optional `extraHead`, e.g. a theme <style>)

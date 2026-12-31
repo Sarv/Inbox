@@ -58,12 +58,15 @@ function tokenizerFor(events: Partial<Events>): Tokenizer {
   });
 }
 
-/** Where the comments of `html` end, and all else that is none of its words or tags: the place of the `>` of each. */
-export function commentEnds(html: string): ReadonlySet<number> {
-  const ends = new Set<number>();
-  const add = (_start: number, end: number): void => { ends.add(end); };
-  tokenizerFor({ oncomment: add, ondeclaration: add, onprocessinginstruction: add }).write(html);
-  return ends;
+/** Where each start tag of `name` in `html` begins and ends: none in a comment, in a value or in another tag. */
+export function startTagsOf(html: string, name: string): Array<[from: number, to: number]> {
+  const found: Array<[from: number, to: number]> = [];
+  let tag = 0;
+  const opened = (end: number): void => {
+    if (nameOf(nameAt(html, tag)) === name) found.push([tag - 1, end + 1]);
+  };
+  tokenizerFor({ onopentagname: (start) => { tag = start; }, onopentagend: opened, onselfclosingtag: opened }).write(html);
+  return found;
 }
 
 /** The text of a mail that is no page: a CDATA section in it is something somebody wrote about, shown as it stands. To the parser it is a comment, and one without an end takes all that follows with it. */
@@ -139,8 +142,11 @@ function hasTags(content: string, isHtml: boolean): boolean {
  * only there once the list view has cut something out of it, or in an element in which tags are text.
  */
 const CAN_BE_TEXT = /<(?:svg|math|plaintext|textarea|xmp|[a-z]*<\/?(?:script|link|i?frame)\b)/gi;
+/** The same without the elements of HTML: whether a browser reads tags where they are text to the parser. */
+const CAN_BE_DRAWING = /<(?:svg|math|[a-z]*<\/?(?:script|link|i?frame)\b)/gi;
 
 const STYLE_END = /<\/style\b/gi;
+const HEAD_END = /<\/head[ \t\n\f\r/>]/i;
 /** An end tag, from its name, that is nothing more than that. */
 const END_TAG = /[^"'<>]*>/y;
 
@@ -150,11 +156,28 @@ const ENDS_AT_ONCE = /[^=>]*>|[^"'=>]*(?:=(?:"[^"'=>]{0,1000}"|'[^"'=>]{0,1000}'
 const LEFT_OPEN_IN_TAG = /<[a-z/!](?![^<>"']*>)/i;
 /** The same at the end of a comment. */
 const LEFT_OPEN_IN_COMMENT = /<[a-z/][^<>]*$/i;
-/** An element whose content is never shown, unless it says so itself. */
+/** Elements in which tags are text to the parser, and whose content is never shown unless a `style` of their own says so. */
+const NEVER_SHOWN: ReadonlySet<string> = new Set(['script', 'style', 'title']);
 const HAS_STYLE = /[\s"'/]style\s*=/i;
+/** A `style` that can be read as it stands: no string, escape or sign in it. Any other blank than these five begins a value to a browser. */
+const PLAIN_STYLE = /[ \t\n\f\r"'/]style[ \t\n\f\r]*=[ \t\n\f\r]*(?:"([^"'&\\=<>{}]*)"|'([^"'&\\=<>{}]*)'|([^\s"'&\\=<>{}]+)(?=[ \t\n\f\r>]))/gi;
+/** The attribute with which a `<template>` is shown, by a style sheet of its own that hides and shows what it likes. */
+const SHADOW_ROOT = /shadowroot/i;
+/** The address of a link in a drawing, which the parser knows as `href` only. */
+const DRAWN_ADDRESS = /[ \t\n\f\r"'/]xlink:href/i;
+/** One of its rules that does not show the element: that it is hidden, or something else about it. */
+const SHOWS_NOTHING = /^\s*(?:display\s*:\s*none\s*(?:!\s*important\s*)?|(?!(?:display|all)\s*:)[a-z-]+\s*:.*)?$/is;
+
+/**
+ * Whether a tag says of its element, which is never shown otherwise, that it is. Outlook on the web writes
+ * `<style type="text/css" style="display:none;">` into every mail.
+ */
+const saysItIsShown = (tag: string): boolean =>
+  HAS_STYLE.test(tag.replace(PLAIN_STYLE, (whole: string, inDouble?: string, inSingle?: string, plain?: string) =>
+    ((inDouble ?? inSingle ?? plain)!.split(';').every((rule) => SHOWS_NOTHING.test(rule)) ? ' ' : whole)));
 /** Elements that the parser knows by their whole name only: to it, `</template/>` is the end of something else. */
 const ENDS_WITH_SLASH = /^(?:template|noscript|head|option|select|iframe|noembed|noframes)\//i;
-/** Elements in which tags are text to a browser, and tags to the parser. */
+/** Elements in which tags are text to a browser, and tags to the parser. Never shown either, but for a `<noframes>` with such a `style`. */
 const TEXT_TO_BROWSER: ReadonlySet<string> = new Set(['iframe', 'noembed', 'noframes']);
 
 /** Where a mark can stand: in the page, where it is a comment, or in a drawing, and there in words that are drawn or not. */
@@ -171,7 +194,8 @@ class Drawing {
   private contentStart = 0;
   private isLost = false;
   private isWithoutStyleEnd = false;
-  /** Once that is so, from where on there can be another one. */
+  /** Once that is so, from where on a mark can be words, and from where on there can be another one. */
+  private wordsFrom = 0;
   private drawnFrom = 0;
 
   constructor(private readonly html: string) {}
@@ -179,7 +203,7 @@ class Drawing {
   /** Where a mark at `at` stands, or each place it can stand in. */
   placesAt(at: number): readonly Place[] {
     // The list view can take a mark for another piece of the page than this does, but there are no words in it.
-    if (this.isLost) return at < this.drawnFrom ? PLACES.slice(0, 2) : PLACES;
+    if (this.isLost) return at < this.wordsFrom ? PLACES.slice(0, 2) : PLACES;
     if (this.open.length === 0 || this.isInHtml()) return ['page'];
     // An SVG draws words in a `<text>` only. What a drawing program leaves of its own data in the file is not drawn.
     // In a formula, a style can make every word visible.
@@ -261,8 +285,13 @@ class Drawing {
     if (this.isLost) return;
     this.isLost = true;
     if (this.open.length > 0) return;
-    CAN_BE_TEXT.lastIndex = Math.max(at, 0);
-    this.drawnFrom = CAN_BE_TEXT.exec(this.html)?.index ?? this.html.length;
+    this.wordsFrom = this.nextOf(CAN_BE_TEXT, at);
+    this.drawnFrom = this.nextOf(CAN_BE_DRAWING, at);
+  }
+
+  private nextOf(what: RegExp, from: number): number {
+    what.lastIndex = Math.max(from, 0);
+    return what.exec(this.html)?.index ?? this.html.length;
   }
 
   private isInHtml(): boolean {
@@ -285,6 +314,15 @@ class Drawing {
 
 /** Whether something the list view cuts out begins in the values of a tag. */
 const cutsInto = (tag: string): boolean => CHANGED_IN_TEXT.test(tag) || LEFT_OPEN_IN_TAG.test(tag);
+/** A paragraph, from its name, that is an empty one to the list view if its end tag stands behind a `>` in its values. */
+const ENDS_IN_VALUE = /^(?:p|div)\b[^<>]*>[^]/i;
+/**
+ * In a style sheet, a `<` that can begin its end tag once the list view has cut out what follows: a rule
+ * (`<@import "x";/style>`), or a tag. Or the start of any other end tag, of which it can cut out the middle.
+ */
+const CAN_END_SHEET = /<[/@<]/;
+/** The end of a comment or of a section, once the rule in the middle of it is cut out: `-@import "x";->`. */
+const ENDS_ONCE_CUT = /[-!\]]@/;
 
 /**
  * Whether the parser finds the same tags in a mail as a browser. It is asked about every tag, comment and piece of text
@@ -302,6 +340,10 @@ class Tags {
   private hiddenUntil = -1;
   /** Whether a choice of a list is open, which shows the text of all that is in it, also of a title or a style sheet. */
   private isInOption = false;
+  /** Whether nothing else stands in that choice. Behind a `<div>` in it, a browser goes on in the choice after its `</option>`. */
+  private isPlainOption = false;
+  /** The name of the list that is open, if nothing but choices stands in it: its end tag ends the choice, too. */
+  private plainList = '';
   /** Where the last piece ended. */
   private last = 0;
   /** By what is searched, the next of it. */
@@ -314,14 +356,15 @@ class Tags {
     const words = this.html.slice(start, end);
     if (!CHANGED_IN_TEXT.test(words)) return;
     this.canBeCut = false;
-    // `</style/>` ends a style sheet to a browser, and a script goes on behind the end of one that is written in it.
-    if (this.text && (new RegExp(`</${this.text.name}/`, 'i').test(words) || (this.text.name === 'script' && words.includes('<!--')))) this.areMisread = true;
+    // `</style/>` ends a style sheet to a browser.
+    if (this.text && new RegExp(`</${this.text.name}/`, 'i').test(words)) this.areMisread = true;
   }
 
   comment(start: number, end: number): void {
     this.reach(start, end + 1);
-    const left = this.html.slice(start, end).replace(CHANGED_WHOLE, '');
-    if (CHANGED.test(left) || STYLE.test(left) || ENDS_EARLIER.test(left) || LEFT_OPEN_IN_COMMENT.test(left)) this.canBeCut = false;
+    const content = this.html.slice(start, end);
+    const left = content.replace(CHANGED_WHOLE, '');
+    if (CHANGED.test(left) || STYLE.test(left) || ENDS_EARLIER.test(left) || LEFT_OPEN_IN_COMMENT.test(left) || (STYLE.test(content) && ENDS_ONCE_CUT.test(content))) this.canBeCut = false;
   }
 
   /** A declaration, a mark, or a section. */
@@ -336,12 +379,12 @@ class Tags {
     const name = nameOf(nameAt(this.html, start));
     const tag = this.html.slice(start, end);
     // What is left in front of a tag that is cut out begins another one with what follows.
-    if (cutsInto(tag) || CHANGED_TAG.test(tag) || (this.html[start - 2] === '<' && CUT_OUT.test(tag))) this.canBeCut = false;
+    if (cutsInto(tag) || CHANGED_TAG.test(tag) || ENDS_IN_VALUE.test(tag) || (this.html[start - 2] === '<' && CUT_OUT.test(tag))) this.canBeCut = false;
     const isText = TEXT_TO_PARSER.has(name) || TEXT_TO_BROWSER.has(name);
-    if (name === 'plaintext' || (isText && this.isInOption) || (name === 'template' && isDrawn !== 'no')) this.areMisread = true;
-    if (name === 'option') this.isInOption = true;
+    if (name === 'plaintext' || (isText && this.isInOption) || (name === 'template' && (isDrawn !== 'no' || SHADOW_ROOT.test(tag))) || (name === 'a' && isDrawn !== 'no' && DRAWN_ADDRESS.test(tag)) || (name === 'noframes' && saysItIsShown(tag))) this.areMisread = true;
+    this.choice(name);
     if (TEXT_TO_PARSER.has(name)) {
-      if (isWhole || HAS_STYLE.test(tag)) this.areMisread = true;
+      if (isWhole || (NEVER_SHOWN.has(name) && saysItIsShown(tag))) this.areMisread = true;
       else this.text = { name, start: end, isDrawn };
     } else if (TEXT_TO_BROWSER.has(name) && this.hiddenUntil === -1) this.hiddenUntil = this.next(`</${name}(?=[ \\t\\n\\f\\r/>])`, end);
   }
@@ -358,15 +401,40 @@ class Tags {
     if (!this.html.startsWith('</', start - 2) || !ENDS_AT_ONCE.test(this.html) || ENDS_WITH_SLASH.test(tag)) this.areMisread = true;
     // The list view shows the end of a script that never began.
     if (cutsInto(tag) || (this.text?.name !== 'script' && /^script\b/i.test(tag))) this.canBeCut = false;
-    if (/^(?:option|select)\b/i.test(tag)) this.isInOption = false;
+    const name = /^(?:option|select|datalist)(?![^ \t\n\f\r/>])/i.exec(tag)?.[0].toLowerCase();
+    if (name && (name === 'option' ? this.isPlainOption : name === this.plainList)) this.isInOption = false;
+    if (name && name !== 'option') this.plainList = '';
     this.endText(start - 2);
+  }
+
+  private choice(name: string): void {
+    if (name === 'select' || name === 'datalist') this.plainList = this.plainList || this.isInOption ? '' : name;
+    else if (name === 'option') {
+      this.isPlainOption ||= !this.isInOption;
+      this.isInOption = true;
+    } else if (name !== 'optgroup') {
+      this.isPlainOption = false;
+      this.plainList = '';
+    }
+  }
+
+  /**
+   * What the tokenizer has not told of yet when it was given the whole page. A tag without an end is nothing to a browser,
+   * but the list view can cut its start out, and the page around the mail ends it. A mail that was cut off in the middle
+   * of a name has nothing to hide.
+   */
+  leftOpen(): void {
+    // The tokenizer was given `--!>` as a mark that is shorter by its `>`.
+    const rest = this.html.slice(this.last).replace(/^>/, '');
+    if (/^<(?:[a-z/?]|!(?!--|\[CDATA\[))/i.test(rest) && (/[^a-z\d]/i.test(rest.slice(2)) || CHANGED_IN_TEXT.test(rest))) this.canBeCut = false;
   }
 
   /** The end of the page. */
   finish(): void {
-    if (CHANGED_IN_TEXT.test(this.html.slice(this.last + 1))) this.canBeCut = false;
     // Of a script without an end the list view cuts out the tag alone, and shows what follows it.
     if (this.text?.name === 'script' || this.hiddenUntil !== -1) this.areMisread = true;
+    // Of a style sheet without an end the reader shows what follows the head.
+    if (this.text?.name === 'style' && HEAD_END.test(this.html.slice(this.text.start))) this.areMisread = true;
     this.endText(this.html.length);
   }
 
@@ -374,16 +442,24 @@ class Tags {
     if (!this.text) return;
     const { name, start, isDrawn } = this.text;
     this.text = undefined;
-    // Out of a style sheet the list view cuts rules: what is around one can be the end of the sheet.
-    if (name === 'style' && this.html.slice(start, end).includes('</')) this.canBeCut = false;
+    const content = this.html.slice(start, end);
+    if (name === 'style' && (CAN_END_SHEET.test(content) || (isDrawn !== 'no' && ENDS_ONCE_CUT.test(content)))) this.canBeCut = false;
+    // To a browser, a script goes on behind the end of one that is written in a comment in it.
+    if (name === 'script' && content.includes('<!--') && /<script/i.test(content.slice(content.indexOf('<!--')))) this.areMisread = true;
     if (isDrawn === 'no') return;
     // The title of a drawing holds HTML, in which a section is a comment.
     if (this.hasTags(start, end, ']]>') || ((isDrawn === 'maybe' || name === 'title') && this.hasTags(start, end, '>'))) this.areMisread = true;
   }
 
-  /** Whether a browser that reads tags there finds one from `start` to `end`, if a CDATA section goes up to `sectionEnd`. */
+  /** Whether a browser that reads tags there finds one from `start` to `end`, if a CDATA section goes up to `sectionEnd`. A whole comment (`<style><!-- … --></style>`) is none. */
   private hasTags(start: number, end: number, sectionEnd: string): boolean {
     for (let at = this.html.indexOf('<', start); at !== -1 && at < end; at = this.html.indexOf('<', at)) {
+      if (this.html.startsWith('<!--', at)) {
+        // `<!-->` is a whole one.
+        at = this.next('--!?>', at + 2, sectionEnd);
+        if (at === -1 || at >= end) return true;
+        continue;
+      }
       if (!this.html.startsWith(CDATA, at)) return true;
       at = this.next(sectionEnd, at);
       // Nothing is shown behind a section without an end.
@@ -399,14 +475,15 @@ class Tags {
     this.last = Math.max(this.last, end);
   }
 
-  /** Where `what` is next from `from` on, or -1. Each part of the page is searched once. */
-  private next(what: string, from: number): number {
-    let at = this.nexts.get(what) ?? 0;
+  /** Where `what` is next from `from` on, or -1. Each part of the page is searched once by each `whoAsks`, who never goes back. */
+  private next(what: string, from: number, whoAsks = ''): number {
+    const key = what + whoAsks;
+    let at = this.nexts.get(key) ?? 0;
     if (at !== -1 && at < from) {
       const search = new RegExp(what, 'gi');
       search.lastIndex = from;
       at = search.exec(this.html)?.index ?? -1;
-      this.nexts.set(what, at);
+      this.nexts.set(key, at);
     }
     return at;
   }
@@ -428,7 +505,7 @@ const endOf = (page: string): string =>
 
 /** The element around each reading where there are several, which closes all that one leaves open, and what in a mail would be one. */
 const READING = 'x-reading';
-const READING_TAG = new RegExp(`<(?=(?:/\\s*)?${READING})`, 'gi');
+const READING_TAG = new RegExp(`<(/\\s*)?${READING}`, 'gi');
 
 /**
  * A section of which it is not certain that it is text: as text, and if there are tags in it once more as the piece of
@@ -448,8 +525,9 @@ const withoutPictures = (html: string): string =>
 
 /**
  * `html` with the marks above written so that `htmlparser2` 10 finds the words and
- * links in it that a browser shows. Every other byte as written, and HTML without
- * such a mark comes back as it is.
+ * links in it that a browser shows. Every other byte is as written. HTML without such
+ * a mark, a head with words in it, a `<noscript>`, and a tag that a browser takes for
+ * something else comes back as it is.
  *
  * For reading only: a check, a prompt, a conversion to text. Never store or show the
  * result as the mail, and never sanitize it instead of the mail.
@@ -472,7 +550,32 @@ export function browserReadings(html: string): string[] {
   return PLACES.slice(0, page.ways)
     .map((_place, way) => withoutFalseHead(way === 0 ? page.html : read(start, way).html))
     .concat(page.isMisread ? flatReading(start) : [])
-    .map((reading) => `<${READING}>${reading.replace(READING_TAG, '<?')}${endOf(reading)}</${READING}>`);
+    .map((reading) => `<${READING}>${reading.replace(READING_TAG, '<$1x-other')}${endOf(reading)}</${READING}>`);
+}
+
+/**
+ * `html` with each `<` of its words that stands right in front of a tag escaped. Before a page is converted, an end tag
+ * that closes nothing is taken out of it, and the `<` would begin a tag with the words behind it.
+ */
+export function withSignsApart(html: string): string {
+  if (!/<<[a-z/!?]/i.test(html)) return html;
+  const kept: string[] = [];
+  let from = 0;
+  let tag = 0;
+  let isText = false;
+  const tokenizer = tokenizerFor({
+    onopentagname: (start) => { tag = start; },
+    onopentagend: () => { isText = TEXT_TO_PARSER.has(nameOf(nameAt(html, tag))); },
+    onclosetag: () => { isText = false; },
+    ontext: (_start, end) => {
+      if (isText || html[end - 1] !== '<' || !/^<[a-z/!?]/i.test(html.slice(end, end + 2))) return;
+      kept.push(html.slice(from, end - 1), '&lt;');
+      from = end;
+    },
+  });
+  tokenizer.write(html);
+  tokenizer.end();
+  return kept.join('') + html.slice(from);
 }
 
 /**
@@ -567,6 +670,7 @@ function read(html: string, way: number): { html: string; ways: number; isMisrea
 
     // Whether the mark is one by itself, and not a part of a tag or a comment.
     const isMarkup = finished > markAt;
+    markAt = Infinity;
     let places: readonly Place[] = ['page'];
     if (isMarkup && mark.startsWith(CDATA)) {
       drawing.mark(from + CDATA.length, end);
@@ -592,17 +696,17 @@ function read(html: string, way: number): { html: string; ways: number; isMisrea
     marks.lastIndex = from;
   }
   give(html.slice(from));
+  tags.leftOpen();
   tokenizer.end();
   tags.finish();
   keep(html.length);
   return { html: written.join(''), ways, isMisread: tags.areMisread, canBeCut: tags.canBeCut };
 }
 
-/** Elements of a head whose content is none of its words. */
-const UNREAD_IN_HEAD: ReadonlySet<string> = new Set(['title', 'style', 'script']);
-
-/** A setting that Office leaves there (`<o:PixelsPerInch>96</o:PixelsPerInch>`): one word, in an element of its own. */
-const isSetting = (name: string, words: string): boolean => name.includes(':') && !/\S\s+\S/.test(words);
+/** Elements of a head. To a browser, any other ends it. */
+const IN_HEAD: ReadonlySet<string> = new Set(['head', 'title', 'style', 'script', 'noscript', 'template', 'meta', 'link', 'base', 'basefont', 'bgsound']);
+/** What Office leaves there as its settings (`<o:PixelsPerInch>96</o:PixelsPerInch>`). Anything else in such an element is words. */
+const SETTINGS: ReadonlySet<string> = new Set(['0', '96', '100', 'true', 'false', 'normal', 'clean', 'print', 'x-none', 'en-us', 'microsoftinternetexplorer4']);
 
 /**
  * `html` without the tags of a head that has words in it, and of a `<noscript>`. A browser ends the head at the first
@@ -616,17 +720,26 @@ function withoutFalseHead(html: string): string {
   let isUnread = false;
   let hasWords = false;
   let tag = 0;
-  let last = '';
+  /** Whether the last element is one of Office's, and whether one that ends the head stands in it. */
+  let isOffice = false;
+  let isEnded = false;
   const cut = (name: string, from: number, end: number): void => {
     if (name === 'head') heads.push([from, end]);
     else if (name === 'noscript') others.push([from, end]);
   };
   const opened = (end: number): void => {
     const name = nameOf(nameAt(html, tag));
-    if (name === 'head') open += 1;
-    else if (name === 'body') open = 0;
-    isUnread ||= UNREAD_IN_HEAD.has(name);
-    last = name;
+    if (name === 'head') {
+      isEnded &&= open > 0;
+      open += 1;
+    } else if (name === 'body') {
+      // The body ends the head only where nothing else is open in it: to the parser all of the page stood in the head.
+      hasWords ||= open > 0 && isEnded;
+      open = 0;
+    }
+    isEnded ||= !IN_HEAD.has(name);
+    isUnread ||= NEVER_SHOWN.has(name);
+    isOffice = name.includes(':');
     cut(name, tag - 1, end + 1);
   };
   const tokenizer = tokenizerFor({
@@ -637,13 +750,14 @@ function withoutFalseHead(html: string): string {
       const name = nameOf(nameAt(html, start));
       const end = html.indexOf('>', start);
       if (name === 'head' && open > 0) open -= 1;
-      if (UNREAD_IN_HEAD.has(name)) isUnread = false;
+      if (NEVER_SHOWN.has(name)) isUnread = false;
+      isOffice = false;
       cut(name, html.lastIndexOf('<', start), end === -1 ? html.length : end + 1);
     },
     ontext: (start, end) => {
       if (hasWords || open === 0 || isUnread) return;
-      const words = html.slice(start, end);
-      hasWords = /\S/.test(words) && !isSetting(last, words);
+      const words = html.slice(start, end).trim();
+      hasWords = words !== '' && !(isOffice && SETTINGS.has(words.toLowerCase()));
     },
   });
   tokenizer.write(html);

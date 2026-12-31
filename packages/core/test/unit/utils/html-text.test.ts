@@ -29,6 +29,29 @@ describe('htmlToPlainText', () => {
     expect(htmlToPlainText(html)).toBe(text);
   });
 
+  // Breaks: a sign in a text field, where it is text, comes out as code.
+  it.each([['<textarea>a <<b> c</textarea>', 'a <<b> c'], ['<p title="<<b>">one</p><!-- <<b> --> two', 'one\n\ntwo']])('leaves such a < alone where it begins no tag: %s', (html, text) => {
+    expect(htmlToPlainText(html)).toBe(text);
+  });
+
+  // Breaks: 1.4 MB of these signs, where nobody sees them, push the words behind them over the limit for one mail, and they are gone.
+  it.each([['a comment', '<!--', '-->'], ['a value', '<b title="', '"></b>'], ['the text', '', '']])('keeps the words behind many < in %s', (_what, before, after) => {
+    expect(htmlToPlainText(`<p>Hello</p>${before}${'<'.repeat(1_400_000)}${after}<p>The account was changed</p>`)).toContain('The account was changed');
+  }, heavyTestTimeout(900)); // heavy by design: see heavy-test-timeout.ts
+
+  // Breaks: a mail that is read in two ways and is too long for both loses the second, which has the words the other lacks.
+  it.each([['a long comment', `<!--${'x '.repeat(1_500_000)}-->`], ['a large picture', `<img src="data:image/png;base64,${'A'.repeat(5_242_700)}">`]])('keeps the words of a mail read twice with %s', (_what, filler) => {
+    const text = htmlToPlainText(`<p>Hello</p>${filler}<style/><p>The account was changed</p><style></style>`);
+    expect(text).toContain('Hello');
+    expect(text).toContain('The account was changed');
+  }, heavyTestTimeout(900)); // heavy by design: see heavy-test-timeout.ts
+
+  // Breaks: every mail written in Outlook on the web has its text twice, in the list, in search and in what the AI gets.
+  it('reads a mail from Outlook on the web once', () => {
+    const html = '<html>\r\n<head>\r\n<style type="text/css" style="display:none;"> P {margin-top:0;margin-bottom:0;} </style>\r\n</head>\r\n<body dir="ltr">\r\n<div>Hi Asha,</div>\r\n<div>The invoice is attached.</div>\r\n</body>\r\n</html>';
+    expect(htmlToPlainText(html)).toBe('Hi Asha,\nThe invoice is attached.');
+  });
+
   // Regression: if the tracking pixel or the href leaks into the output, the
   // snippet becomes a wall of URL instead of the sentence a human wrote — which
   // is why this is html-to-text and not the Markdown converter (which emits
@@ -134,6 +157,16 @@ describe('htmlToPlainText — words after a comment that a browser ends earlier'
   });
 
   // Breaks: such a section makes a body larger than the most the converter may be given.
+  // Breaks: an answer above a page that it quotes takes the first words of that page along: a line break in its last end tag is enough.
+  it.each([
+    ['<div>Answer</div\n><html><body>first words<p>last words</p></body></html>', 'Answer'],
+    ['<p>Answer</p ><body>first words<p>last words</p></body>', 'Answer'],
+    ['<p>Answer</p ><title>x</title><body>first words<p>last words</p></body>', 'Answer'],
+    ['<body><p>first words</p ></body><p>last words</p>', ''],
+  ])('are read behind an end tag with a blank in it: %s', (html, first) => {
+    expect(htmlToPlainText(html).split(/\s*\n\s*/).filter(Boolean)).toEqual([first, 'first words', 'last words'].filter(Boolean));
+  });
+
   it('stays within the cap when that text is all there is', () => {
     const converted = htmlForTextConversion(`<svg><text><![CDATA[${'&a'.repeat(MAX_HTML_PARSE_BYTES / 4)}`);
     expect(converted.length).toBeLessThanOrEqual(MAX_HTML_PARSE_BYTES);

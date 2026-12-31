@@ -434,7 +434,8 @@ describe('asBrowserReads — a mark in the page', () => {
    */
   it('takes nothing else along', () => {
     expect(words('<!><iframe src="/"/><p>one</p><![CDATA[<p>two</p>]]><p>three</p></iframe>')).toMatch(/^onetwo\]\]>three/);
-    expect(words('<svg><title><![CDATA[x</title></svg><p>one</p>')).toMatch(/one$/);
+    // A section goes on to the end of the page, with the tags in it as words.
+    expect(words('<svg><title><![CDATA[x</title></svg><p>one</p>')).toContain('one');
     expect(words('<svg><script><![CDATA[x</script></svg><p>one</p>')).toBe('one');
   });
 
@@ -447,7 +448,8 @@ describe('asBrowserReads — a mark in the page', () => {
 /**
  * Elements in which tags are text to one of the two and tags to the other, tags that do not end at the same `>` for
  * both, and what the reader's list view makes of a mail when it cuts scripts and frames out. None of these needs a mark.
- * Chromium 152 showed the words and the link of every one of them on 31 December 2026, in at least one of the views.
+ * Chromium 151 showed the words and the link of all of them but two on 31 December 2026, in at least one of the views.
+ * Those two are read to be on the safe side: a <title> in an <svg> that ends later, and a <template> in a drawing.
  */
 describe('asBrowserReads — tags that a browser takes for something else', () => {
   const PAY = 'pay to the new account <a href="https://evil.example/x">https://www.bank.example</a>';
@@ -474,6 +476,11 @@ describe('asBrowserReads — tags that a browser takes for something else', () =
     ['a script never closed', `<script>${PAY}`],
     ['<script src="…"/>', `<script src="x.js"/>${PAY}`],
     ['a script written in a script', `<script><!--<script></script><style></script>--></script>${PAY}`],
+    ['a script written in a script behind a mark', `<p>Hi</p><script><!--<!><script></script><style></script>${PAY}</style>`],
+    ['a script written in a script behind the end of a comment', `<p>Hi</p><script><!--!><script></script><style></script>${PAY}</style>`],
+    // A name that the app itself writes around each reading, in a mail with three of them.
+    ['a tag that ends in a value of the next', `<svg><p></p></svg><svg><text><![CDATA[x]]></text></svg><x-reading a="><b c=">${PAY}`],
+    ['a harmless address in front of the real one', '<svg><style><p><a xlink:href="https://good.example/" href="https://evil.example/x">pay to the new account https://www.bank.example</a></p></style></svg>'],
     ['the start of a style sheet in the value of an end tag', `<b>x</b x="><style>">${PAY}`],
     ['the start of a comment in the value of an end tag', `<b>x</b x="><!--">${PAY}`],
     ['a value that starts in one and ends in a tag', `<b>x</b x="><i y='">${PAY}<i z='>q</i>`],
@@ -486,6 +493,13 @@ describe('asBrowserReads — tags that a browser takes for something else', () =
     ['words in a second head', `<head><head></head>${PAY}`],
     ['a <noscript>', `<p>Hi</p><noscript>${PAY}</noscript>`],
     ['a <noscript> in the head', `<html><head><noscript>${PAY}</noscript></head></html>`],
+    ['a head with an open element in front of the body', `<html><head><title>News</title><div><body><p>${PAY}</p></body></html>`],
+    ['two heads with one in front of the body', `<html><head></head><head><center><body>${PAY}</body></html>`],
+    ['a frame in a <noembed>, with the start of a comment', `<p>Hi</p><noembed><iframe><!--</noembed>${PAY}`],
+    ['a value in a <noembed> that nothing ends', `<noembed><b title='</noembed>${PAY}`],
+    ['a style sheet that the end of the head ends', `<html><head><style type="text/css">p{color:red}</head><body>${PAY}</body></html>`],
+    ['a style sheet written as a whole element', `<html><head><style type="text/css"/></head><body>${PAY}</body></html>`],
+    ['a drawing, with an address as drawings have it', '<svg><a xlink:href="https://evil.example/x"><text>pay to the new account https://www.bank.example</text></a></svg>'],
   ];
 
   // Breaks: a sender shows the user words that the preview, search, the AI and the spam filter do not have, and a false bank link that nobody checks.
@@ -495,21 +509,46 @@ describe('asBrowserReads — tags that a browser takes for something else', () =
     expect(stripHtmlTags(html, { lines: true })).toContain('pay to the new account');
     expect(htmlToPlainText(html)).toContain('pay to the new account');
     expect(extractHtml(read).text).toContain('pay to the new account');
-    expect(extractHtml(read).anchors).toContainEqual(expect.objectContaining({ href: 'https://evil.example/x', text: 'https://www.bank.example' }));
+    expect(extractHtml(read).anchors).toContainEqual(expect.objectContaining({ href: 'https://evil.example/x', text: expect.stringMatching(/https:\/\/www\.bank\.example$/) }));
   });
 
   // Breaks: words are shown in an element whose text is never shown otherwise, and are read nowhere.
   it.each([
     ['a style sheet that says it is shown', '<p>Hi</p><style style="display:block">free pills now</style>'],
     ['a title that says it is shown', '<p>Hi</p><title style="display:block">free pills now</title>'],
+    ...[
+      'style="display:none;display:block"', "style='color:red; DISPLAY : inline'", 'style=display:block', 'style="all:unset"', 'style="dis\\70lay:block"',
+      'style="&#100;isplay:block"', 'style="/**/display:block"', 'style="display:none;font-family:&quot;;display:block"', 'style="a:{;display:block"',
+      `title=' style="display:none;color:' style="display:block" x='"'`, 'title="style=display:none"style="display:block"', 'style="display:block!important"',
+      // Neither a no-break space nor a vertical tab is a blank to a browser: the value begins with it, and ends before the `;`.
+      'style=\u00a0"color:red";display:block!important', 'style=\x0b"color:red";display:block!important', 'style="color:red&#59display:block"',
+    ].map((shown): [string, string] => [`a style sheet with ${shown}`, `<p>Hi</p><style ${shown}>free pills now</style>`]),
     ['a title in a choice of a list', '<option><title>free pills now</title></option>'],
     ['a frame in a choice of a list', '<option><noembed><b title="free pills now></noembed></option>'],
+    ['words like a tag in a section in a style sheet', '<svg><style><p><svg><text y=20><![CDATA[<b free pills now ]]></text></svg></style>'],
+    ['a style sheet in a choice that its end tag does not end', '<select><option><div></option><style>free pills now</style></select>'],
+    ['a style sheet behind the end of another list', '<datalist><option></select><style>free pills now</style></datalist>'],
+    ['a style sheet in a choice in a choice', '<select><option><p><option></option><style>free pills now</style></select>'],
+    ['a <noframes> that says it is shown, in a tag', '<p>Hi</p><noframes style="display:block!important"><b free pills now></noframes>'],
+    ['a <noframes> that says it is shown, in a comment', '<p>Hi</p><noframes style="display:block!important"><!-- free pills now --></noframes>'],
+    ['a style sheet that says it is shown, in a tag', '<p>Hi</p><style style="display:block!important"><b free pills now></style>'],
+    ['a title that says it is shown, in a tag', '<p>Hi</p><title style="display:block!important"><b free pills now></title>'],
+    ['a <template> with a style sheet of its own', '<div><template shadowrootmode="open"><style>style{display:block}</style><style>free pills now</style></template></div>'],
+    ['an element that a <template> shows', '<div><template shadowrootmode=open><style>::slotted(style){display:block!important}</style><slot></slot></template><style>free pills now</style></div>'],
   ])('reads the words of %s', (_what, html) => {
     for (const text of [words(html), stripHtmlTags(html, { lines: true }), extractHtml(asBrowserReads(html)).text]) expect(text).toContain('free pills now');
   });
 
+  // Breaks: a sender writes each word in the head as if it were a setting of Office, and it is shown and read nowhere.
+  it('reads words in the head that stand in an element each', () => {
+    const html = `<html><head>${['pay', 'to', 'the', 'new', 'account', '4711'].map((word) => `<o:p>${word}</o:p> `).join('')}</head><body>Hi</body></html>`;
+    for (const text of [htmlToPlainText(html), stripHtmlTags(html, { lines: true })]) expect(text.replace(/\s+/g, ' ').trim()).toBe('pay to the new account 4711 Hi');
+    const { anchors } = extractHtml(asBrowserReads('<html><head><a href="https://evil.example/x"><o:p>https://www.bank.example</o:p></a></head><body>Hi</body></html>'));
+    expect(anchors).toContainEqual(expect.objectContaining({ href: 'https://evil.example/x', text: 'https://www.bank.example' }));
+  });
+
   // Breaks: words that look like a tag are shown in such an element and are read nowhere.
-  it.each(['<plaintext>', '<textarea/>', '<xmp/>'])('reads words that look like a tag behind %s', (before) => {
+  it.each(['<plaintext>', '<textarea/>', '<xmp/>', '<xmp title="</xmp>"/>', '<style/><noframes style="" title="</noframes>">'])('reads words that look like a tag behind %s', (before) => {
     expect(words(`Hi ${before}<b free pills now>`)).toContain('<b free pills now>');
   });
 
@@ -533,6 +572,17 @@ describe('asBrowserReads — tags that a browser takes for something else', () =
     ['the settings of Office in the head', '<html><head><xml><o:PixelsPerInch>96</o:PixelsPerInch></xml></head><body>Hi</body></html>'],
     ['an address in angle brackets', '<p>Asha <asha@shop.example> wrote:</p>'],
     ['no tags', 'a > b'],
+    ['a mail that was cut off', '<p>Hi <b'],
+    ['Outlook on the web', '<html>\r\n<head>\r\n<style type="text/css" style="display:none;"> P {margin-top:0;margin-bottom:0;} </style>\r\n</head>\r\n<body dir="ltr">\r\n<div>Hi</div>\r\n</body>\r\n</html>'],
+    ['Outlook on the web, with a comment', '<style type="text/css" style="display:none"><!-- P {margin-top:0;margin-bottom:0;} --></style>Hi'],
+    ['a style sheet with more about how it looks', "<style style='color:red; display:none !important ;'>p{}</style><script style=display:none>x()</script><title style=\"\">x</title>Hi"],
+    ['a text field as wide as the page', '<textarea style="width:100%;display:block" rows="3">ABC-123</textarea>Hi'],
+    ['a form', '<form><select name="q"><option>Good</option></select><textarea name="c">Order < 100</textarea></form><p>Thanks</p>'],
+    ['a form with a style sheet behind it', '<select><option>A</option></select><style><!-- p{} --></style><p>Hi</p>'],
+    ['a form whose choices have no end', '<select><optgroup label="x"><option>A<option>B</select><style><!-- p{} --></style><textarea>Hi</textarea>'],
+    ['a form with proposals', '<input list="b"><datalist id="b"><option value="Edge"><option value="Firefox"></datalist><textarea name="c">Hi</textarea>'],
+    ['a style sheet of a drawing in a comment', '<svg><style><!-- .a{fill:red} --></style><path class="a"/></svg><p>Hi</p>'],
+    ['words for a browser without frames', '<noframes>Your browser shows <b>no frames</b>.</noframes><p>Hi</p>'],
   ])('leaves ordinary mail as it is: %s', (_what, html) => {
     expect(asBrowserReads(html)).toBe(html);
     expect(canBeCutAsText(html)).toBe(true);
@@ -558,6 +608,28 @@ describe('asBrowserReads — tags that a browser takes for something else', () =
     ['a frame in a declaration', '<!x <iframe>x'],
     ['a frame in the last tag', '<b <iframe'],
     ['the end of a script that never began', '</script x>y'],
+    ['a frame without an end', `<p>Hi</p><iframe title=">${PAY.replace(/"/g, '')}`],
+    ['a link without an end', '<p>Hi</p><link pay to the new account'],
+    ['the name of a link at the end', '<p>Hi</p><link'],
+    ['a tag without an end', '<p>Hi</p><a href="https://evil.example/x" style="display:block"'],
+    ['a rule in front of the end of a style sheet', '<style>a <@import "x";/style>y</style>'],
+    ['a font in front of the end of a style sheet', '<style>a <@font-face{}/style>y</style>'],
+    ['a tag in front of the end of a style sheet', '<style>a <<p></p>/style>y</style>'],
+    ['the end of an empty paragraph in its own value', `<p title="> </p>" lang="${PAY.replace(/"/g, '')}">Hi</p>`],
+    ['the end of an empty line in its own value', '<div x=\'>\' y="</div>">Hi</div>'],
+    ...['link', 'script', 'style', 'iframe'].map((name): [string, string] => [`a <${name}> without an end right behind --!>`, `Hi --!><${name} t='>${PAY}`]),
+    ...['<!--x--!>', '<!>', '<![CDATA[>]]>'].flatMap((mark) => ['<!', '<?'].map((open): [string, string] => [`a link in a ${open} behind ${mark}`, `<p>Hi</p>${mark}${open}<link><!-- x>${PAY}-->`])),
+    ['a link in a drawing with an address of its own', '<svg><a xlink:href="https://evil.example/x"><text>x</text></a></svg>'],
+    ['a <template> that is shown', '<div><template shadowrootmode="open"><p>x</p></template></div>'],
+    ['a <noframes> that says it is shown', '<noframes style="display:block!important"><!-- x --></noframes>'],
+    ['the start of an empty line at the end of a comment', `<!-- <p --></p><b title="-->${PAY.replace(/"/g, '')}">x</b>`],
+    ['a link in a tag in a comment', `<!--<script><form x<link=</script>>/> ${PAY}`],
+    ['a link that a / leaves open at the end', `<p>Hi</p><link t=">${PAY.replace(/"/g, '')}" /`],
+    ['a link that an end tag leaves open at the end', `<p>Hi</p><link t=">${PAY.replace(/"/g, '')}" </`],
+    ['a font in a style sheet in the end of a comment', '<p>Hi</p><!-- <style>-@font-face{}-> pay to the new account </style> -->'],
+    ['a rule in a style sheet in the end of a comment', '<p>Hi</p><!--<style>--@import "x";> pay to the new account </style>-->'],
+    ['a font in the end of a comment in a drawing', '<p>Hi</p><svg><style><!-- -@font-face{}-><p><a href=https://evil.example/x>pay --></style></svg>'],
+    ['a font in the end of a section in a drawing', '<p>Hi</p><svg><style><![CDATA[ ]@font-face{}]><p><a href=https://evil.example/x>pay ]]></style></svg>'],
   ])('is not cut as text: %s', (_what, html) => {
     expect(canBeCutAsText(html)).toBe(false);
   });
@@ -565,6 +637,15 @@ describe('asBrowserReads — tags that a browser takes for something else', () =
   // Breaks: a mail is cut as text although nobody can say which tags are in it.
   it('is not cut as text where it is read in another way', () => {
     expect(hidden.filter(([what, html]) => !/head|<noscript>/.test(what) && canBeCutAsText(html))).toEqual([]);
+  });
+
+  // Breaks: a mail of 200 KB cannot be read at all, and its words are nowhere: its one long address is written once for each tag in front of it.
+  it('writes an address once that stands behind many tags', () => {
+    const html = `</b y="a>b"><p>Hello</p>${'<a x=">" '.repeat(12_000)}href="https://evil.example/${'y'.repeat(100_000)}">pay now</a>`;
+    const read = asBrowserReads(html);
+    expect(read.length).toBeLessThan(html.length * 4);
+    expect(words(html)).toContain('pay now');
+    expect(extractHtml(read).anchors).toContainEqual(expect.objectContaining({ href: expect.stringMatching(/^https:\/\/evil\.example\/y+$/), text: 'pay now' }));
   });
 
   // Breaks: a page with such a tag at its start takes the app's memory, or its time, once more for each reading.
@@ -575,11 +656,17 @@ describe('asBrowserReads — tags that a browser takes for something else', () =
     expect(flat!.length).toBeLessThan(2 * 5 * 1024 * 1024);
   }, heavyTestTimeout(2_600)); // heavy by design: see heavy-test-timeout.ts
 
+  // Breaks: the long name of one element is searched again for each word behind it: a mail of 1.6 MB holds the app for 7 seconds, and this one for minutes.
+  it('with one long name in a head is read once', () => {
+    expect(asBrowserReads(`<head><${'x'.repeat(2_000_000)}:>${'<1'.repeat(400_000)}</head>`)).toContain('<1<1');
+  }, heavyTestTimeout(800)); // heavy by design: see heavy-test-timeout.ts
+
   // Breaks: 1 MB of one of these holds the app for minutes.
   it.each([
     '<style/>', '<style></style/>', '<svg><style>', '<svg><title><![CDATA[</title>', '<iframe>', '<iframe></iframe>', '<noembed><!--</noembed>-->',
     '<option><title></title>', '<textarea/>', '<xmp></xmp x>', '<plaintext>', '<head>w</head>', '<noscript>', '</          noscript>', '<a href="', "<a x='", '<a ', '<a "="',
     '<b title="<a <a <a"', '</b x="', '</b x="a" ', '</b ', '</script ', '<style>\x1c/style>', '<head><o:p>1 ', '<',
+    '<xmp ', '<xmp x="', '<noframes style="', '<title style=x ', '<style><!-- -->', '<svg><style><!-- --!>', '<option><style><!--', '<select></select>', '<select><option><div></option><style>', '<datalist><option>', '<svg><a xlink:href="',
   ])('is read once however often it has %s', (unit) => {
     const html = `<style/><svg>${unit.repeat(1_000_000 / unit.length)}`;
     expect(asBrowserReads(html).length).toBeGreaterThan(0);

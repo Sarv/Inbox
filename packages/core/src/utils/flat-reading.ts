@@ -20,6 +20,9 @@ const BLOCKS: ReadonlySet<string> = new Set([
 
 /** Elements that show the tags in them as they are written, the last two up to the end of the page: a style sheet in an option, which shows it, can end anywhere. */
 const SHOWS_TAGS: ReadonlySet<string> = new Set(['textarea', 'xmp', 'plaintext', 'option']);
+/** These too, but only where a `style` of their own shows them. */
+const CAN_SHOW_TAGS: ReadonlySet<string> = new Set(['noframes', 'style', 'title']);
+const HAS_STYLE = /[\s"'/]style\s*=/i;
 
 /** The end of a reading (`endOf`) in what is read a second time, which is no words. */
 const END_OF_READING = '<!--"\'--><!--]]>-->';
@@ -32,36 +35,50 @@ const NAME = /^<(\/?)([^ \t\n\f\r/>]*)/;
 const ATTRIBUTE = /([^ \t\n\f\r/>][^ \t\n\f\r/>=]*)(?:[ \t\n\f\r]*=[ \t\n\f\r]*(?:"([^"]*)"?|'([^']*)'?|([^ \t\n\f\r>]*)))?[ \t\n\f\r/]*/y;
 const BLANKS = /[ \t\n\f\r/]*/y;
 
+/** The address of a link, and where it was written last. */
+interface Link {
+  readonly address?: string;
+  at?: number;
+}
+
 const asWords = (text: string): string => text.replace(/</g, '&lt;');
 
 /**
- * The address of the link whose tag name ends at `from`. `known` keeps what was found from each attribute on: a tag
- * without an end has all the others after it in it, and would be read again from each of them.
+ * What `find` makes of an attribute of the tag whose name ends at `from`, or of its end. `known` keeps what was found from
+ * each attribute on: a tag without an end has all the others after it in it, and would be read again from each of them.
  */
-function addressOf(html: string, from: number, known: Map<number, string | undefined>): string | undefined {
+function inTag<Found>(html: string, from: number, known: Map<number, Found>, find: (name: string, value: string) => Found | undefined, atEnd: (at: number) => Found): Found {
   BLANKS.lastIndex = from;
   BLANKS.test(html);
   let at = BLANKS.lastIndex;
   const passed: number[] = [];
-  let address: string | undefined;
-  while (address === undefined && at < html.length && html[at] !== '>') {
+  let found: Found | undefined;
+  while (found === undefined && at < html.length && html[at] !== '>') {
     if (known.has(at)) {
-      address = known.get(at);
+      found = known.get(at)!;
       break;
     }
     passed.push(at);
     ATTRIBUTE.lastIndex = at;
     const [, name, inDouble, inSingle, plain] = ATTRIBUTE.exec(html)!;
-    if (/^(?:xlink:)?href$/i.test(name!)) address = inDouble ?? inSingle ?? plain ?? '';
+    found = find(name!, inDouble ?? inSingle ?? plain ?? '');
     at = ATTRIBUTE.lastIndex;
   }
-  for (const start of passed) known.set(start, address);
-  return address;
+  found ??= atEnd(at);
+  for (const start of passed) known.set(start, found);
+  return found;
 }
 
 export function flatReading(html: string): string {
   const read: string[] = [];
-  const known = new Map<number, string | undefined>();
+  const linkBy = (attribute: string, known: Map<number, Link>) => (from: number): Link =>
+    inTag(html, from, known, (name, address) => (name.toLowerCase() === attribute ? { address } : undefined), () => ({}));
+  const linkOf = linkBy('href', new Map());
+  /** In a drawing, and only if it has no other: a browser opens the first. */
+  const drawnLinkOf = linkBy('xlink:href', new Map());
+  const tagEnds = new Map<number, number>();
+  /** Not always at the first `>`: that one, and what is behind it, can stand in a value. */
+  const endOfTag = (from: number): number => inTag(html, from, tagEnds, () => undefined, (at) => at);
   /** Up to where tags may be words, and by element, where the next of its end tags is. */
   let isShownUntil = 0;
   const ends = new Map<string, number>();
@@ -76,26 +93,44 @@ export function flatReading(html: string): string {
     return at;
   };
 
+  let sectionEnd = -1;
+  const sectionEndAfter = (from: number): number => {
+    if (sectionEnd < from) sectionEnd = html.indexOf(']]>', from);
+    if (sectionEnd === -1) sectionEnd = html.length;
+    return sectionEnd;
+  };
+
   for (const found of html.matchAll(PIECES)) {
     const [piece] = found;
     const at = found.index;
     const tag = /^<[a-z/!?]/i.test(piece) ? NAME.exec(piece)! : null;
     if (piece === END_OF_READING) continue;
     if (!tag) read.push(asWords(piece));
-    else if (piece.startsWith('<!--') || /^<!\[CDATA\[$/i.test(piece)) read.push(' ');
-    else {
+    else if (piece.startsWith('<!--')) read.push(' ');
+    else if (/^<!\[CDATA\[$/i.test(piece)) {
+      read.push(' ');
+      // Tags are words in it.
+      isShownUntil = Math.max(isShownUntil, sectionEndAfter(at));
+    } else {
       const name = tag[2]!.toLowerCase();
       const isEnd = tag[1] === '/';
       const words = at < isShownUntil ? asWords(piece) : '';
       // Not in the text of the link it ends.
       if (!isEnd) read.push(words);
       if (name === 'a' || name === 'area') {
-        const address = isEnd ? undefined : addressOf(html, at + 1 + name.length, known);
-        if (address !== undefined) read.push(`<a href="${address.replace(/"/g, '&quot;')}">`);
+        const from = at + 1 + name.length;
+        const link: Link = isEnd ? {} : [linkOf(from), drawnLinkOf(from)].find(({ address }) => address !== undefined) ?? {};
+        if (link.address !== undefined) {
+          // Tags without an end have the same address behind them. The text of the link is behind the last of them, and
+          // to write it for each would make 100 MB of 60 KB.
+          if (link.at !== undefined) read[link.at] = '';
+          link.at = read.length;
+          read.push(`<a href="${link.address.replace(/"/g, '&quot;')}">`);
+        }
         if (isEnd || name === 'area') read.push('</a>');
       } else if (BLOCKS.has(name)) read.push('<br>');
       if (isEnd) read.push(words);
-      if (!isEnd && SHOWS_TAGS.has(name)) isShownUntil = Math.max(isShownUntil, endAfter(name, at));
+      if (!isEnd && (SHOWS_TAGS.has(name) || (CAN_SHOW_TAGS.has(name) && HAS_STYLE.test(piece)))) isShownUntil = Math.max(isShownUntil, endAfter(name, endOfTag(at + 1 + name.length)));
     }
   }
   return read.join('');

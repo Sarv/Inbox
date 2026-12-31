@@ -668,18 +668,26 @@ const backgroundOf = (element: Element): ReturnType<typeof parseColor> => {
  * differently for each. Handing it a different shape than it was given would
  * change where that injection lands — and a document that arrived with a
  * doctype must leave with one, or the frame silently re-renders the whole
- * message in quirks mode.
+ * message in quirks mode. One with a `<` in it is none that anybody means, and
+ * would look like a tag to whoever cuts the text. `write` gives the HTML of an
+ * element, or of what is in it. A page of nothing but `<!d` has not even a body.
  */
-export const serializeDocument = (document: Document, original: string): string => {
+export const serializeDocument = (
+  document: Document,
+  original: string,
+  write: (element: Element, isWhole: boolean) => string = (element, isWhole) => (isWhole ? element.outerHTML : element.innerHTML),
+): string => {
+  const written = (element: Element | null, isWhole: boolean): string => (element ? write(element, isWhole) : '');
   if (/<html\b/i.test(original)) {
-    const doctype = /<!doctype[^>]*>/i.exec(original);
-    return `${doctype ? doctype[0] : ''}${document.documentElement.outerHTML}`;
+    // Up to the next `<` at most: from each of 50,000 doctypes without an end, the search for one took ten seconds.
+    const doctype = /<!doctype[^<>]*[<>]/i.exec(original)?.[0] ?? '';
+    return `${doctype.includes('<', 1) ? '<!DOCTYPE html>' : doctype}${written(document.documentElement, true)}`;
   }
   // The parser put what stood before the <body> (its stylesheet) into the head.
-  if (/<body\b/i.test(original)) return `${document.head.innerHTML}${document.body.outerHTML}`;
+  if (/<body\b/i.test(original)) return `${written(document.head, false)}${written(document.body, true)}`;
   // A fragment: the parser will have hoisted a leading <style> into the head,
   // so the head comes back with it or the message loses its stylesheet.
-  return `${document.head.innerHTML}${document.body.innerHTML}`;
+  return `${written(document.head, false)}${written(document.body, false)}`;
 };
 
 /**

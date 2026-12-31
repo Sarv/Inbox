@@ -28,7 +28,7 @@ export interface PrintableEmail {
 function printedBody(email: PrintableEmail): string {
   if (hasNoText(email)) return `<p><em>${NO_TEXT_NOTICE}</em></p>`;
   const html = htmlBodyOf(email);
-  return html ? stripActiveContent(withPlainTags(html)) : plainTextToHtml(email.rawBody || email.cleanBody || '(no content)');
+  return html ? stripActiveContent(withPlainTags(html, true)) : plainTextToHtml(email.rawBody || email.cleanBody || '(no content)');
 }
 
 /**

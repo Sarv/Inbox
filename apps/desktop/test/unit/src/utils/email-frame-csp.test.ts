@@ -74,6 +74,12 @@ describe('withLeadingCsp', () => {
     expect(withLeadingCsp('<p>a</p><!DOCTYPE html>', false)).toBe(`${BLOCKING}${ALWAYS_HIDDEN}<p>a</p><!DOCTYPE html>`);
   });
 
+  // Breaks: a sender opens our layer again by its name and shows the text of a style sheet, which no check has read.
+  it('hides what a page never shows in a layer that no email can name', () => {
+    expect(ALWAYS_HIDDEN).toMatch(/^<style>@layer\{[^{}]+\{display:none!important\}\}<\/style>$/);
+    for (const name of ['head', 'title', 'style', 'script', 'template', 'noembed', 'noframes']) expect(ALWAYS_HIDDEN).toContain(name);
+  });
+
   it('adds extra head content right after the policy', () => {
     expect(withLeadingCsp('<p>x</p>', true, '<style>t</style>')).toBe(`${emailFrameCsp(true)}${ALWAYS_HIDDEN}<style>t</style><p>x</p>`);
   });

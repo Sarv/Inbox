@@ -10,6 +10,8 @@ describe('flatReading', () => {
   it.each([
     ['words in a comment', 'a<!-- b -->c', 'a  b -->c'],
     ['words in a section', 'a<![cdata[ b ]]>c', 'a  b ]]>c'],
+    ['tags as they are written, in a section', '<![CDATA[<b x>]]><b y>', ' &lt;b x>]]>'],
+    ['tags as they are written, in a section never closed', '<b x><![CDATA[<b y>', ' &lt;b y>'],
     ['words in a style sheet and a title', '<style>a</style><title>b</title>', 'ab'],
     ['words in a value, behind its first >', '<b title="x>y">z</b>', 'y">z'],
     ['words in a <template>', '<template>a</template>', 'a'],
@@ -34,8 +36,9 @@ describe('flatReading', () => {
     ['of a map', '<area/href=/x>', '<a href="/x"></a>'],
     ['without a value', '<a href>a</a>', '<a href="">a</a>'],
     ['behind signs that are no attribute', '<a / ="b" href=/x>a</a>', '<a href="/x">a</a>'],
-    // The rest of both is the same, and is looked through once.
-    ['behind two that begin in one another', '<a b=" ><a " c href=/x>a</a>', '<a href="/x"><a href="/x">a</a>'],
+    // The rest of both is the same, and is looked through once. The text of the link stands behind the last.
+    ['behind two that begin in one another', '<a b=" ><a " c href=/x>a</a>', '<a href="/x">a</a>'],
+    ['of a drawing, but the one of the page before it', '<a xlink:href="/x" href="/y">a</a>', '<a href="/y">a</a>'],
     ['that never ends', '<a href="/x', '<a href="/x">'],
     // A browser is in a tag there, or in words that end with the same >.
     ['but not in the value of another tag', '<b title="<a href=/x>a</a>', 'a</a>'],

@@ -5,9 +5,9 @@ import { html as standard, parse, type DefaultTreeAdapterMap } from 'parse5';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
-import { stripBlockingResources } from '../../../../src/utils/email-strip';
-import { withPlainTags } from '../../../../src/utils/plain-tags';
-import { asBrowserWrites, StandardDomParser } from '../../../helpers/standard-dom-parser';
+import { buildPrintDocument } from '../../../../src/components/email-detail/print-document';
+import { buildSrcdoc } from '../../../../src/components/SandboxedEmailBody';
+import { StandardDomParser } from '../../../helpers/standard-dom-parser';
 
 /**
  * The words and links the app reads out of a mail against those of the page that a browser builds, on random pages of
@@ -19,8 +19,8 @@ import { asBrowserWrites, StandardDomParser } from '../../../helpers/standard-do
  * show the user words that the list's preview, search, the AI and the spam filter do not have, or a false link that no
  * check sees.
  *
- * Left out is a <select>, in which Chromium reads every tag and shows none of the words, while parse5 still leaves out
- * most tags in it, a <style> too, and an <option>, which shows the text of a title.
+ * Left out are a <select>, in which Chromium reads every tag, while parse5 still leaves out most of them, and an
+ * <option>, which shows the text of a title or a style sheet in it. Core's own test has cases of both.
  */
 type Node = DefaultTreeAdapterMap['childNode'] | DefaultTreeAdapterMap['document'];
 
@@ -49,7 +49,8 @@ function shownOn(html: string): string[] {
 
 const VIEWS: Record<string, (html: string) => string> = {
   chat: (html) => html,
-  list: (html) => `<!DOCTYPE html><html><head></head><body>${stripBlockingResources(asBrowserWrites(withPlainTags(html)))}</body></html>`,
+  list: (html) => buildSrcdoc(html, '', false, false),
+  print: (html) => buildPrintDocument({ date: 0, rawBody: html, contentType: 'html' }, false),
 };
 
 /** What the app misses of a page, by the view that shows it. */
@@ -146,10 +147,29 @@ function pageOfText(random: () => number): string {
   for (let i = 2 + Math.floor(random() * 9); i > 0; i -= 1) {
     html += pick([
       word, word, link, link, () => tag(1), () => tag(1), () => tag(1), () => tag(0),
-      () => pick(['<!--', '-->', '--!>', '<!>', '<!-->', '<![CDATA[', ']]>', '"', "'", '>', '<', '<?', '<!x', '&lt;', '\x1c', '\x0f', '@import "', ';']),
+      () => pick(['<!--', '-->', '--!>', '<!>', '<!-->', '<![CDATA[', ']]>', '"', "'", '>', '<', '<?', '<!x', '&lt;', '\x1c', '\x0f', '\x0b', '\u00a0', '@import "', ';']),
+      () => pick(['<svg><a xlink:href="/x">', '<style/>', '</head>', ' ==">', '<!<link>', '<?<link>']),
     ])();
   }
   return `${html}${word()}${link()}`;
+}
+
+const CUT = [
+  '<style>', '</style>', '<', '/style>', '</sty', 'le>', '@import "x";', '@font-face{}', '{', '<p', '<p>', ' title="', '"', "'", '>', '> ', ' ', '</p>', '<br>', '<br><br><br>',
+  '<link', '<link>', '<script>', '<script', '</script>', '<iframe', '<iframe>', '<div', '</div>', ' href=/x', '<a', '</a>', '<!--', '-->', '<svg>', '<math>', '</svg>', '/', '<span', '</span>', '<b', '<noembed>', '</noembed>', '<title>', '</title>',
+];
+
+/** What the reader's list view cuts out of a mail, and what stands around it, in any order. */
+function pageOfCuts(random: () => number): string {
+  let words = 0;
+  let html = '';
+  for (let i = 4 + Math.floor(random() * 14); i > 0; i -= 1) {
+    const roll = random();
+    if (roll < 0.15) html += ` w${(words += 1)}x `;
+    else if (roll < 0.25) html += `<a href=/${(words += 1)}>w${words}x</a>`;
+    else html += CUT[Math.floor(random() * CUT.length)];
+  }
+  return `${html} w${words + 1}x`;
 }
 
 describe('the words and links of a mail, as the reader shows them', { timeout: heavyTestTimeout(1_500) }, () => {
@@ -167,6 +187,13 @@ describe('the words and links of a mail, as the reader shows them', { timeout: h
   it('are read from every page with elements in which tags are text', () => {
     const random = seeded(31122026);
     const pages = Array.from({ length: 5_000 }, () => pageOfText(random));
+    expect(pages.flatMap(missedOf).slice(0, 3)).toEqual([]);
+  });
+
+  // Breaks: what the list view, or the print page, cuts out of a mail turns hidden text into words, or into a false link that no check has seen.
+  it('are read from every page with pieces that the reader cuts out', () => {
+    const random = seeded(1012028);
+    const pages = Array.from({ length: 5_000 }, () => pageOfCuts(random));
     expect(pages.flatMap(missedOf).slice(0, 3)).toEqual([]);
   });
 

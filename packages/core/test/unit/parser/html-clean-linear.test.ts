@@ -221,16 +221,19 @@ describe('cleanEmailHtmlForLLM — every body cleans exactly as before', { timeo
 describe('the text passes are the regexes they replaced', () => {
   // Each pass against the regex it replaced, on every short string of the
   // tokens that matter to it and on longer random ones. Breaks if a pass
-  // drifts from what the cleaner did before.
-  const cases: Array<[string, (s: string) => unknown, (s: string) => unknown, readonly string[]]> = [
-    ['replaceImages', replaceImages, oldReplaceImages, ['<img', '<IMG', '<imgx', '>', '/', ' src=a', " src='t.example/track.x'", ' width=1', '"', 'x']],
+  // drifts from what the cleaner did before. The regex for images also took an `<img` in another tag (`<b<img>`)
+  // and an `<img">` for one, which a browser and the parser do not, and the words behind it went with it (html-clean.test.ts).
+  const allAreImages = /^(?:[^<]|<(?!img")[^<>]*>)*(?:<[^<>]*)?$/i;
+  const cases: Array<[string, (s: string) => unknown, (s: string) => unknown, readonly string[], RegExp?]> = [
+    ['replaceImages', replaceImages, oldReplaceImages, ['<img', '<IMG', '<imgx', '>', '/', ' src=a', " src='t.example/track.x'", ' width=1', '"', 'x'], allAreImages],
     ['the tracker test', (src) => replaceImages(`<img src="${src}">`), (src) => oldReplaceImages(`<img src="${src}">`), ['mailgun', 'MailGun', '/o/', '/O/', '/o/?', '\n', '\r', '\u2028', 'x', 'track.', 'mailgu']],
     ['isMailgunOpenPixel', isMailgunOpenPixel, (src) => /mailgun.*\/o\//i.test(src), ['mailgun', 'MAILGUN', '/o/', '/O', 'o/', '\n', '\u2029', 'x']],
     ['collapseBlankLines', collapseBlankLines, oldCollapseBlankLines, [' ', '\n', '\u00a0', '\r', '\t', 'a']],
     ['unwrapSpanAndSmall', unwrapSpanAndSmall, oldUnwrapSpanAndSmall, ['<span>', '</span>', '<SPAN>', '</Span>', '<small>', '</SMALL>', 'x', '<', '</spanx>']],
   ];
-  it.each(cases)('%s', (_name, now, before, tokens) => {
-    const inputs = [...allStrings(tokens, 5), ...randomStrings(tokens, 3000, 24, 20261205)];
+  it.each(cases)('%s', (_name, now, before, tokens, only = /^/) => {
+    const inputs = [...allStrings(tokens, 5), ...randomStrings(tokens, 3000, 24, 20261205)].filter((s) => only.test(s));
+    expect(inputs.length).toBeGreaterThan(10_000);
     expect(inputs.filter((s) => JSON.stringify(now(s)) !== JSON.stringify(before(s)))).toEqual([]);
   });
 });
