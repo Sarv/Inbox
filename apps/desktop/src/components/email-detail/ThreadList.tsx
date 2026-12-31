@@ -42,7 +42,7 @@ import { ReplyActionsBar } from './ReplyActionsBar';
 import { SecurityIndicator } from './SecurityIndicator';
 import { SenderAvatar } from './SenderAvatar';
 import type { EmailDetailContext } from './types';
-import { carriesInvitation, hasLoadedBody, hasNoText, NO_TEXT_NOTICE, stripQuotedContentOf, stripSignatureOf, parseAttachments } from './utils';
+import { carriesInvitation, hasLoadedBody, hasNoText, htmlBodyOf, NO_TEXT_NOTICE, stripQuotedContentOf, stripSignatureOf, parseAttachments } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
 import './message-head.css';
 
@@ -182,7 +182,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
                             spamScore={email.spamScore}
                             spamReasons={email.spamReasons}
                             spamUserVerdict={email.spamUserVerdict}
-                            html={email.rawBody}
+                            html={htmlBodyOf(email)}
                             bodyLoaded={hasLoadedBody(email)}
                           />
                         </span>
@@ -301,7 +301,7 @@ export function ThreadList({ ctx }: ThreadListProps) {
                       fromAddress={email.fromAddress}
                       authStatus={email.authStatus}
                       {...filterFindings(email)}
-                      html={email.rawBody}
+                      html={htmlBodyOf(email)}
                     />
                     {carriesInvitation(email) && (
                       <CalendarInviteBanner

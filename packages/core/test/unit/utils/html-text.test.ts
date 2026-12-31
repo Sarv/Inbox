@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { heavyTestTimeout } from '../../../src/test-support/heavy-test-timeout';
-import { htmlMiningWindow, htmlToPlainText, repairedCleanBody, startsAsHtmlPage, stripHtmlTags, textOfTextPart } from '../../../src/utils/html-text';
+import { htmlForTextConversion, htmlMiningWindow, htmlToPlainText, repairedCleanBody, startsAsHtmlPage, stripHtmlTags, textOfTextPart } from '../../../src/utils/html-text';
 import { MAX_HTML_PARSE_BYTES } from '../../../src/utils/mail-parse';
 
 
@@ -90,6 +90,51 @@ describe('htmlToPlainText', () => {
   });
 });
 
+describe('htmlToPlainText — words after a comment that a browser ends earlier', () => {
+  // Breaks: the preview and search miss words that the mail shows.
+  it('are read (browser-markup.test.ts has every case)', () => {
+    expect(htmlToPlainText('<p>Pay today <![CDATA[ x > but only if the goods arrived. ]]> Thanks</p>')).toBe('Pay today but only if the goods arrived. ]]> Thanks');
+    expect(htmlToPlainText('<p>Pay today <!-- x --!>but only</p><p><!>if they arrived</p>')).toBe('Pay today but only\n\nif they arrived');
+  });
+
+  // Breaks: a mark in front of a quoted page hides the answer above it.
+  it('are read when a page is quoted behind the mark', () => {
+    expect(htmlToPlainText('<p>my answer</p><![CDATA[ x ><html><body><p>the page</p></body></html>')).toBe('my answer\n\nthe page');
+  });
+
+  // Breaks: of a page that is read in every way, because its mark is not certain, only the first one is converted.
+  it('are read in every way when it is not certain what the mark is', () => {
+    const page = '<!DOCTYPE html><html><head><title>Bill</title></head><body><p>Hi</p><svg><font color="red"/><text><![CDATA[ a > b ]]></text></svg><p>Pay today</p></body></html>';
+    expect(htmlToPlainText(page)).toBe('Hi\n\na b ]]>\n\nPay today\n\nHi\n\nPay today\n\nHi\n\na > b\n\nPay today');
+  });
+
+  /**
+   * Regression: a link with a quoted font name made the mail count as doubtful, and the preview and the text for search were the
+   * data that Illustrator leaves in a logo.
+   */
+  it.each([`style="font-family:'Open Sans',Arial"`, `title="Bob's shop"`, 'title="Home > Sale"'])('are not the data of a logo after a link with %s', (attribute) => {
+    const logo = `<svg><switch><foreignObject><i:pgfRef xlink:href="#pgf"></i:pgfRef></foreignObject><g><path d="M0 0"/></g></switch><i:pgf id="pgf"><![CDATA[${'eJzNvWmP'.repeat(500)}]]></i:pgf></svg>`;
+    expect(htmlToPlainText(`<p><a href="https://shop.example/" ${attribute}>View online</a> ${logo}</p><p>Autumn sale</p>`)).toBe('View online\n\nAutumn sale');
+  });
+
+  // Regression: a big picture took the room of the later readings, and the words that only they have were gone.
+  it('are read in a mail with a big picture', () => {
+    const mail = `<img src="data:image/png;base64,${'A'.repeat(2_700_000)}"><svg><foreignObject><p></p></foreignObject><text><![CDATA[Acme > <style> ]]></text></svg><p>Pay today</p>`;
+    expect(htmlToPlainText(mail)).toContain('Pay today');
+  }, heavyTestTimeout(200)); // heavy by design: see heavy-test-timeout.ts
+
+  // Breaks: the text of a drawing grows when it is escaped, and the end of the mail is cut off by as much.
+  it('keeps the end of a mail with a CDATA section in a drawing', () => {
+    expect(htmlToPlainText(`<svg><text><![CDATA[${'&a'.repeat(500)}]]></text></svg><p>the last words</p>`)).toMatch(/&a\s+the last words$/);
+  });
+
+  // Breaks: such a section makes a body larger than the most the converter may be given.
+  it('stays within the cap when that text is all there is', () => {
+    const converted = htmlForTextConversion(`<svg><text><![CDATA[${'&a'.repeat(MAX_HTML_PARSE_BYTES / 4)}`);
+    expect(converted.length).toBeLessThanOrEqual(MAX_HTML_PARSE_BYTES);
+  }, heavyTestTimeout(1600)); // heavy by design: see heavy-test-timeout.ts
+});
+
 /**
  * The tag-stripper for callers that read lines (sender memory) or only ask "is
  * there text?" (draft autosave). It replaced `text.replace(/<[^>]+>/g, '')`, so
@@ -102,6 +147,12 @@ describe('stripHtmlTags', () => {
   it('keeps the text exactly as written — newlines, indentation and spaces', () => {
     expect(stripHtmlTags('<p>Dear Bob,</p>\n  Could you <b>sign</b>?\n\nSincerely,\nMe'))
       .toBe('Dear Bob,\n  Could you sign?\n\nSincerely,\nMe');
+  });
+
+  // Breaks: in a text mail about a feed, the preview and the AI miss the section it quotes, or all that follows on one without an end.
+  it('keeps a CDATA section of a text as it is written', () => {
+    for (const text of ['Use <![CDATA[ in the feed. Pay today', 'It has <![CDATA[<style>p > b{}]]> in it. Pay today']) expect(stripHtmlTags(text, { isText: true })).toBe(text);
+    expect(stripHtmlTags('<![CDATA['.repeat(200_000), { isText: true })).toHaveLength(1_800_000);
   });
 
   // Breaks: code inside <script>/<style> comes back as words. The regex removed
@@ -166,12 +217,11 @@ describe('stripHtmlTags', () => {
     expect(text).not.toContain('tail');
   }, heavyTestTimeout(320)); // heavy by design: see heavy-test-timeout.ts
 
-  // KNOWN GAP, not a goal: htmlparser2 (like html-to-text, which uses it) ends
-  // a comment only at `-->`, not at the `--!>` browsers also accept, so the
-  // text after such a comment is dropped. Pinned so a parser upgrade that
-  // closes the gap shows up here; the failure mode is lost text, never markup.
-  it('KNOWN GAP: drops the text after a comment closed with --!>', () => {
-    expect(stripHtmlTags('<!-- note --!><p>after</p>')).toBe('');
+  // Breaks: words a browser shows after such a mark are missing from the preview, search and prompts
+  // (browser-markup.test.ts has every case).
+  it('reads on where a browser ends a comment', () => {
+    expect(stripHtmlTags('<!-- note --!><p>after</p>')).toBe('after');
+    expect(stripHtmlTags('a <![CDATA[ x > b ]]>', { lines: true })).toBe('a  b ]]>');
   });
 });
 

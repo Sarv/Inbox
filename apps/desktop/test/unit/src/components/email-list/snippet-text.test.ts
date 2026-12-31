@@ -89,6 +89,12 @@ describe('previewText', () => {
     expect(previewText(stored, 100)).toBe(stored);
   });
 
+  // Regression: the preview of a mail that quotes a CDATA section with an open <style> in it ended there.
+  it('keeps the words after a CDATA section that somebody writes about', () => {
+    const about = 'It has <div><![CDATA[<b><style>p{}</b>]]></div> in it. The deadline is Friday.';
+    expect(previewText(about, 100)).toBe('It has <![CDATA[<b><style>p{}</b>]]> in it. The deadline is Friday.');
+  });
+
   // Breaks: one huge message of markup holds the list while it is drawn.
   it('reads only the start of a body made of markup', () => {
     expect(previewText(`<p>start</p>${'<i>x</i>'.repeat(500_000)}<p>end</p>`, 1_000_000)).not.toContain('end');

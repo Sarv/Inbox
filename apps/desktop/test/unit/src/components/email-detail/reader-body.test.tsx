@@ -206,3 +206,15 @@ describe.each(views)('a message the user marked Not spam, in %s', (_name, show) 
     expect(view.find('[role="alert"]')!.textContent).not.toContain('Looks like bulk mail');
   });
 });
+
+describe.each(views)('a text mail with HTML in its words, in %s', (_name, show) => {
+  const PASS = JSON.stringify({ spf: 'pass', dkim: 'pass', dmarc: 'pass', overall: 'pass' });
+  const about = 'Our feed sends <description><![CDATA[<p><a href="https://feeds.example.net/1">https://blog.shop.example/q3</a></p>]]></description>.';
+
+  // Breaks: a colleague's question about a feed is shown as it is written, without any link, and warns of a false one.
+  it('warns of no link, for there is none to click', () => {
+    const view = show(reply({ fromAddress: 'ravi@acme.example', authStatus: PASS, contentType: 'text', rawBody: about, cleanBody: about }));
+    expect(view.find('[role="alert"]')).toBeNull();
+    expect(view.all('[data-security-level]').at(-1)?.getAttribute('data-security-level')).toBe('verified');
+  });
+});

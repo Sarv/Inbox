@@ -136,7 +136,8 @@ describe('getEmailsPendingLinkReputation', () => {
 
     const rows = s.getEmailsPendingLinkReputation(10);
     expect(rows.map((r) => r.rawBody)).toEqual(['<a href="https://x.example">x</a>']);
-    expect(rows[0]).toMatchObject({ folderPath: 'INBOX', spamScore: 0, spamUserVerdict: null, fromAddress: 'a@b.com' });
+    // Without the type, the words of a text mail are read as HTML, and a link among them is lost.
+    expect(rows[0]).toMatchObject({ folderPath: 'INBOX', spamScore: 0, spamUserVerdict: null, fromAddress: 'a@b.com', contentType: 'text' });
     expect(s.countEmailsPendingLinkReputation()).toBe(1);
   });
 });

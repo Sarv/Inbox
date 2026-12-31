@@ -1396,6 +1396,15 @@ describe('AgentRepository — sender memory (writing style)', () => {
     });
   });
 
+  // Breaks: the sign-off after a CDATA section the user wrote about is not found.
+  it('reads the sign-off after a CDATA section in the words of a mail', () => {
+    seedEmail(db, {
+      id: 'sm-cdata', from: user, to: 'bob@corp.example', tags: '|Sent|', date: FIXED_NOW_SEC,
+      cleanBody: 'Hi Bob,\nit has <![CDATA[<b><style>]]> in it.\nBest regards,\nMe',
+    });
+    expect(repo.buildSenderMemory('bob@corp.example', user)).toMatchObject({ greeting: 'Hi Bob,', closing: 'Best regards,' });
+  });
+
   // Breaks: the user's greeting is learned with raw entities ("Hi Bob &amp;
   // Ann,") and the drafter copies them into a reply. The regex never decoded.
   it('decodes the entities of an HTML body once', () => {

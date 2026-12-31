@@ -310,6 +310,19 @@ describe('ThreadChatView', () => {
     expect(level({ spamUserVerdict: 'ham' })).toBe('unverified');
   });
 
+  // Breaks: a text mail that quotes the HTML of a feed is shown without any link, and warns of a false one.
+  it('warns of no link in a text mail with HTML in its words', () => {
+    const rawBody = 'It sends <description><![CDATA[<p><a href="https://feeds.example.net/1">https://blog.shop.example/q3</a></p>]]></description>.';
+    const level = (contentType: 'text' | 'html') => {
+      const view = render(<ThreadChatView ctx={context([email({ id: `about-${contentType}`, rawBody, cleanBody: rawBody, contentType })])} />);
+      const found = view.find('[data-security-level]')?.getAttribute('data-security-level');
+      view.unmount();
+      return found;
+    };
+    expect(level('html')).toBe('caution');
+    expect(level('text')).toBe('unverified');
+  });
+
   // Regression: both halves of the old footer row come back — the shield a
   // second time, and the sender's address under a header that already names
   // the sender (and gives the full From/To/Cc on hover).

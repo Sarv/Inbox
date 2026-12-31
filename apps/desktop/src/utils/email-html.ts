@@ -92,7 +92,8 @@ export function collapseExcessBlankSpace(html: string): string {
   if (!html) return html;
   // Empty blocks nest (`<div><div></div></div>`), so peel a few times — the
   // inner match leaves a marker that stops the outer from matching in one pass.
-  let out = html;
+  // A mark the sender wrote is a comment like any other, not a blank line.
+  let out = html.split(EMPTY_MARK).join('<!---->');
   for (let pass = 0; pass < 3; pass += 1) {
     const next = out.replace(EMPTY_BLOCK_RE, EMPTY_MARK);
     if (next === out) break;

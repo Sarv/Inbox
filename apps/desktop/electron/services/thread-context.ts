@@ -85,6 +85,13 @@ const isAlias = (aliases: ReadonlySet<string>, address: string): boolean => alia
 
 const bodyOf = (email: EmailRecord): string => email.rawBody || email.cleanBody || '';
 
+/** Whether that is text: a text mail, or an HTML mail of which only the words are stored. */
+const isTextBody = (email: EmailRecord): boolean => email.contentType === 'text' || !email.rawBody;
+
+/** The body as the AI reads it. */
+const cleanedBodyOf = (email: EmailRecord, maxLength: number): string =>
+  cleanEmailHtmlForLLM(bodyOf(email), { maxLength, isText: isTextBody(email) });
+
 /**
  * What a later member's sender wrote: the quoted tail cut from its text
  * (HTML converted first; plain text as it is, since converting it would
@@ -93,10 +100,10 @@ const bodyOf = (email: EmailRecord): string => email.rawBody || email.cleanBody 
  */
 function ownWordsOf(email: EmailRecord): string {
   const raw = bodyOf(email);
-  const text = email.contentType === 'text' ? raw : htmlToPlainText(raw);
+  const text = isTextBody(email) ? raw : htmlToPlainText(raw);
   const own = stripQuotedTail(text).trim();
   if (own) return own.length > MESSAGE_BODY_CHARS ? own.slice(0, MESSAGE_BODY_CHARS) : own;
-  return cleanEmailHtmlForLLM(raw, { maxLength: MESSAGE_BODY_CHARS });
+  return cleanedBodyOf(email, MESSAGE_BODY_CHARS);
 }
 
 function messageOf(email: EmailRecord, body: string, aliases: ReadonlySet<string>): ThreadMessage {
@@ -158,7 +165,7 @@ export function buildThreadMessages(
 
   const messages = parts
     ? partsAsMessages(first, parts, aliases)
-    : [messageOf(first, cleanEmailHtmlForLLM(bodyOf(first), { maxLength: FIRST_EMAIL_BODY_CHARS }), aliases)];
+    : [messageOf(first, cleanedBodyOf(first, FIRST_EMAIL_BODY_CHARS), aliases)];
   for (const email of later) messages.push(messageOf(email, ownWordsOf(email), aliases));
   return messages;
 }

@@ -42,7 +42,7 @@ function cutAtWord(text: string, maxChars: number): string {
 export function previewText(cleanBody: string | null | undefined, maxChars: number): string {
   const text = cleanBody ?? '';
   const shown = MARKUP.test(text.slice(0, MARKUP_CHARS_READ))
-    ? stripHtmlTags(text.slice(0, MARKUP_CHARS_READ), { lines: true }).replace(/\s+/g, ' ').trim()
+    ? stripHtmlTags(text.slice(0, MARKUP_CHARS_READ), { lines: true, isText: true }).replace(/\s+/g, ' ').trim()
     : text;
   return cutAtWord(shown, maxChars);
 }

@@ -63,6 +63,12 @@ describe('collapseExcessBlankSpace', () => {
     expect(collapseExcessBlankSpace(html)).toBe(html);
   });
 
+  // Breaks: a comment the sender wrote becomes a line break, which ends a drawing it stands in: the list view then
+  // shows words that no check of the mail has seen.
+  it('takes no comment of the mail for one of its own marks', () => {
+    expect(collapseExcessBlankSpace('<svg><!--sarv-blank--><g></g></svg><p></p>x')).toBe('<svg><!----><g></g></svg><br>x');
+  });
+
   it('handles empty input', () => {
     expect(collapseExcessBlankSpace('')).toBe('');
   });

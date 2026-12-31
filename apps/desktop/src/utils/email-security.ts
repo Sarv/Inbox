@@ -35,6 +35,9 @@ import {
   type SecurityCheck,
   type SecurityLevel,
 } from '@sarv-in/mailguard/security';
+import { browserReadings } from '@sarvinbox/core/html-text';
+
+import { htmlBodyOf } from '../components/email-detail/utils';
 
 import { createMessageMemo } from './message-memo';
 import { openMessages } from './open-messages';
@@ -87,6 +90,8 @@ export type SpamUserVerdict = 'spam' | 'ham' | null | undefined;
  * @param input.rules the user's trust/block rules (defaults to none)
  * @param input.trustedSender the user trusts this sender (utils/trusted-senders):
  *   the name and spam checks are set aside when the message authenticated
+ * @param input.html the message's HTML, and none for a text mail (`htmlBodyOf`): a
+ *   tag among its words is shown as it is written, and makes no link
  * @param input.bodyLoaded false while the body is still being fetched. Bodies
  *   load lazily here, so most callers know this and must say it: without it an
  *   unread message is assessed as one whose links were checked and found
@@ -112,10 +117,10 @@ export function assessEmailSecurity(input: {
     dmarcRecorded: auth?.dmarc === 'pass' || auth?.dmarc === 'fail',
     softSpf: auth?.dmarc === 'pass' && (auth.spf === 'softfail' || auth.spf === 'neutral') ? auth.spf : null,
   };
-  const assessment = assessSecurity({
+  const assessments = (input.html ? browserReadings(input.html) : [input.html]).map((html) => assessSecurity({
     fromName: input.fromName,
     fromAddress: input.fromAddress,
-    html: input.html,
+    html,
     bodyLoaded: input.bodyLoaded,
     // As if SPF had said nothing: the row that says what it said is added back below.
     auth: auth && facts.softSpf ? { ...auth, spf: 'none' } : auth,
@@ -123,13 +128,21 @@ export function assessEmailSecurity(input: {
     rules: input.rules,
     trustedSender: input.trustedSender,
     ...('bimi' in input ? { bimi: input.bimi } : {}),
-  });
+  }));
+  // A mail that can be read in several ways is what the worst of them is. Never all in one: each link would count once for each.
+  const assessment = assessments.reduce((worst, next) => (isWorse(next, worst) ? next : worst));
   const proofless = !facts.proved && LEVEL_RANK[assessment.level] < LEVEL_RANK.unverified;
   return {
     ...assessment,
     level: proofless ? 'unverified' : assessment.level,
     checks: assessment.checks.map((check) => inboxCopy(check, input, facts, assessment.trusted)),
   };
+}
+
+/** Whether `one` says more against a mail than `other`. */
+function isWorse(one: SecurityAssessment, other: SecurityAssessment): boolean {
+  const badLinks = ({ untrustedLinks, blockedLinks }: SecurityAssessment): number => untrustedLinks.length + blockedLinks.length;
+  return (LEVEL_RANK[one.level] - LEVEL_RANK[other.level] || badLinks(one) - badLinks(other)) > 0;
 }
 
 /** What the stored verdict proves, for the wording of the rows. */
@@ -342,6 +355,7 @@ export function firstFlaggedEmailId(
     fromName?: string | null;
     fromAddress?: string | null;
     rawBody?: string | null;
+    contentType?: string | null;
     authStatus?: string | null;
     spamScore?: number | null;
     spamReasons?: string | null;
@@ -356,7 +370,7 @@ export function firstFlaggedEmailId(
     // Remembered per message: this runs again for the whole thread whenever
     // any one of its bodies lands, and only that one has anything new to say.
     const { level } = assessMessageSecurity(e.id, {
-      fromName: e.fromName, fromAddress: e.fromAddress, html: e.rawBody, authStatus: e.authStatus,
+      fromName: e.fromName, fromAddress: e.fromAddress, html: htmlBodyOf(e), authStatus: e.authStatus,
       ...filterFindings(e), rules,
       trustedSender: isTrusted(e.fromAddress),
     });

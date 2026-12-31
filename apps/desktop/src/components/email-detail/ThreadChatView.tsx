@@ -42,7 +42,7 @@ import { AiSpamHint } from './PhishingWarningBanner';
 import { ReplyActionsBar, ReplyQuickActions } from './ReplyActionsBar';
 import { SecurityIndicator } from './SecurityIndicator';
 import type { EmailDetailContext } from './types';
-import { carriesInvitation, hasLoadedBody, messageAccessibleName, parseAttachments } from './utils';
+import { carriesInvitation, hasLoadedBody, htmlBodyOf, messageAccessibleName, parseAttachments } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
 
 const log = createLogger('ThreadChatView');
@@ -529,7 +529,7 @@ export function ThreadChatView({ ctx }: ThreadChatViewProps) {
             accountId={messageAccountOf(email as { accountId?: string | null }, paneAccountId)}
             fromName={email.fromName}
             fromAddress={email.fromAddress}
-            html={email.rawBody}
+            html={htmlBodyOf(email)}
             bodyLoaded={hasLoadedBody(email)}
             authStatus={email.authStatus}
             spamScore={email.spamScore}

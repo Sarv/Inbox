@@ -181,7 +181,7 @@ Draft a reply in the user's style:`;
   private cleanReplyBody(body: string): string {
     // Strip HTML with the linear tag strip — a regex here went quadratic on a
     // body of unclosed `<`, and this runs on every sent mail sampled.
-    let s = stripHtmlTags(body)
+    let s = stripHtmlTags(body, { isText: true })
       .replace(/^>.*$/gm, '') // Strip quoted text
       .replace(/^On .+ wrote:$/gm, ''); // Strip "On ... wrote:"
 

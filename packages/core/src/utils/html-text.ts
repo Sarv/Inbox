@@ -18,7 +18,10 @@
 import { BoundedParser, normalizeHtmlStructure } from '@sarv-in/mailguard/html';
 import { compile, type DomNode, type FormatCallback, type SelectorDefinition } from 'html-to-text';
 
+import { asBrowserReads, browserReadings, sectionsAsWords } from './browser-markup';
 import { MAX_HTML_PARSE_BYTES } from './mail-parse';
+
+export { asBrowserReads, browserReadings };
 
 export interface HtmlToPlainTextOptions {
   /**
@@ -164,8 +167,9 @@ function withoutInnerPageFrames(html: string): string {
 
 /**
  * The HTML to give `html-to-text` for `html`: `normalizeHtmlStructure` of it
- * (`@sarv-in/mailguard/html`), never the HTML as written, and without the frame
- * of a page quoted inside it ({@link withoutInnerPageFrames}).
+ * (`@sarv-in/mailguard/html`), never the HTML as written, with its comments ending
+ * where a browser ends them ({@link asBrowserReads}) and without the frame of a
+ * page quoted inside it ({@link withoutInnerPageFrames}).
  *
  * Normalised because the parser underneath costs the square of a body that
  * nests without end, or repeats end tags that close nothing: a crafted 1.5 MB
@@ -183,7 +187,8 @@ function withoutInnerPageFrames(html: string): string {
  * its words, in order, and its lines, without the rest of its structure.
  */
 export function htmlForTextConversion(written: string): string {
-  const html = withoutInnerPageFrames(written);
+  // A CDATA section written as text is longer than it was, and so is a mail read in several ways: room for that up to the callers' cap, or the mail's last words would go.
+  const html = noLongerThan(withoutInnerPageFrames(asBrowserReads(written)), Math.max(written.length, MAX_HTML_PARSE_BYTES));
   const normalized = noLongerThan(normalizeHtmlStructure(html), html.length);
   if (normalized.length * MAX_LOAD_PER_CHAR <= MAX_CONVERSION_LOAD) return normalized;
   if (conversionLoad(normalized) <= MAX_CONVERSION_LOAD) return normalized;
@@ -197,9 +202,9 @@ export function htmlForTextConversion(written: string): string {
  * ends without its end tag, `&lt;` for each `<` of escaped raw text), and the
  * callers' size caps were checked against the body as written: mailparser
  * refuses an HTML part over `maxHtmlLengthToParse` with an error that fails the
- * whole message. So the result is never longer than the body; what a cut
- * loses is the end of a hostile body's text. Ordinary mail is never cut: it
- * is not flattened, and normalising only drops tags.
+ * whole message. So what a step may add is limited, and what a cut loses is the
+ * end of a hostile body's text. Ordinary mail is never cut: it is not
+ * flattened, and normalising only drops tags.
  */
 function noLongerThan(html: string, max: number): string {
   if (html.length <= max) return html;
@@ -402,6 +407,12 @@ export interface StripHtmlTagsOptions {
    * collapses the whitespace.
    */
   lines?: boolean;
+  /**
+   * The input is the text of a mail, which may have a few tags in it, not a page a
+   * browser shows: a `<![CDATA[` in it is something somebody wrote about, and stays in
+   * the text as it is.
+   */
+  isText?: boolean;
 }
 
 /**
@@ -429,9 +440,8 @@ export interface StripHtmlTagsOptions {
  * NOT a sanitizer: the output is text and can hold a `<` (from `&lt;`). Escape
  * it before it goes anywhere HTML is rendered.
  *
- * Known gap, shared with {@link htmlToPlainText}: htmlparser2 ends a comment
- * only at `-->`, not also at the `--!>` browsers accept, so text after a
- * `--!>`-closed comment is dropped — lost, never leaked as markup.
+ * Comments end where a browser ends them ({@link asBrowserReads}), so the words
+ * after one are here too.
  *
  * `''` for empty or non-string input. Capped at {@link MAX_HTML_PARSE_BYTES}
  * like {@link htmlToPlainText}.
@@ -467,7 +477,7 @@ export function stripHtmlTags(html: string, options: StripHtmlTagsOptions = {}):
       if (skipDepth === 0) text.push(chunk);
     },
   });
-  parser.end(capped);
+  parser.end(options.isText ? sectionsAsWords(capped) : asBrowserReads(capped));
   return text.join('');
 }
 

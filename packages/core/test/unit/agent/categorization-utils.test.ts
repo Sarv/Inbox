@@ -1220,6 +1220,17 @@ describe('buildSecurityContext', () => {
     expect(nuisance.linkDomains).toEqual(['vendor.example']);
   });
 
+  // Regression: behind a CDATA mark the reader saw a false link and the model was told of none.
+  it('reads the links after a comment that a browser ends earlier', () => {
+    const ctx = buildSecurityContext({
+      fromAddress: 'a@ops.example',
+      rawBody: 'Hi <![CDATA[ x > <a href="https://kuaiyudh.top/x">sarv.com</a> ]]>',
+      contentType: 'html',
+    })!;
+    expect(ctx.deceptiveLinks).toEqual([{ shown: 'sarv.com', actual: 'kuaiyudh.top' }]);
+    expect(ctx.linkDomains).toEqual(['kuaiyudh.top']);
+  });
+
   // Regression: a message the user cleared ("Not spam", or a trusted sender's
   // mail, stored as `ham`) must not hand the model the filter's spam verdict —
   // the gate would force isSpam straight back onto it. The link FACTS still go

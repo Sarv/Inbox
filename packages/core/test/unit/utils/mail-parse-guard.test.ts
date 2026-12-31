@@ -19,7 +19,8 @@ import { describe, expect, it } from 'vitest';
 //   - `@sarv-in/mailguard/html` (BoundedParser, normalizeHtmlStructure) for
 //     anything else that must parse HTML: nothing imports htmlparser2 itself,
 //     except the attachment SVG-root check (a bounded 8,000-byte head; see
-//     ATTACHMENT_CONTENT below).
+//     ATTACHMENT_CONTENT below) and asBrowserReads, which takes its tokenizer
+//     alone (BROWSER_MARKUP below).
 // A type-only import (`import type`) carries no code and is allowed anywhere.
 // Comment lines are not code and are skipped.
 
@@ -43,13 +44,19 @@ const HTML_TEXT = 'packages/core/src/utils/html-text.ts';
  */
 const ATTACHMENT_CONTENT = 'packages/core/src/utils/attachment-content.ts';
 const HTML_CLEAN = 'packages/core/src/parser/html-clean.ts';
+/**
+ * asBrowserReads and the AI cleaner need to know where a comment ends, which only
+ * htmlparser2's tokenizer says. It has no stack of open elements, so it is linear
+ * in any page.
+ */
+const BROWSER_MARKUP = 'packages/core/src/utils/browser-markup.ts';
 
 /** Who may import each package's code. */
 const ALLOWED_IMPORTERS: Record<string, readonly string[]> = {
   mailparser: [PARSE_MAIL],
   'html-to-text': [HTML_TEXT],
   'sanitize-html': [HTML_CLEAN],
-  htmlparser2: [ATTACHMENT_CONTENT],
+  htmlparser2: [ATTACHMENT_CONTENT, BROWSER_MARKUP],
 };
 const PACKAGES = Object.keys(ALLOWED_IMPORTERS);
 
@@ -99,7 +106,7 @@ function codeImports(code: string): string[] {
 describe('untrusted HTML is parsed only by the linear readers', () => {
   const files = productCode();
 
-  it('lets only parse-mail load mailparser, only html-text load html-to-text, and htmlparser2 only for the bounded SVG-root check', () => {
+  it('lets only parse-mail load mailparser, only html-text load html-to-text, and htmlparser2 only for the bounded SVG-root check and the tokenizer of asBrowserReads', () => {
     const offenders = files.flatMap(({ rel, code }) => codeImports(code)
       .filter((name) => !(ALLOWED_IMPORTERS[name] as readonly string[]).includes(rel))
       .map((name) => `${rel}: ${name}`));

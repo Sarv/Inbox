@@ -57,6 +57,17 @@ function storeSplit(parts: FirstSplitPart[]): void {
 }
 
 describe('buildThreadMessages', () => {
+  // Breaks: a text mail is read as a page, and what follows a quoted CDATA section with an open <style> never reaches the drafter.
+  it('reads only HTML as a browser does', async () => {
+    const about = 'It has <![CDATA[<b><style>]]> in it. The deadline is Friday.';
+    await add({ id: 'm1', date: T0, rawBody: about, contentType: 'text' });
+    await add({ id: 'm2', date: T0 + 60, rawBody: '', cleanBody: about, contentType: 'html' });
+    await add({ id: 'm3', date: T0 + 120, rawBody: '<p>Pay <![CDATA[ x > only if the goods arrived</p>', contentType: 'html' });
+    expect(build().map(({ body }) => body)).toEqual([
+      expect.stringContaining('The deadline is Friday.'), expect.stringContaining('The deadline is Friday.'), expect.stringContaining('only if the goods arrived'),
+    ]);
+  });
+
   // Breaks: the drafter gets the old untyped {from, date: number, body} shape.
   it('returns the core ThreadMessage shape, oldest first, with labelled recipients', async () => {
     await add({

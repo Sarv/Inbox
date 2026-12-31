@@ -34,7 +34,7 @@ import { SecurityIndicator } from './SecurityIndicator';
 import { SenderAvatar } from './SenderAvatar';
 import type { EmailDetailContext } from './types';
 import { UnsubscribeButton } from './UnsubscribeButton';
-import { stripSignatureOf, hasLoadedBody, hasNoText, NO_TEXT_NOTICE } from './utils';
+import { stripSignatureOf, hasLoadedBody, hasNoText, htmlBodyOf, NO_TEXT_NOTICE } from './utils';
 import { VerifiedBadge } from './VerifiedBadge';
 import './message-head.css';
 
@@ -84,7 +84,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
     spamScore: displayEmail.spamScore,
     spamReasons: displayEmail.spamReasons,
     spamUserVerdict: displayEmail.spamUserVerdict,
-    html: displayEmail.rawBody,
+    html: htmlBodyOf(displayEmail),
     bodyLoaded: hasLoadedBody(displayEmail),
   });
   const unsubscribe = (
@@ -135,7 +135,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
                       spamScore={displayEmail.spamScore}
                       spamReasons={displayEmail.spamReasons}
                       spamUserVerdict={displayEmail.spamUserVerdict}
-                      html={displayEmail.rawBody}
+                      html={htmlBodyOf(displayEmail)}
                       bodyLoaded={hasLoadedBody(displayEmail)}
                     />
                   </span>
@@ -221,7 +221,7 @@ export function EmailCard({ ctx }: EmailCardProps) {
               fromAddress={displayEmail.fromAddress}
               authStatus={displayEmail.authStatus}
               {...filterFindings(displayEmail)}
-              html={displayEmail.rawBody}
+              html={htmlBodyOf(displayEmail)}
             />
             {/* Calendar invite card (Gmail-style) — rendered above the body when
                 the message carries a .ics / text/calendar part. */}

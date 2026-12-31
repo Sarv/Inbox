@@ -1652,7 +1652,7 @@ export class AgentRepository extends BaseRepository implements IAgentStorage {
   /** The text of these messages, tags out, lines intact: a greeting and a closing are read line by line. */
   private bodiesOf(mail: readonly WrittenMail[]): string[] {
     const read = this.db.prepare(`SELECT ${cleanBodyExpression()} AS clean_body FROM emails WHERE id = ?`).pluck();
-    return mail.map(({ id }) => stripHtmlTags((read.get(id) as string | undefined) || '').trim());
+    return mail.map(({ id }) => stripHtmlTags((read.get(id) as string | undefined) || '', { isText: true }).trim());
   }
 
   /** `bodies` newest first. */

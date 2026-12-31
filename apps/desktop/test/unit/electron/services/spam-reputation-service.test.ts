@@ -127,7 +127,7 @@ const row = (over: Partial<Row> & { id: string }): Row => ({
 });
 const bodyRow = (over: Partial<BodyRow> & { id: string }): BodyRow => ({
   uid: 1, folderId: 'f-inbox', folderPath: 'INBOX', tags: '|INBOX|', fromAddress: 'a@sender.example',
-  spamScore: 0, spamReasons: '[]', spamUserVerdict: null, rawBody: '<a href="https://evil.example/login">Sign in</a>', ...over,
+  spamScore: 0, spamReasons: '[]', spamUserVerdict: null, rawBody: '<a href="https://evil.example/login">Sign in</a>', contentType: 'html', ...over,
 });
 const folders: FolderRecord[] = [
   { id: 'f-inbox', name: 'INBOX', path: 'INBOX', parentId: null, uidValidity: 1, lastSyncUid: null, lastSyncTime: null, totalCount: 0, unreadCount: 0, specialUse: '\\Inbox', subscribed: true, createdAt: T0, updatedAt: T0 },
@@ -355,6 +355,18 @@ describe('runReputationPass — the body stage (link domains)', () => {
     expect(JSON.parse(t.linkStamped[0].spamReasons)).toEqual([{ id: 'reputation-link-listed', points: 5, detail: expect.stringContaining('evil.example') }]);
     expect(t.updates).toEqual([{ id: 'a', tags: '|spam|Spam|', folderId: 'f-spam' }]);
     expect(engine.moveToSpam).toHaveBeenCalledWith('INBOX', 9, 'a', { file: expect.any(Function) }); // CHANGED: + the row's id (re-filed before the move; how the queue knows the message)
+  });
+
+  // Regression: behind such a mark the reader saw the link and no blocklist was asked about it.
+  // And a text mail is not read as a page for that, or the link in it is asked about no more.
+  it.each([
+    ['after a comment that a browser ends earlier', 'html', '<p>Hi</p><![CDATA[ x > <a href="https://evil.example/login">Sign in</a>'],
+    ['in a text mail with tags in its words', 'text', 'The page says <!> <style> https://evil.example/login </style>'],
+  ] as const)('looks up a link %s', async (_where, contentType, rawBody) => {
+    const t = fakeStorage([], true, [bodyRow({ id: 'a', contentType, rawBody })]);
+    const p = providerOf(answering({}, { 'evil.example': phishing }));
+    await runReputationPass(deps(t, stageOf(p)));
+    expect(JSON.parse(t.linkStamped[0].spamReasons)).toEqual([expect.objectContaining({ id: 'reputation-link-listed' })]);
   });
 
   it("does not look up the sender's own domain among the links, and stamps a link-free body without asking", async () => {

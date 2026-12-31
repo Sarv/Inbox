@@ -30,6 +30,13 @@ describe('categorizationBodyOf', () => {
     expect(body.length).toBeLessThanOrEqual(1000);
   });
 
+  // Breaks: a text mail is read as a page, and what follows a quoted CDATA section with an open <style> never reaches the AI.
+  it('does not read a text mail as a page', () => {
+    const rawBody = 'It has <![CDATA[<b><style>]]> in it. The deadline is Friday.';
+    expect(categorizationBodyOf(emailRecord({ rawBody, contentType: 'text' }))).toContain('The deadline is Friday.');
+    expect(categorizationBodyOf(emailRecord({ rawBody: '<p>Pay <![CDATA[ x > only if the goods arrived</p>', contentType: 'html' }))).toContain('only if the goods arrived');
+  });
+
   // Breaks: a header-only row (body not downloaded) sends the LLM nothing
   // although a text body exists.
   it('falls back to cleanBody without a raw body, and to empty without either', () => {

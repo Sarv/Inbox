@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still being typed in that field, the person you had just removed came back a
   moment later. The same happened to the people in Cc when you changed from
   Reply All to Reply.
+- **Three unusual marks in an email's HTML no longer hide words from the app.**
+  You could read the words after such a mark in the email, but they could be
+  missing from the preview in the list, from search, from the AI and from the
+  spam filter. A link to a false bank page behind such a mark came through
+  without a warning. The app now reads such an email the way it is shown. Email
+  that is on your computer already keeps its old preview and search text; the
+  link warning is right for it at once.
 
 ## [1.6.0] - 2026-12-25
 

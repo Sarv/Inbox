@@ -25,12 +25,13 @@
  * flattened further. `htmlparser2` reads the result in linear time, and for
  * ordinary mail it sends the same events as for the part as written, so
  * `text` is exactly what `simpleParser` gave (test/unit/utils/parse-mail.test.ts
- * pins it, field by field, against `simpleParser` itself). One difference is
- * meant: words outside the `<body>` of a page, such as an answer above a quoted
- * whole page, are in `text`, where `simpleParser` dropped them. The HTML, the
- * attachments and everything else come from the part as written, with one
- * difference meant there too: a "cid:…" in the words of a message with pictures
- * stays words ({@link withoutPictureRefsInWords}).
+ * pins it, field by field, against `simpleParser` itself). Two differences are
+ * meant, both words the reader sees and `simpleParser` dropped: those outside the
+ * `<body>` of a page, such as an answer above a quoted whole page, and those after
+ * a comment that a browser ends earlier, or in a CDATA section that a drawing shows
+ * (browser-markup.ts). The HTML, the attachments and everything else come from the
+ * part as written, with one difference meant there too: a "cid:…" in the words of a
+ * message with pictures stays words ({@link withoutPictureRefsInWords}).
  *
  * Why not `simpleParser` plus a conversion of `parsed.html` afterwards: only
  * an HTML-only message's `parsed.html` is the part that was converted. Beside
@@ -193,7 +194,8 @@ const NOT_WORDS: ReadonlySet<string> = new Set(['style', 'script']);
  * words included. A mail that wrote about its picture ("see cid:logo@shop") showed
  * thousands of characters of picture data instead of those words, and the picture
  * itself was not listed as a file, because the page seemed to draw it. References
- * in tags and styles are kept as written. One linear read.
+ * in tags and styles are kept as written. One linear read, of the HTML as written: a
+ * "cid:" in the words after one of the marks of browser-markup.ts is not found.
  */
 function withoutPictureRefsInWords(html: string): string {
   if (!/\bcid:/i.test(html)) return html;

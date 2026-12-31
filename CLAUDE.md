@@ -489,6 +489,22 @@ Established shared helpers (extend this list as you add more):
   `@sarvinbox/core/html-text`). Tags out, text kept as written, entities decoded
   once, script and style dropped. Use it instead of `.replace(/<[^>]+>/g, '')`;
   use `htmlToPlainText` when the text should read as rendered.
+- `asBrowserReads(html)` / `browserReadings(html)` —
+  `packages/core/src/utils/browser-markup.ts` (renderer:
+  `@sarvinbox/core/html-text`). A mail's HTML with `<![CDATA[`, `--!>` and `<!>` written so that htmlparser2 ends
+  them where a browser does. Without it the words and links behind such a mark are on the screen and missing for whoever reads the
+  HTML. In a drawing (SVG, MathML) a CDATA section is real text: it comes out where
+  it is shown and is left out where it is not. Where it is not certain what a mark is,
+  the mail is read once for each thing it can be, so its text can stand there up to
+  three times: when in doubt, read too much, never hide. Whoever counts (the spam
+  score, the link check) takes the readings one by one (`browserReadings`) and then the
+  worst of them, or everything counts twice.
+  `htmlToPlainText`, `stripHtmlTags`, `parseMail` and `cleanEmailHtmlForLLM` do it
+  themselves; call it on any HTML that goes to a parser some other way, mailguard's
+  link and content checks included. Never store or show its result. A text that is
+  no HTML (a text/plain mail, a stored `cleanBody`) is not read this way: pass
+  `isText` to `stripHtmlTags` or `cleanEmailHtmlForLLM`, or a CDATA section somebody
+  only writes about takes the rest of the mail along.
 - `parseMail(source)` — `packages/core/src/utils/parse-mail.ts`. The ONE parse of
   a message's source, `simpleParser`'s result field for field with its HTML-to-text
   conversion run on `normalizeHtmlStructure` so a hostile body costs linear time:
