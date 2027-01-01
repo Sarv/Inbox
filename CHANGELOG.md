@@ -54,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are now lines and the words of each cell stand apart, so more signatures give
   their name, title and phone number too. This is for email that arrives from now
   on: the text of email that is already on your computer stays as it is.
+- **When Sarv Inbox cannot start, its log file says why.** The message on the
+  screen could be the only trace, for example when the keychain is locked: if you
+  ended the app while the message was open, the reason was missing in the log.
 
 ### Security
 - **Updated parts that read mail, unpack extensions and check for updates.**

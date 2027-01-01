@@ -1,5 +1,7 @@
 import { createLogger } from '@sarvinbox/core';
-import { app, dialog, safeStorage, type MessageBoxOptions } from 'electron';
+import { app, safeStorage, type MessageBoxOptions } from 'electron';
+
+import { showStartupDialog, showStartupErrorBox } from '../utils/startup-dialog';
 
 import { checkMacKeychainState, requestMacKeychainAccess, type MacKeychainStateResult } from './macos-keychain-access';
 import { isOsBackedEncryption } from './os-encryption';
@@ -107,10 +109,11 @@ async function authorizeMacKeychain(deps: SecureStorageStartupDeps): Promise<Mac
     if (!Number.isSafeInteger(result.status) || !['authorized', 'cancelled', 'unavailable'].includes(result.outcome)) {
       throw new Error('Invalid native authorization result');
     }
-    log(`[Security] Native Keychain authorization: ${result.outcome}; OSStatus ${result.status}.`);
+    // Not "authorization: …": app.log's redaction takes what follows that word for a credential.
+    log(`[Security] Native Keychain access: ${result.outcome}; OSStatus ${result.status}.`);
     return result;
   } catch {
-    log('[Security] Native Keychain authorization is unavailable.');
+    log('[Security] Native Keychain access is unavailable.');
     return { outcome: 'unavailable', status: -4 };
   }
 }
@@ -153,8 +156,8 @@ export async function prepareMacKeychain(deps: SecureStorageStartupDeps = {}): P
 async function stopForRecovery(reason: StartupRecoveryReason, deps: SecureStorageStartupDeps, macStatus?: number): Promise<false> {
   const {
     platform = process.platform,
-    showRecovery = options => dialog.showMessageBox(options),
-    showErrorBox = (title, message) => dialog.showErrorBox(title, message),
+    showRecovery = showStartupDialog,
+    showErrorBox = showStartupErrorBox,
     restart = () => app.relaunch(),
     quit = () => app.quit(),
     log = message => logger.error(message),

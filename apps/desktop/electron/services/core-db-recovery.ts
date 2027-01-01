@@ -20,7 +20,9 @@ import { join } from 'path';
 import { accountLogLabel, createLogger, errorDiagnostic } from '@sarvinbox/core';
 import { applyDbKey, isExistingPlaintextDb } from '@sarvinbox/storage-node/db-encryption';
 import Database from 'better-sqlite3';
-import { app, dialog, type MessageBoxOptions } from 'electron';
+import { app, type MessageBoxOptions } from 'electron';
+
+import { showStartupDialog, showStartupErrorBox } from '../utils/startup-dialog';
 
 import { closeCoreDb, CORE_DB_BACKUP_FILE, CORE_DB_FILE, CORE_DB_OLDER_BACKUP_FILE, getCoreDb } from './core-db';
 import { KEPT_MAILBOXES_META_KEY, parseTextList, PRIMARY_ACCOUNT_META_KEY, REMOVED_ACCOUNTS_META_KEY } from './core-db-keys';
@@ -401,8 +403,8 @@ export interface CoreDbStartupDeps {
 export async function ensureCoreDbForStartup(deps: CoreDbStartupDeps = {}): Promise<boolean> {
   const {
     inspect = inspectCoreDb,
-    showDialog = (options) => dialog.showMessageBox(options),
-    showErrorBox = (title, message) => dialog.showErrorBox(title, message),
+    showDialog = showStartupDialog,
+    showErrorBox = showStartupErrorBox,
     restart = () => app.relaunch(),
     quit = () => app.quit(),
     folder = app.getPath('userData'),
