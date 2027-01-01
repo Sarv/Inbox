@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are now lines and the words of each cell stand apart, so more signatures give
   their name, title and phone number too. This is for email that arrives from now
   on: the text of email that is already on your computer stays as it is.
+- **Moving an email can no longer change another one.** In a rare case, when the
+  app could not read its own data at the moment you archived, deleted or moved
+  an email, a different email in the folder it went to could be mixed up with
+  it, so that marking that one as read or deleting it acted on the wrong email.
 
 ### Security
 - **Updated parts that read mail, unpack extensions and check for updates.**
