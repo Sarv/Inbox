@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **When Sarv Inbox cannot start, its log file says why.** The message on the
   screen could be the only trace, for example when the keychain is locked: if you
   ended the app while the message was open, the reason was missing in the log.
+- **Moving an email can no longer change another one.** In a rare case, when the
+  app could not read its own data at the moment you archived, deleted or moved
+  an email, a different email in the folder it went to could be mixed up with
+  it, so that marking that one as read or deleting it acted on the wrong email.
 
 ### Security
 - **Updated parts that read mail, unpack extensions and check for updates.**

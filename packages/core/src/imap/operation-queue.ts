@@ -2490,7 +2490,7 @@ export class OperationQueue {
         let notMade: MissingMessage[] = [];
         try {
           // Found in the destination, the other device did the same: only the number is missing here.
-          if (isMove && path === destPath) await this.settleMove(folderPath, path, target, new Map(target.uids.map((uid) => [uid, uid])), undefined);
+          if (isMove && path === destPath) await this.settleMove(folderPath, path, target, new Map(target.uids.map((uid) => [uid, uid])));
           else if (path !== destPath && !isLeftAlone) notMade = await act(path, target);
         } catch (error) {
           if (isTransientFailure(error)) throw error;
@@ -2877,11 +2877,11 @@ export class OperationQueue {
     const { target, missing } = await this.onVerifiedUids(client, type, folderPath, uids, space, emailIdsByUid, async (_uids, verified) => {
       uidMap = await this.moveOrFinish(client, folderPath, verified, made, space, destPath);
     });
-    if (target.uids.length > 0) missing.push(...await this.settleMove(folderPath, destPath, target, uidMap, space));
+    if (target.uids.length > 0) missing.push(...await this.settleMove(folderPath, destPath, target, uidMap));
     await this.followMissing(client, type, folderPath, destPath, missing, async (path, found) => {
-      const notMoved = await this.settleMove(path, destPath, found, await this.moveOrFinish(client, path, found, new Map(), space, destPath), undefined);
+      const notMoved = await this.settleMove(path, destPath, found, await this.moveOrFinish(client, path, found, new Map(), space, destPath));
       // A re-sync may have put the folder it was in before back on its row, too.
-      await this.dropSourceMembership(folderPath, destPath, Object.values(await this.rowIdsByUid(found.messageIdByUid) ?? {}));
+      await this.dropSourceMembership(folderPath, destPath, Object.values(await this.rowIdsByUid(found.messageIdByUid)));
       return notMoved;
     });
   }
@@ -2895,22 +2895,18 @@ export class OperationQueue {
     destPath: string,
     target: VerifiedUids,
     uidMap: Map<number, number> | null,
-    space: UidSpace | undefined,
   ): Promise<MissingMessage[]> {
     // The rows to write the new UIDs onto: the ids the operation carried, else
-    // the rows holding the recorded Message-IDs (exact — never the legacy
-    // lookup of the source UID in the destination, where it names another row).
-    // An operation queued by a build that recorded nothing (1.5.2) names no row
-    // either, and its rows were re-filed with their UID cleared before it was
-    // queued: a destination row holding the SOURCE number can only be another
-    // message. Those rows get no writeback at all (an empty map); the
-    // destination's sync links each one by its Message-ID.
-    const rowIds = target.emailIdsByUid
-      ?? await this.rowIdsByUid(target.messageIdByUid)
-      ?? (space?.uidValidity === null ? {} : undefined);
+    // the rows holding the recorded Message-IDs. Never a row found by the source
+    // UID in the destination: the moved rows were re-filed with their UID
+    // cleared, so one that holds that number there is another message. Where
+    // nothing was recorded (1.5.2 did not, and a store that could not be read
+    // when the action was queued cannot) no row is written: the destination's
+    // sync links each one by its Message-ID.
+    const rowIds = target.emailIdsByUid ?? await this.rowIdsByUid(target.messageIdByUid);
     const notMoved = await this.remapMovedUids(destPath, target.uids, uidMap, rowIds, target.messageIdByUid);
     await this.fileWhatWasNot(folderPath, destPath, target.uids.filter((uid) => !notMoved.includes(uid)), target, uidMap, rowIds);
-    await this.dropSourceMembership(folderPath, destPath, Object.values(rowIds ?? {}));
+    await this.dropSourceMembership(folderPath, destPath, Object.values(rowIds));
     return this.missingOf(target, notMoved);
   }
 
@@ -2921,10 +2917,10 @@ export class OperationQueue {
    * filed, or that the user has moved again since, has none or another.
    */
   private async fileWhatWasNot(
-    folderPath: string, destPath: string, uids: number[], target: VerifiedUids, uidMap: Map<number, number> | null, rowIds: Record<string, string> | undefined,
+    folderPath: string, destPath: string, uids: number[], target: VerifiedUids, uidMap: Map<number, number> | null, rowIds: Record<string, string>,
   ): Promise<void> {
     const storage = this.storage!;
-    const uidOf = new Map(uids.flatMap((uid) => (rowIds?.[uid] ? [[rowIds[uid], uid] as [string, number]] : [])));
+    const uidOf = new Map(uids.flatMap((uid) => (rowIds[uid] ? [[rowIds[uid], uid] as [string, number]] : [])));
     if (uidOf.size === 0 || folderPath === destPath || typeof storage.getRowIdentities !== 'function') return;
     try {
       const [source, dest] = await Promise.all([storage.getFolderByPath(folderPath), storage.getFolderByPath(destPath)]);
@@ -2971,10 +2967,10 @@ export class OperationQueue {
     }
   }
 
-  /** uid → local row id for recorded Message-IDs; undefined when none are known. */
-  private async rowIdsByUid(messageIdByUid: Record<number, string> | undefined): Promise<Record<string, string> | undefined> {
+  /** uid → local row id for recorded Message-IDs; a uid whose row is not known is left out. */
+  private async rowIdsByUid(messageIdByUid: Record<number, string> | undefined): Promise<Record<string, string>> {
     const entries = Object.entries(messageIdByUid ?? {});
-    if (entries.length === 0) return undefined;
+    if (entries.length === 0) return {};
     try {
       const rows = typeof this.storage!.getRowIdentities === 'function'
         ? await this.storage!.getRowIdentities({ messageIds: entries.map(([, mid]) => mid) })
@@ -3095,9 +3091,8 @@ export class OperationQueue {
   /**
    * After a MOVE the server said OK to: write the messages' new UIDs onto their
    * rows, which are in the destination already with a null or stale one, so that
-   * reconciliation and flag operations use that folder's UID space. New callers
-   * identify rows explicitly; legacy operations without ids retain the
-   * source-UID lookup.
+   * reconciliation and flag operations use that folder's UID space. Only rows
+   * named in `emailIdsByUid` are written (see {@link settleMove}).
    *
    * Answers the source UIDs that were not moved, because the source no longer
    * held them: a server says OK to a MOVE of messages that are not there.
@@ -3115,7 +3110,7 @@ export class OperationQueue {
     destPath: string,
     sourceUids: number[],
     uidMap: Map<number, number> | null,
-    emailIdsByUid?: Record<string, string>,
+    emailIdsByUid: Record<string, string>,
     messageIdByUid?: Record<number, string>,
   ): Promise<number[]> {
     if (uidMap && uidMap.size > 0) {
@@ -3240,36 +3235,27 @@ export class OperationQueue {
   /**
    * Persist a single moved message's destination UID onto its local row.
    * No-op for a row outside the destination or one already carrying destUid.
-   * Legacy operations also skip equal source/destination UIDs.
    */
   private async persistDestUid(
     destFolderId: string,
     srcUid: number,
     destUid: number,
-    emailIdsByUid?: Record<string, string>,
+    emailIdsByUid: Record<string, string>,
   ): Promise<void> {
-    if (emailIdsByUid === undefined && srcUid === destUid) return;
     const row = await this.getMovedEmail(destFolderId, srcUid, emailIdsByUid);
     if (row && row.uid !== destUid) {
       await this.storage!.updateEmail(row.id, { uid: destUid });
     }
   }
 
-  /** Explicit row ids must never fall back to a destination UID lookup. An
-   * unrelated destination message may already have the source mailbox's UID,
+  /** The moved row, while it is in the destination. Never looked up there by the
+   * source UID: an unrelated destination message may already have that number,
    * or an earlier row in this batch may just have been assigned it. */
-  private async getMovedEmail(
-    destFolderId: string,
-    srcUid: number,
-    emailIdsByUid?: Record<string, string>,
-  ) {
-    if (emailIdsByUid !== undefined) {
-      const emailId = emailIdsByUid[srcUid];
-      if (!emailId) return null;
-      const row = await this.storage!.getEmail(emailId);
-      return row?.folderId === destFolderId ? row : null;
-    }
-    return this.storage!.getEmailByFolderAndUid(destFolderId, srcUid);
+  private async getMovedEmail(destFolderId: string, srcUid: number, emailIdsByUid: Record<string, string>) {
+    const emailId = emailIdsByUid[srcUid];
+    if (!emailId) return null;
+    const row = await this.storage!.getEmail(emailId);
+    return row?.folderId === destFolderId ? row : null;
   }
 
   // ========== Persistence ==========

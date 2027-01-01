@@ -1459,12 +1459,13 @@ describe('OperationQueue — leased (pool) connection for flag ops', () => {
 });
 
 describe('OperationQueue — moves, archive and delete', () => {
+  // CHANGED: the move names its row, as every caller does. The row used to be looked up by the source UID in the destination.
   it('moveToTrash resolves the \\Trash folder and writes back the destination UID', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Trash');
     h.storage.addEmail({ id: 'e1', folderId: 'f-Trash', uid: 1, messageId: '<a@x>' });
 
-    expect(await h.queue.moveToTrash('INBOX', 1)).toBe('success');
+    expect(await h.queue.moveToTrash('INBOX', 1, 'e1')).toBe('success');
 
     expect(h.server.uidsIn('INBOX')).toEqual([2, 3]);
     expect(h.server.uidsIn('Trash')).toEqual([1, 2, 3, 4, 5, 6]); // landed as UID 6
@@ -1695,6 +1696,28 @@ describe('OperationQueue — destination UID remap after a move', () => {
     expect(h.storage.updateEmail).not.toHaveBeenCalled();
   });
 
+  // Breaks: which message the archive is for could not be read when it was queued (a
+  // locked database, say), and the mail that has the SAME number in Archive gets the
+  // moved one's new number: it is then read, flagged and deleted as another mail.
+  it.each([
+    ['names the new numbers', new Map([[1, 50]])],
+    ['names none', new Map<number, number>()],
+  ])('leaves other mail of the destination alone when nothing recorded which message it was, and the server %s', async (_server, uidMap) => {
+    const h = await makeHarness();
+    h.storage.addFolder('Archive');
+    const other = h.storage.addEmail({ id: 'other', folderId: 'f-Archive', uid: 1, messageId: '<other@x>' });
+    h.storage.addEmail({ id: 'e1', folderId: 'f-Archive', uid: null, messageId: '<a@x>' });
+    (h.storage as any).getRowIdentities = async () => { throw new Error('database is locked'); };
+    vi.spyOn(h.server, 'moveMessages').mockResolvedValue(uidMap);
+    const search = vi.spyOn(h.server, 'search').mockResolvedValue([50]);
+
+    expect(await h.queue.archive('INBOX', 1, 'e1')).toBe('success');
+
+    expect(other.uid).toBe(1);
+    expect(h.storage.updateEmail).not.toHaveBeenCalled();
+    expect(search).not.toHaveBeenCalled(); // it would ask for the other mail
+  });
+
   it('uses the explicit row Message-ID for servers without UIDPLUS', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Trash');
@@ -1731,6 +1754,7 @@ describe('OperationQueue — destination UID remap after a move', () => {
     expect(h.storage.rows()).toHaveLength(0);
   });
 
+  // CHANGED: the move names its row, as every caller does. The row used to be looked up by the source UID in the destination.
   it('falls back to a Message-ID SEARCH when the server returns no UIDPLUS map', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Trash');
@@ -1742,11 +1766,12 @@ describe('OperationQueue — destination UID remap after a move', () => {
     };
     (h.server as any).search = async () => [42];
 
-    await h.queue.moveToTrash('INBOX', 1);
+    await h.queue.moveToTrash('INBOX', 1, 'e1');
 
     expect(h.storage.updateEmail).toHaveBeenCalledWith('e1', { uid: 42 });
   });
 
+  // CHANGED: the move names its row, as every caller does. The row used to be looked up by the source UID in the destination.
   it('does not rewrite the UID when the search already agrees with the local row', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Trash');
@@ -1754,16 +1779,17 @@ describe('OperationQueue — destination UID remap after a move', () => {
     (h.server as any).moveMessages = async () => new Map<number, number>();
     (h.server as any).search = async () => [7];
 
-    await h.queue.moveToTrash('INBOX', 1);
+    await h.queue.moveToTrash('INBOX', 1, 'e1');
     expect(h.storage.updateEmail).not.toHaveBeenCalled();
   });
 
+  // CHANGED: the move names its row, as every caller does. The row used to be looked up by the source UID in the destination.
   it('is idempotent: re-running the same move does not rewrite an already-remapped row', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Archive');
-    h.storage.addEmail({ id: 'e1', folderId: 'f-Archive', uid: 1, messageId: '<a@x>' });
+    h.storage.addEmail({ id: 'e1', folderId: 'f-Archive', uid: 1, messageId: h.server.messageIdsIn('INBOX')[0] });
 
-    await h.queue.move('INBOX', 1, 'Archive');
+    await h.queue.move('INBOX', 1, 'Archive', 'e1');
     expect(h.storage.updateEmail).toHaveBeenCalledTimes(0); // dest UID 1 == source UID 1 → no write
 
     h.storage.emails[0].uid = 1;
@@ -1774,6 +1800,7 @@ describe('OperationQueue — destination UID remap after a move', () => {
   // CHANGED: a server that names no new UIDs says OK to a move of nothing, too, so
   // a link that drops before that could be checked no longer counts as done.
   // Breaks: an archive the server never made is shown as made, and nothing waits.
+  // CHANGED: the move names its row, as every caller does. The row used to be looked up by the source UID in the destination.
   it('waits, and is confirmed after the reconnect, if the link drops right after the move', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Trash');
@@ -1785,7 +1812,7 @@ describe('OperationQueue — destination UID remap after a move', () => {
       return new Map<number, number>();
     };
 
-    expect(await h.queue.moveToTrash('INBOX', 1)).toBe('queued');
+    expect(await h.queue.moveToTrash('INBOX', 1, 'e1')).toBe('queued');
     expect(h.server.callCount('search')).toBe(0);                  // no doomed SEARCH attempt
     expect(h.storage.updateEmail).not.toHaveBeenCalled();
 
@@ -1797,13 +1824,14 @@ describe('OperationQueue — destination UID remap after a move', () => {
     expect(h.storage.updateEmail.mock.calls).toEqual([['e1', { uid: 60 }]]);
   });
 
+  // CHANGED: the move names its row, as every caller does. The row used to be looked up by the source UID in the destination.
   it('skips the SEARCH fallback for a row with no Message-ID to match on', async () => {
     const h = await makeHarness();
     h.storage.addFolder('Trash');
     h.storage.addEmail({ id: 'e1', folderId: 'f-Trash', uid: 1, messageId: null });
     (h.server as any).moveMessages = async () => new Map<number, number>();
 
-    expect(await h.queue.moveToTrash('INBOX', 1)).toBe('success');
+    expect(await h.queue.moveToTrash('INBOX', 1, 'e1')).toBe('success');
     expect(h.server.callCount('search')).toBe(0);
     expect(h.storage.updateEmail).not.toHaveBeenCalled();
   });
