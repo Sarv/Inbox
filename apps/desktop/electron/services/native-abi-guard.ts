@@ -28,10 +28,11 @@
 
 import { createLogger, failureCause } from '@sarvinbox/core';
 import { describeNativeAbiFailure, probeBundledSqlite, type NativeSqliteProbe } from '@sarvinbox/storage-node';
-import { app, dialog } from 'electron';
+import { app } from 'electron';
 
 import { isReleaseBundle } from '../utils/dev-mode';
 import { withoutHomeDir } from '../utils/log-path';
+import { showStartupErrorBox } from '../utils/startup-dialog';
 
 const logger = createLogger('native-abi-guard');
 
@@ -104,7 +105,7 @@ export interface NativeAbiGuardDeps {
 export function ensureNativeSqliteLoadable(deps: NativeAbiGuardDeps = {}): boolean {
   const {
     probe = probeBundledSqlite,
-    showErrorBox = (title: string, content: string) => dialog.showErrorBox(title, content),
+    showErrorBox = showStartupErrorBox,
     quit = () => app.quit(),
     log = (message: string) => logger.error(message),
     releaseBundle = isReleaseBundle(),

@@ -409,10 +409,11 @@ describe('automatic macOS authorization before persistent startup', () => {
     expect(JSON.stringify([h.log.mock.calls, h.showRecovery.mock.calls, h.showErrorBox.mock.calls])).not.toContain('secret-in-native-exception');
   });
 
+  // CHANGED: the log line says "access" instead of "authorization", which app.log's redaction takes for a credential.
   it('rejects an invalid helper result instead of displaying arbitrary native output', async () => {
     const h = harness(); h.authorizeMac.mockResolvedValue({ outcome: 'authorized', status: Number.NaN });
     expect(await ensureSecureStorageForStartup(h.deps)).toBe(false); expect(h.checkStorage).not.toHaveBeenCalled();
-    expect(h.log).toHaveBeenCalledWith('[Security] Native Keychain authorization is unavailable.');
+    expect(h.log).toHaveBeenCalledWith('[Security] Native Keychain access is unavailable.');
     expect(JSON.stringify(h.showRecovery.mock.calls)).not.toContain('NaN');
   });
 
