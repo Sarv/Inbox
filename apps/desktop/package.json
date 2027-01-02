@@ -35,7 +35,7 @@
   },
   "dependencies": {
     "@date-fns/tz": "1.5.0",
-    "@sarv-in/email-chat-view": "^0.4.1",
+    "@sarv-in/email-chat-view": "^0.4.2",
     "@sarv-in/mailguard": "^0.4.5",
     "@sarvinbox/core": "workspace:*",
     "@sarvinbox/storage-node": "workspace:*",
