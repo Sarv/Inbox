@@ -1,3 +1,4 @@
+import { Window } from 'happy-dom';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -237,13 +238,22 @@ describe('a table wider than the message', () => {
   // break in the step before it scrolls, so this rule must follow the library's
   // (same weight, the later one wins) and must hold for the text inside a cell
   // too. Measured in Chromium, which happy-dom cannot do: 54 broken words before,
-  // none after, at a message width of 460px.
+  // none after, at a message width of 460px. Each cell is found by its own place:
+  // with `tr:has(…)` a row of 40,000 cells held the window for half a minute.
   it('keeps words whole in rows of three cells or more, after the library lets them break', () => {
     for (const css of [standard(), darkStandard(), tintedBubble()]) {
       const breaks = css.indexOf('word-break:break-word;}');
-      const whole = css.indexOf('.sec-table-reflow tr:has(> :nth-child(3)) > *,.sec-table-reflow tr:has(> :nth-child(3)) > * *{word-break:normal;overflow-wrap:normal;}');
+      const [rule = '', cells = ''] = /((?:\.sec-table-reflow tr > [^,{]+,?)+)\{word-break:normal;overflow-wrap:normal;\}/.exec(css) ?? [];
+      const whole = css.indexOf(rule);
+      expect(cells).not.toContain(':has(');
       expect(breaks).toBeGreaterThan(-1);
       expect(whole).toBeGreaterThan(breaks);
+      for (const [count, areWhole] of [[1, false], [2, false], [3, true], [4, true], [9, true]] as const) {
+        const row = Array.from({ length: count }, (_, cell) => `<td><p>${cell}</p></td>`).join('');
+        const { document } = new Window();
+        document.body.innerHTML = `<table class="sec-table-reflow"><tbody><tr>${row}</tr></tbody></table>`;
+        expect(Array.from(document.querySelectorAll(cells), (element) => element.localName).join()).toBe(areWhole ? 'td,p,'.repeat(count).slice(0, -1) : '');
+      }
     }
     // The chat's restructured page lays tables out by itself.
     expect(normalizedBubble()).not.toContain('sec-table-reflow');

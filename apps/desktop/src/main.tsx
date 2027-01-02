@@ -16,6 +16,7 @@ import { AttachmentTransferProvider } from './components/attachment-viewer/Attac
 import { SentryErrorBoundary } from './components/SentryErrorBoundary';
 import { initSentryRenderer } from './sentry';
 import { useEmailStore } from './store/email-store';
+import { installBoundedParser } from './utils/bounded-html';
 import { setSystemClock } from './utils/clock';
 import { installFrameKeyForwarding } from './utils/frame-key-forwarding';
 import './index.css';
@@ -39,6 +40,10 @@ initAppearance();
 // Keyboard shortcuts must survive a click inside a mail body's sandboxed frame
 // (which takes keyboard focus away from this document). See the module header.
 installFrameKeyForwarding();
+
+// A mail with thousands of tags that nothing ends must not hold the window,
+// whoever takes it apart. See the module header.
+installBoundedParser();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

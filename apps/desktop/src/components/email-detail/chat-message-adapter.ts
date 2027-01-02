@@ -570,8 +570,9 @@ const MIN_DEDUPE_CHARS = 40;
  * message compare as different.
  */
 export function normalizedContent(html: string): string {
-  return (html || '')
-    .replace(/<[^>]*>/g, ' ')
+  // Behind the last `>` nothing can be a tag, and looking for its end once for each `<` there held the window for seconds.
+  const end = (html || '').lastIndexOf('>') + 1;
+  return `${(html || '').slice(0, end).replace(/<[^>]*>/g, ' ')}${(html || '').slice(end)}`
     .replace(/&nbsp;/gi, ' ')
     .replace(/&#x?[0-9a-f]+;/gi, ' ')
     .replace(/&[a-z]+;/gi, ' ')

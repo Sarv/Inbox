@@ -33,6 +33,23 @@ describe('buildPrintDocument', () => {
     expect(doc.startsWith(`<!DOCTYPE html>${emailFrameCsp(false)}`)).toBe(true);
   });
 
+  // Breaks: a mail that no browser can draw is drawn for paper, which freezes
+  // the window on "Print"; or a tag that was swept out is back on paper.
+  it('prints a mail within what a browser can draw', () => {
+    const hostile = `<p title="<link rel=dns-prefetch href=//t.example>">y</p>${'<div>x'.repeat(2_000)}`;
+    const doc = buildPrintDocument({ ...email, rawBody: hostile }, false);
+    let [open, deepest] = [0, 0];
+    for (const [tag] of doc.matchAll(/<\/?div\b/g)) {
+      open += tag.startsWith('</') ? -1 : 1;
+      deepest = Math.max(deepest, open);
+    }
+    expect(open).toBe(0);
+    expect(deepest).toBeGreaterThan(100);
+    expect(deepest).toBeLessThanOrEqual(200);
+    expect(doc.match(/x/g)?.length).toBeGreaterThanOrEqual(2_000);
+    expect(doc).not.toContain('<link');
+  });
+
   // Follows the user's image rules for this sender.
   it('allows remote images only when the caller says the rules allow them', () => {
     expect(buildPrintDocument(email, true)).toContain(emailFrameCsp(true));

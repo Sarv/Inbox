@@ -2647,6 +2647,23 @@ Established shared helpers (extend this list as you add more):
   Where a menu drawn over the page stands beside a box (a button, the cursor in a text)
   while things scroll or the window changes. `AnchoredMenu` is built on it; use that for
   a menu with a button.
+- `boundedHtml(html)` / `installBoundedParser()` — `apps/desktop/src/utils/bounded-html.ts`.
+  A page within what a browser can draw (levels, text formats in each other, forms,
+  words without an end …), every word and link kept: what stands too deep is put
+  beside the elements around it. The very same string when it is within the limits
+  already, as ordinary mail is. `main.tsx` puts the second under every `DOMParser` of
+  the window, the chat library's too. A page that goes to a frame or to paper as text
+  asks for the first itself, on the string it hands over. Never put mail into
+  `innerHTML` past them. Each limit has a shape in `bounded-html.test.ts` that is
+  slow without it; a new limit needs one too, and must leave ordinary mail as it is.
+- `PLAIN_LAYOUT` — `apps/desktop/src/utils/email-frame-csp.ts`. The rule in every mail
+  frame, before the sender's own, that switches off layouts a browser tries out again
+  for each level (columns, anchors). A new CSS feature of that kind goes in there.
+- `stripHtmlTags(html, { isWhole: true })` — `packages/core/src/utils/html-text.ts`.
+  Without it only the first 5 MB are read. Set it where the words are shown to the
+  user as the whole mail.
+- A style rule for the mail frame never has `:has()` on a row or a box: Chromium asks
+  it again for every child, and one long row held the window for half a minute.
 
 ## Prefer a mature library over hand-rolled / regex logic
 

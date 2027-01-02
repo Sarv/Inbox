@@ -240,6 +240,9 @@ importers:
       p-map:
         specifier: ^7.0.8
         version: 7.0.8
+      parse5:
+        specifier: ^8.1.1
+        version: 8.1.1
       pdfjs-dist:
         specifier: ^6.4.299
         version: 6.4.299
@@ -328,9 +331,6 @@ importers:
       happy-dom:
         specifier: ^21.0.4
         version: 21.0.4
-      parse5:
-        specifier: ^8.1.1
-        version: 8.1.1
       semver:
         specifier: ^7.8.6
         version: 7.8.6
@@ -8687,7 +8687,7 @@ packages:
     resolution: {integrity: sha512-EcR/6WDcU7b2N3vQSxKALCk9lXGtUMQxXio008OEMBE0kavu/7JLfBEeFPzi43nMqVDSbEn3QCK+BMCc9zO//w==}
     dependencies:
       entities: 9.0.0
-    dev: true
+    dev: false
 
   /parseley@0.13.1:
     resolution: {integrity: sha512-uNBJZzmb60l6p6VWLTmevizNAGnE0xoSf1n0B4q3ntegDNzcS68NRCcBDZTcyXHxt2XhBChsCuqj4M+nChvE/A==}

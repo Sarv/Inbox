@@ -1,6 +1,7 @@
 import { escapeHtml } from '@sarvinbox/core/html-escape';
 import { plainTextToHtml } from '@sarvinbox/core/plain-text-html';
 
+import { boundedHtml } from '../../utils/bounded-html';
 import { dateAndTime } from '../../utils/clock';
 import { withLeadingCsp } from '../../utils/email-frame-csp';
 import { stripActiveContent } from '../../utils/email-strip';
@@ -24,11 +25,18 @@ export interface PrintableEmail {
   bodyEmpty?: boolean | null;
 }
 
+/** A message without what it must not have on paper either, and within what a browser can draw. */
+function printable(html: string): string {
+  const stripped = stripActiveContent(withPlainTags(html, true));
+  const bounded = boundedHtml(stripped);
+  return bounded === stripped ? stripped : stripActiveContent(bounded);
+}
+
 /** What is printed below the header: the message as it was sent, its lines kept. */
 function printedBody(email: PrintableEmail): string {
   if (hasNoText(email)) return `<p><em>${NO_TEXT_NOTICE}</em></p>`;
   const html = htmlBodyOf(email);
-  return html ? stripActiveContent(withPlainTags(html, true)) : plainTextToHtml(email.rawBody || email.cleanBody || '(no content)');
+  return html ? printable(html) : plainTextToHtml(email.rawBody || email.cleanBody || '(no content)');
 }
 
 /**

@@ -682,6 +682,20 @@ describe('normalizedContent', () => {
       normalizedContent('<p>Hi&nbsp;<a href="mailto:a@b.c">@Ankur D</a>, ship&#8203;</p>')
     ).toBe(normalizedContent('Hi @Ankur D,\n ship'));
   });
+
+  // Breaks: a mail that ends in tags nothing closes holds the window while its
+  // copies are looked for: 200 KB of them took 13 seconds.
+  it('reads tags that nothing closes once', () => {
+    const html = `<p>Hi</p>${'<b'.repeat(100_000)}`;
+    const replace = vi.spyOn(String.prototype, 'replace');
+    const text = normalizedContent(html);
+    // What is looked through for tags ends with the last tag there can be.
+    const searched = replace.mock.contexts.filter((_, call) => String(replace.mock.calls[call]![0]) === '/<[^>]*>/g').map(String);
+    replace.mockRestore();
+    expect(text).toBe(`hi${'b'.repeat(100_000)}`);
+    expect(searched).toEqual(['<p>Hi</p>']);
+    expect(normalizedContent('')).toBe('');
+  });
 });
 
 describe('bodyOf', () => {

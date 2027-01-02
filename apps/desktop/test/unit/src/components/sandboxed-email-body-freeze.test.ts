@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import {
   buildSrcdoc,
   estimateInitialHeight,
@@ -46,6 +47,8 @@ const HOSTILE: Record<string, (n: number) => string> = {
   'spaces in an empty <p>': (n) => `<p>${' '.repeat(n)}x`,
   '<br> runs': (n) => '<br> '.repeat(n / 5),
   'empty <p></p>': (n) => '<p></p>'.repeat(n / 7),
+  'unclosed @import': (n) => `<style>${'@import url('.repeat(n / 12)}</style>`,
+  'unclosed @import of a name': (n) => `<style>${'@import url("'.repeat(n / 13)}</style>`,
 };
 
 /** Everything the viewer runs on a body, in order. */
@@ -71,10 +74,46 @@ describe('no email body can freeze the viewer', () => {
   });
 });
 
+describe('no email body can freeze the frame that shows it', () => {
+  // Each of these is read quickly, and then a browser draws it for minutes or
+  // ends the page: what the frame gets must have fewer levels. (Which limits
+  // there are, and that no word is lost: bounded-html.test.ts.)
+  it.each([
+    ['text formats that nothing ends', '<span>x'],
+    ['boxes that nothing ends', '<div>x'],
+    ['tables that nothing ends', '<table><tr><td>x'],
+  ])('gets a page that can be drawn from %s', (_name, part) => {
+    const page = buildSrcdoc(part.repeat(2_000), '', false, false);
+    // Counted as written: a page within the limits is written out with all its ends.
+    let [open, deepest] = [0, 0];
+    for (const [tag] of page.matchAll(/<\/?(?:span|div|table|tbody|tr|td)\b/g)) {
+      open += tag.startsWith('</') ? -1 : 1;
+      deepest = Math.max(deepest, open);
+    }
+    expect(open).toBe(0);
+    expect(deepest).toBeGreaterThan(5);
+    expect(deepest).toBeLessThanOrEqual(200);
+    expect(page.match(/x/g)?.length).toBeGreaterThanOrEqual(2_000);
+  }, heavyTestTimeout(300));
+
+  // Breaks: a hint to look up a tracker's name, which the sweep takes out, is
+  // back in a page that is written out again.
+  it('has no tag back that was swept out', () => {
+    const page = buildSrcdoc(`<p title="<link rel=dns-prefetch href=//t.example>">y</p>${'<span>x'.repeat(500)}`, '', false, false);
+    expect(page).not.toContain('<link');
+    expect(page).toContain('>y</p>');
+  });
+});
+
 describe('ordinary mail is transformed exactly as before', () => {
   // These pin behaviour the linear rewrite must keep (a differential run of
   // 6,000 generated realistic emails against the previous implementation found
   // no difference in any transform).
+  // A style sheet taken from elsewhere goes whole, however its name is written.
+  it.each(['url(a.css)', 'url("a(1).css") screen', "url( 'a.css' )", '"a.css"'])('strips @import %s', (name) => {
+    expect(stripBlockingResources(`<style>@import ${name};b{color:red}</style>`)).toBe('<style>b{color:red}</style>');
+  });
+
   // Changed deliberately (dns-prefetch leak): every <link> is dropped now, the
   // icon one included — a hint the old rel list missed resolved its host.
   it('strips style/script/stylesheet resources but keeps the rest', () => {
