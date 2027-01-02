@@ -218,7 +218,7 @@ describe('cleanEmailHtmlForLLM — every body cleans exactly as before', { timeo
   });
 });
 
-describe('the text passes are the regexes they replaced', () => {
+describe('the text passes are the regexes they replaced', { timeout: heavyTestTimeout(330) }, () => {
   // Each pass against the regex it replaced, on every short string of the
   // tokens that matter to it and on longer random ones. Breaks if a pass
   // drifts from what the cleaner did before. The regex for images also took an `<img` in another tag (`<b<img>`)

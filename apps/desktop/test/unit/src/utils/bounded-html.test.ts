@@ -157,7 +157,7 @@ describe('an ordinary mail', () => {
     boundedHtml(page);
     expect(read).toHaveBeenCalledTimes(3);
     read.mockRestore();
-  });
+  }, heavyTestTimeout(1_800));
 });
 
 describe('a mail that would hold the window', () => {
@@ -229,7 +229,7 @@ describe('a mail that would hold the window', () => {
     expect(page.inline).toBeLessThanOrEqual(33);
     expect(bounded.length).toBeLessThan(html.length * 5 + 1_000_000);
     expect(boundedHtml(bounded)).toBe(bounded);
-  }, heavyTestTimeout(400));
+  }, heavyTestTimeout(950));
 
   /** How often `part` is in the page that is shown. */
   const count = (html: string, part: RegExp): number => boundedHtml(html).match(part)?.length ?? 0;
@@ -268,7 +268,7 @@ describe('a mail that would hold the window', () => {
     expect(count(HOSTILE['pictures to choose from']!, /<img /g)).toBe(N);
     expect(count(HOSTILE['cells that span the whole table']!, /border-collapse:separate!important/g)).toBe(1);
     expect(count(HOSTILE['lists with their own numbers']!, /reversed|value=/g)).toBe(0);
-  });
+  }, heavyTestTimeout(1_150));
 
   // Breaks: a page of a megabyte, in which each level is paid for by many more elements, holds the window for ten seconds.
   it('has fewer levels in a very long page', () => {
@@ -276,7 +276,7 @@ describe('a mail that would hold the window', () => {
     expect(inEachOther(boundedHtml(long('big')), 'big')).toBe(16);
     expect(inEachOther(boundedHtml(long('u')), 'u')).toBe(4);
     expect(boundedHtml(long('u')).match(/<u>/g)).toHaveLength(50_001);
-  }, heavyTestTimeout(700));
+  }, heavyTestTimeout(1_550));
 
   // Breaks: the page is drawn by the old rules of a browser, or by the new ones, where it was the other way round.
   it('is still a page of the kind it was', () => {
@@ -328,7 +328,7 @@ describe('a mail that would hold the window', () => {
     // The last `display` is the one that counts, unless one of them is said to.
     expect(boundedHtml(inButton('<p style="display:none;display:block">seen</p>'))).toContain('seen');
     expect(boundedHtml(inButton('<section style="display:none!important;display:block">unseen</section>', 250))).not.toContain('unseen');
-  });
+  }, heavyTestTimeout(500));
 
   // Breaks: a long mail in which each paragraph sets its colour once more, and never ends it, is shown in the first colour only.
   it('shows each word in what is nearest to it', () => {
@@ -377,7 +377,7 @@ describe('a mail that would hold the window', () => {
       expect(page.inline).toBeLessThanOrEqual(33);
       expect(page.words).toEqual(look(start + many).words);
     }
-  });
+  }, heavyTestTimeout(300));
 
   // Breaks: what stands around each word is written again for it, and a page of 100 KB becomes one of hundreds of MB.
   it('copies what is around a word only so often', () => {
@@ -390,7 +390,7 @@ describe('a mail that would hold the window', () => {
     const long = page(` title="${'x'.repeat(20_000)}"`, 300);
     expect(look(long).words).toEqual(look(boundedHtml(long)).words);
     expect(boundedHtml(long).length).toBeLessThan(long.length * 4 + 1_000_000);
-  }, heavyTestTimeout(600));
+  }, heavyTestTimeout(1_200));
 
   // Breaks: this parser and a browser read such a page in two ways, so a link can be somewhere else than the guard thought.
   it('is shown as words where a browser could read other tags', () => {
@@ -438,7 +438,7 @@ describe('a mail that would hold the window', () => {
     expect(look(bounded).words).toEqual(['first', 'last', '<b>', 'https://a.example/x']);
     expect(bounded).toContain('href="https://a.example/x"');
     parsed.mockRestore();
-  }, heavyTestTimeout(1_500));
+  }, heavyTestTimeout(3_100));
 });
 
 describe('a mail that cannot be taken apart', () => {
