@@ -35,6 +35,16 @@ export function emailFrameCsp(allowRemoteImages: boolean): string {
 export const ALWAYS_HIDDEN = '<style>@layer{head,title,style,script,template,noembed,noframes{display:none!important}}</style>';
 
 /**
+ * Layouts with which a hundred characters of mail can hold the window for minutes: a browser tries them out again for
+ * each one around them. Text in columns is as readable in one, and no mail program knows the others.
+ *
+ * `details::details-content` stands in a rule of its own, since a browser that does not know it drops the whole rule.
+ */
+export const PLAIN_LAYOUT =
+  '<style>@layer{*,::before,::after{columns:auto!important;anchor-name:none!important;position-anchor:auto!important;position-try-fallbacks:none!important;reading-flow:normal!important}' +
+  'details::details-content{columns:auto!important}marker *{marker:none!important}}</style>';
+
+/**
  * `html` with the email CSP (and optional `extraHead`, e.g. a theme <style>)
  * placed before any of its content.
  *
@@ -53,5 +63,5 @@ export const ALWAYS_HIDDEN = '<style>@layer{head,title,style,script,template,noe
 export function withLeadingCsp(html: string, allowRemoteImages: boolean, extraHead = ''): string {
   const body = html.startsWith('﻿') ? html.slice(1) : html;
   const doctype = /^[\t\n\f\r ]*<!doctype[^>]*>/i.exec(body)?.[0] ?? '';
-  return `${doctype}${emailFrameCsp(allowRemoteImages)}${ALWAYS_HIDDEN}${extraHead}${body.slice(doctype.length)}`;
+  return `${doctype}${emailFrameCsp(allowRemoteImages)}${ALWAYS_HIDDEN}${PLAIN_LAYOUT}${extraHead}${body.slice(doctype.length)}`;
 }

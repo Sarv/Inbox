@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 // linkMismatches() parses the body with DOMParser, so this file needs a DOM.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { boundedHtml } from '../../../../src/utils/bounded-html';
 import {
   assessEmailSecurity,
   filterFindings,
@@ -12,6 +13,11 @@ import {
   worstLevel,
   type LinkRuleSets,
 } from '../../../../src/utils/email-security';
+
+vi.mock('../../../../src/utils/bounded-html', async (importActual) => {
+  const actual = await importActual<typeof import('../../../../src/utils/bounded-html')>();
+  return { ...actual, boundedHtml: vi.fn(actual.boundedHtml) };
+});
 
 /**
  * The security level shown beside every sender.
@@ -644,6 +650,20 @@ describe('assessEmailSecurity — brand identity (BIMI)', () => {
     expect(without.checks.some((c) => c.id === 'brand')).toBe(false);
     const withBrand = assessEmailSecurity({ fromAddress: 'a@x.example', authStatus: PASS, bimi: verified });
     expect(withBrand.level).toBe(without.level);
+  });
+});
+
+describe('assessEmailSecurity — a mail that is shown with fewer tags', () => {
+  // Breaks: the shield judges the mail as it was sent, and the reader shows
+  // another one: a link that only the shown page has is warned of by nobody.
+  it.each([
+    ['the page that is shown', '<p>hi</p>', '<a href="https://evil.example/x">https://paypal.com</a>'],
+    ['the mail itself', '<a href="https://evil.example/x">https://paypal.com</a>', '<p>hi</p>'],
+  ])('reads the links of %s', (_, html, shown) => {
+    vi.mocked(boundedHtml).mockReturnValueOnce(shown);
+    const a = assessEmailSecurity({ fromAddress: 'a@x.example', authStatus: PASS, html });
+    expect(boundedHtml).toHaveBeenLastCalledWith(html);
+    expect(a.untrustedLinks).toEqual([{ shown: 'paypal.com', actual: 'evil.example' }]);
   });
 });
 

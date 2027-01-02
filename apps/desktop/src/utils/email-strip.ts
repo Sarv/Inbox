@@ -131,7 +131,7 @@ export function stripBlockingResources(html: string): string {
       // @font-face { ... } — handle nested braces minimally; one level is enough for fonts.
       .replace(/@font-face\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g, '')
       // @import url(...); or @import "...";
-      .replace(/@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')\s*[^;]*;?/g, '')
+      .replace(/@import\s+(?:url\((?:\s*"[^"]*"\s*|\s*'[^']*'\s*|(?:\\.|[^()\\])*)\)|"[^"]*"|'[^']*')\s*[^;]*;?/g, '')
       // Neutralize `@media (prefers-color-scheme: dark)` blocks. The iframe
       // inherits the OS colour-scheme preference, so an email's dark-mode CSS
       // (Google Calendar invites, marketing mail) fires even when the app is in

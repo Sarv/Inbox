@@ -558,6 +558,8 @@ export interface StripHtmlTagsOptions {
    * the text as it is.
    */
   isText?: boolean;
+  /** Read all of it, however long it is, for words that are shown and would otherwise be missing at the end. */
+  isWhole?: boolean;
 }
 
 /**
@@ -589,11 +591,11 @@ export interface StripHtmlTagsOptions {
  * after one are here too.
  *
  * `''` for empty or non-string input. Capped at {@link MAX_HTML_PARSE_BYTES}
- * like {@link htmlToPlainText}.
+ * like {@link htmlToPlainText}, unless `isWhole` is set.
  */
 export function stripHtmlTags(html: string, options: StripHtmlTagsOptions = {}): string {
   if (typeof html !== 'string' || html === '') return '';
-  const capped = html.length > MAX_HTML_PARSE_BYTES ? html.slice(0, MAX_HTML_PARSE_BYTES) : html;
+  const capped = html.length > MAX_HTML_PARSE_BYTES && !options.isWhole ? html.slice(0, MAX_HTML_PARSE_BYTES) : html;
   const lines = options.lines === true;
   const skipped = lines ? NON_TEXT_ELEMENTS_FOR_LINES : NON_TEXT_ELEMENTS;
   const text: string[] = [];

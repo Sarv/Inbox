@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forwards.
 
 ### Fixed
+- **An email with thousands of tags that nothing ends no longer freezes the
+  app.** Such an email could hold the window for minutes, or close it, each time
+  you opened, answered, forwarded or printed it. It now opens in a few seconds
+  at most, with all its words and links. The conversation view also needs much
+  less time for very long emails. Ordinary email looks as before, except that
+  text an email sets in columns is now shown in one.
 - **The list of people under To, Cc and Bcc scrolls with the arrow keys.** The
   highlighted person could be below the edge of the list. A pointer that only
   rests where the list opens no longer highlights anybody.

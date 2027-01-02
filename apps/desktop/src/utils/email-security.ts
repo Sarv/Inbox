@@ -39,6 +39,7 @@ import { browserReadings } from '@sarvinbox/core/html-text';
 
 import { htmlBodyOf } from '../components/email-detail/utils';
 
+import { boundedHtml } from './bounded-html';
 import { createMessageMemo } from './message-memo';
 import { openMessages } from './open-messages';
 import { storedSpamReasons } from './spam-reasons';
@@ -117,7 +118,7 @@ export function assessEmailSecurity(input: {
     dmarcRecorded: auth?.dmarc === 'pass' || auth?.dmarc === 'fail',
     softSpf: auth?.dmarc === 'pass' && (auth.spf === 'softfail' || auth.spf === 'neutral') ? auth.spf : null,
   };
-  const assessments = (input.html ? browserReadings(input.html) : [input.html]).map((html) => assessSecurity({
+  const assessments = (input.html ? readingsOf(input.html) : [input.html]).map((html) => assessSecurity({
     fromName: input.fromName,
     fromAddress: input.fromAddress,
     html,
@@ -137,6 +138,12 @@ export function assessEmailSecurity(input: {
     level: proofless ? 'unverified' : assessment.level,
     checks: assessment.checks.map((check) => inboxCopy(check, input, facts, assessment.trusted)),
   };
+}
+
+/** A mail as a browser reads it, and as it is shown if that is not the same ({@link boundedHtml}): its links are what is clicked. */
+function readingsOf(html: string): string[] {
+  const shown = boundedHtml(html);
+  return shown === html ? browserReadings(html) : [...new Set([...browserReadings(html), ...browserReadings(shown)])];
 }
 
 /** Whether `one` says more against a mail than `other`. */

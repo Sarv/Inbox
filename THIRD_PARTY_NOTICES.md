@@ -129,6 +129,8 @@ under `node_modules/` after `pnpm install`.
   sindresorhus/p-map
 - **p-retry** 4.6.2 — Retry a promise-returning or async function  
   sindresorhus/p-retry
+- **parse5** 8.1.1 — HTML parser and serializer.  
+  https://github.com/inikulin/parse5
 - **pino** 10.3.1 — super fast, all natural json logger  
   https://github.com/pinojs/pino
 - **pretty-bytes** 7.1.0 — Convert bytes to a human readable string: 1337 → 1.34 kB  

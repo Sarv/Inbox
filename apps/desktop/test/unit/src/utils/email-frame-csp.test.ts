@@ -2,7 +2,7 @@ import { parse, type DefaultTreeAdapterMap } from 'parse5';
 import { describe, expect, it } from 'vitest';
 
 import { buildSrcdoc } from '../../../../src/components/SandboxedEmailBody';
-import { ALWAYS_HIDDEN, emailFrameCsp, withLeadingCsp } from '../../../../src/utils/email-frame-csp';
+import { ALWAYS_HIDDEN, emailFrameCsp, PLAIN_LAYOUT, withLeadingCsp } from '../../../../src/utils/email-frame-csp';
 
 // The email frame's Content-Security-Policy must come before every byte of the
 // email (CASA M-4). It used to be spliced in at the email's own </head>, so an
@@ -52,13 +52,25 @@ describe('emailFrameCsp', () => {
 
 describe('withLeadingCsp', () => {
   it('puts the policy before all content', () => {
-    expect(withLeadingCsp(`<p>${PIXEL}</p>`, false)).toBe(`${BLOCKING}${ALWAYS_HIDDEN}<p>${PIXEL}</p>`);
+    expect(withLeadingCsp(`<p>${PIXEL}</p>`, false)).toBe(`${BLOCKING}${ALWAYS_HIDDEN}${PLAIN_LAYOUT}<p>${PIXEL}</p>`);
   });
 
   // The document must parse exactly as the email wrote it; a <meta> ahead of
   // a doctype would force quirks mode anywhere but a srcdoc frame.
   it('keeps a leading doctype first, and drops a BOM', () => {
-    expect(withLeadingCsp('﻿  <!DOCTYPE html PUBLIC "x"><html>', false)).toBe(`  <!DOCTYPE html PUBLIC "x">${BLOCKING}${ALWAYS_HIDDEN}<html>`);
+    expect(withLeadingCsp('﻿  <!DOCTYPE html PUBLIC "x"><html>', false)).toBe(`  <!DOCTYPE html PUBLIC "x">${BLOCKING}${ALWAYS_HIDDEN}${PLAIN_LAYOUT}<html>`);
+  });
+
+  // Breaks: 90 characters of CSS hold the window for minutes, as text in columns in columns does, or a rule of the mail
+  // wins over ours: in a layer of its own, which comes first, `!important` is stronger than any the mail can write.
+  it('switches off the layouts that a browser tries out again and again', () => {
+    const page = withLeadingCsp('<style>*{columns:2!important}</style>', false, '<style>b{}</style>');
+    expect(page.indexOf(PLAIN_LAYOUT)).toBeGreaterThan(0);
+    expect(page.indexOf(PLAIN_LAYOUT)).toBeLessThan(page.indexOf('<style>b{}'));
+    expect(PLAIN_LAYOUT).toMatch(/^<style>@layer\{\*,::before,::after\{/);
+    for (const rule of ['columns:auto', 'anchor-name:none', 'position-try-fallbacks:none', 'reading-flow:normal', 'marker:none']) {
+      expect(PLAIN_LAYOUT).toContain(`${rule}!important`);
+    }
   });
 
   // A doctype is hoisted past HTML whitespace only. Breaks if it is hoisted
@@ -71,7 +83,7 @@ describe('withLeadingCsp', () => {
 
   // A doctype that isn't leading is the email's content, not ours to hoist.
   it('does not hoist a doctype that comes after other content', () => {
-    expect(withLeadingCsp('<p>a</p><!DOCTYPE html>', false)).toBe(`${BLOCKING}${ALWAYS_HIDDEN}<p>a</p><!DOCTYPE html>`);
+    expect(withLeadingCsp('<p>a</p><!DOCTYPE html>', false)).toBe(`${BLOCKING}${ALWAYS_HIDDEN}${PLAIN_LAYOUT}<p>a</p><!DOCTYPE html>`);
   });
 
   // Breaks: a sender opens our layer again by its name and shows the text of a style sheet, which no check has read.
@@ -81,7 +93,7 @@ describe('withLeadingCsp', () => {
   });
 
   it('adds extra head content right after the policy', () => {
-    expect(withLeadingCsp('<p>x</p>', true, '<style>t</style>')).toBe(`${emailFrameCsp(true)}${ALWAYS_HIDDEN}<style>t</style><p>x</p>`);
+    expect(withLeadingCsp('<p>x</p>', true, '<style>t</style>')).toBe(`${emailFrameCsp(true)}${ALWAYS_HIDDEN}${PLAIN_LAYOUT}<style>t</style><p>x</p>`);
   });
 });
 

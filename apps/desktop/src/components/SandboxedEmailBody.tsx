@@ -18,6 +18,7 @@ import {
   useResolvedTheme,
   type ReadingTypography,
 } from '../appearance';
+import { boundedHtml } from '../utils/bounded-html';
 import { DARK_PAPER, applyEmailDarkMode } from '../utils/email-dark-mode';
 import { withLeadingCsp } from '../utils/email-frame-csp';
 import { collapseExcessBlankSpace, htmlLooksDesigned, trimTrailingWindowed } from '../utils/email-html';
@@ -103,9 +104,14 @@ interface SandboxedEmailBodyProps {
  * is too wide, the library's next step makes the table scroll. A row of one or
  * two cells is usually page layout, where one long link must not make the
  * whole message scroll sideways.
+ *
+ * Said of each cell by its own place, not as `tr:has(> :nth-child(3)) > *`:
+ * Chromium asks that of the row again for every cell in it, and a row of
+ * 40,000 cells held the window for half a minute.
  */
-const WHOLE_WORDS_IN_TABLES_CSS = ['', ' *']
-  .map((inside) => `.${TABLE_REFLOW_CLASS} tr:has(> :nth-child(3)) > *${inside}`)
+const WHOLE_WORDS_IN_TABLES_CSS = [':nth-child(n+3)', ':nth-last-child(n+3)', ':nth-child(2):where(:nth-last-child(2))']
+  .flatMap((cell) => [cell, `${cell} *`])
+  .map((cell) => `.${TABLE_REFLOW_CLASS} tr > ${cell}`)
   .join(',') + '{word-break:normal;overflow-wrap:normal;}';
 
 /**
@@ -626,9 +632,13 @@ export function buildSrcdoc(html: string, themeCss: string, normalize: boolean, 
   // Swept again last: the normalize pass deletes markup (`<o:p>`, empty
   // blocks, attributes), and a deletion can splice a new link or script
   // together (see sweepActiveTags).
-  const cleaned = sweepActiveTags(normalize
+  const swept = sweepActiveTags(normalize
     ? normalizeHtmlForBubble(safe)
     : (htmlLooksDesigned(trimmed) ? trimmed : collapseExcessBlankSpace(trimmed)));
+  // Only now is every tag there that the frame will have. The sweep keeps the
+  // last word on what is written out again.
+  const bounded = boundedHtml(swept);
+  const cleaned = bounded === swept ? swept : sweepActiveTags(bounded);
   // Detect a full HTML document by presence of <html> or <body>.
   const hasHtmlTag = /<html\b/i.test(cleaned);
   const hasBodyTag = /<body\b/i.test(cleaned);
