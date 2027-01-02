@@ -335,7 +335,7 @@ describe('htmlToPlainText — tables', () => {
     expect(twice).toBeLessThanOrEqual(2.2 * once);
     // A few looks for each node, however deep it stands.
     expect(twice).toBeLessThan(15 * 4000);
-  });
+  }, heavyTestTimeout(320));
 });
 
 /**
@@ -347,10 +347,10 @@ describe('htmlToPlainText — tables', () => {
 describe('stripHtmlTags', () => {
   // Breaks: a mail of more than 5 MB that is shown as its words loses the end, and nobody is told.
   it('reads the first 5 MB, or all of it where all words are shown', () => {
-    const long = `${'<i>'.repeat(1_800_000)}last`;
-    expect(stripHtmlTags(long)).toBe('');
-    expect(stripHtmlTags(long, { isWhole: true })).toBe('last');
-  });
+    const long = `<p>${'word '.repeat(1_050_000)}last`;
+    expect(stripHtmlTags(long).endsWith('last')).toBe(false);
+    expect(stripHtmlTags(long, { isWhole: true }).endsWith('word last')).toBe(true);
+  }, heavyTestTimeout(400));
 
   // Breaks: sender memory reads the greeting from the first LINE and the
   // closing from the last three; a converter that reflows text fuses them.

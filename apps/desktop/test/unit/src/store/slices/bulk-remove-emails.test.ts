@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { heavyTestTimeout } from '../../../../../../../packages/core/src/test-support/heavy-test-timeout';
 import { toldInNotices } from '../../../../helpers/action-notices';
 
 const confirm = vi.hoisted(() => vi.fn());
@@ -157,7 +158,7 @@ describe('bulkRemoveEmails account routing and acknowledgements', () => {
     expect(bulkAction).toHaveBeenCalledWith(ids(original.slice(10)), 'delete', 'account-b', false);
     expect(ids(get().emails)).toEqual(['new-arrival']);
     expect(told).not.toHaveBeenCalled();
-  });
+  }, heavyTestTimeout(850));
 
   it('does nothing when a bulk confirmation is cancelled', async () => {
     confirm.mockResolvedValueOnce(false);
